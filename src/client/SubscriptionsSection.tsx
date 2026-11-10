@@ -32,7 +32,7 @@ import type { UsageWindow } from '../providers/common.js'
 import { usageWindowLabel } from './usage-format.js'
 export type { UsageWindow } from '../providers/common.js'
 
-import { callSubscriptionsAuth, SubscriptionsAuthError } from './subscriptions-rpc.js'
+import { callSubscriptionsAuth, messageOf, SubscriptionsAuthError } from './subscriptions-rpc.js'
 export { callSubscriptionsAuth } from './subscriptions-rpc.js'
 
 /** Poll cadence while a provider login attempt is busy. */
@@ -212,11 +212,6 @@ export function sortedSubscriptionProviders(statuses: Partial<Record<Subscriptio
     return order || (statuses[a.id]?.displayName || a.name).localeCompare(statuses[b.id]?.displayName || b.name)
       || a.id.localeCompare(b.id)
   })
-}
-
-/** Human text of an action failure, SubscriptionsAuthError or not. */
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
 }
 
 /** Copy a keyed map without the entries whose key is not in `live`. */
