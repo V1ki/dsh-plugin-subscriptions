@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { SubscriptionsSection } from '../src/client/SubscriptionsSection.js'
 
@@ -19,6 +20,8 @@ let statusCalls = 0
 const rpc = { call: async (_channel: string, method: string, payload: any) => {
   const endpoint = method.split('.').at(-1)
   if (endpoint === 'status') {
+    if (state.reopenPending) await state.reopenPending
+    if (state.rejectReads) throw new Error('Status unavailable')
     if (++statusCalls === 1) await firstStatus
     return { ok: true, value: { providers: structuredClone(state.providers) } }
   }
@@ -30,6 +33,8 @@ const rpc = { call: async (_channel: string, method: string, payload: any) => {
     state.providers[payload.provider].accounts = []
     return { ok: true, value: {} }
   }
+  if (endpoint === 'proxyGet' && state.reopenPending) await state.reopenPending
+  if (endpoint === 'proxyGet' && state.rejectReads) throw new Error('Proxy unavailable')
   if (endpoint === 'proxyGet') return { ok: true, value: { enabled: false, url: '', bypass: [], passwordSet: false } }
   if (endpoint === 'prepareReset') {
     state.preparedReset = payload
@@ -54,4 +59,13 @@ const rpc = { call: async (_channel: string, method: string, payload: any) => {
   }
   return { ok: true, value: {} }
 } } as any
-createRoot(document.getElementById('root')!).render(<SubscriptionsSection rpc={rpc} />)
+function SettingsFixture() {
+  const [open, setOpen] = useState(true)
+  const [connection, setConnection] = useState(rpc)
+  return <>
+    <button onClick={() => setConnection({ ...rpc })}>Switch connection</button>
+    <button onClick={() => setOpen(!open)}>Toggle settings</button>
+    {open && <SubscriptionsSection rpc={connection} />}
+  </>
+}
+createRoot(document.getElementById('root')!).render(<SettingsFixture />)
