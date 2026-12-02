@@ -211,3 +211,29 @@ test('PoolHealthRegistry: clear drops one account, or the whole provider when no
   assert.equal(registry.isMemberAvailable('codex', 'a2', 'a', 0), true)
   assert.equal(registry.isMemberAvailable('claude', 'a1', 'c', 0), false)
 })
+
+test('PoolHealthRegistry: a disabled registry parks nothing, member- or account-wide', () => {
+  const registry = new PoolHealthRegistry({ enabled: false })
+  registry.markUnavailable(memberKey('codex', 'a1', 'm'), TRANSIENT_COOLDOWN_MS, 'SERVER', 0)
+  registry.markUnavailable(accountKey('codex', 'a2'), AUTH_COOLDOWN_MS, 'AUTH', 0)
+  assert.equal(registry.isMemberAvailable('codex', 'a1', 'm', 0), true, 'a transient failure parks nothing')
+  assert.equal(registry.isMemberAvailable('codex', 'a2', 'm', 0), true, 'an account-wide failure parks nothing')
+  assert.equal(
+    registry.earliestRecoveryRecord(new Set([memberKey('codex', 'a1', 'm'), accountKey('codex', 'a2')]), 0),
+    undefined,
+    'no recovery hint exists when nothing was recorded',
+  )
+})
+
+test('PoolHealthRegistry: the Settings switch clears existing cooldowns and records no more', () => {
+  const registry = new PoolHealthRegistry()
+  registry.markUnavailable(memberKey('codex', 'a1', 'm'), TRANSIENT_COOLDOWN_MS, 'SERVER', 0)
+  assert.equal(registry.isMemberAvailable('codex', 'a1', 'm', 0), false)
+  registry.setEnabled(false)
+  assert.equal(registry.isMemberAvailable('codex', 'a1', 'm', 0), true, 'disabling releases what was already parked')
+  registry.markUnavailable(memberKey('codex', 'a1', 'm'), TRANSIENT_COOLDOWN_MS, 'SERVER', 0)
+  assert.equal(registry.isMemberAvailable('codex', 'a1', 'm', 0), true, 'and records nothing afterwards')
+  registry.setEnabled(true)
+  registry.markUnavailable(memberKey('codex', 'a1', 'm'), TRANSIENT_COOLDOWN_MS, 'SERVER', 0)
+  assert.equal(registry.isMemberAvailable('codex', 'a1', 'm', 0), false, 're-enabling restores isolation')
+})

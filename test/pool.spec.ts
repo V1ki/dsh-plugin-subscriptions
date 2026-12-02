@@ -9,7 +9,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import './keep-alive.js'
 import { LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
-import type { GenerateOptions, LlmModelInfo, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, LlmModelInfo, LlmResolvedModelInfo, ProviderRequestId, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { PoolAdapter } from '../src/providers/pool.js'
 import { unionAccountCatalogs } from '../src/providers/accounts.js'
 import { buildAccountPools, poolKey } from '../src/providers/pool-family.js'
@@ -204,9 +204,10 @@ function makePool(
     tiers?: Record<string, PoolMemberRef[]>
     defaultAccount?: string
     familiesFn?: () => Promise<Map<string, PoolDefinition>>
+    cooldown?: boolean
   } = {},
 ): PoolHarness {
-  const health = new PoolHealthRegistry()
+  const health = new PoolHealthRegistry({ enabled: options.cooldown !== false })
   const usage = new PoolUsageTracker(options.usage ?? (() => undefined))
   const warnings: string[] = []
   const pool = new PoolAdapter({
@@ -952,16 +953,16 @@ test('stream: a transport failure on a single-member pool is reported as TRANSPO
       assert.ok(error instanceof LlmError)
       assert.equal(error.code, 'TRANSPORT', 'no member is cooling, so the code must be the member\'s own')
       assert.equal(error.failure.providerRetryAfterMs, undefined)
-      assert.equal(error.cause, transport, 'the cause chain is kept')
-      assert.equal(
-        error.message,
-        'pool "m" exhausted: 1 of 1 member(s) failed; last codex/only/m (TRANSPORT: codex API request failed: ECONNRESET)',
-      )
+      assert.equal(error, transport, 'a one-member pool passes the member\'s own error through untouched')
+      assert.equal(error.message, 'codex API request failed: ECONNRESET', 'no pool wrapper is added')
       return true
     },
   )
   assert.equal(health.isMemberAvailable('codex', 'only', 'm'), true, 'a transport blip records no cooldown')
-  assert.ok(warnings.some(message => message.startsWith('pool "m" exhausted: 1 of 1 member(s) failed')), 'the exhaustion is logged')
+  assert.ok(
+    warnings.some(message => message === 'pool "m": codex/only/m failed (TRANSPORT: codex API request failed: ECONNRESET)'),
+    'the attempt is still logged',
+  )
 })
 
 test('stream: a pool whose every member is already cooling reports the cooling reason (issue #139)', async () => {
@@ -1000,6 +1001,65 @@ test('stream: a mixed failover keeps the last member\'s code with the cooling me
       return true
     },
   )
+})
+
+test('stream: a single-member pool rethrows the member\'s own error, not the pool wrapper', async () => {
+  const upstream = new LlmError('upstream overloaded', 'SERVER', {
+    status: 503,
+    requestId: 'req_abc' as ProviderRequestId,
+    providerRetryAfterMs: 7_000,
+  })
+  const codex = new FakeAdapter(() => serveFail(upstream))
+  const single = new Map<string, PoolDefinition>([
+    [poolKey('codex', 'm'), { members: [{ provider: 'codex', account: 'only', model: 'm' }] }],
+  ])
+  const { pool, warnings } = makePool({ codex }, { families: single })
+  await assert.rejects(
+    collect(pool.stream(OPTIONS)),
+    (error: unknown) => {
+      assert.equal(error, upstream, 'the caller gets the upstream error object itself')
+      assert.ok(error instanceof LlmError)
+      assert.equal(error.message, 'upstream overloaded', 'no pool jargon is prepended')
+      assert.equal(error.code, 'SERVER')
+      assert.equal(error.failure.status, 503)
+      assert.equal(error.failure.requestId, 'req_abc')
+      assert.equal(error.failure.providerRetryAfterMs, 7_000, 'the upstream retry hint survives')
+      return true
+    },
+  )
+  assert.ok(
+    warnings.some(message => message === 'pool "m": codex/only/m failed (SERVER: upstream overloaded)'),
+    'the attempt is still logged for diagnostics',
+  )
+})
+
+test('stream: a disabled cooldown keeps a single account retryable after a transient failure', async () => {
+  let attempt = 0
+  const codex = new FakeAdapter(() => {
+    attempt += 1
+    return attempt === 1 ? serveFail(new LlmError('overloaded', 'SERVER')) : serveOk('recovered')
+  })
+  const single = new Map<string, PoolDefinition>([
+    [poolKey('codex', 'm'), { members: [{ provider: 'codex', account: 'only', model: 'm' }] }],
+  ])
+  const { pool, health } = makePool({ codex }, { families: single, cooldown: false })
+  await assert.rejects(collect(pool.stream(OPTIONS)))
+  assert.equal(health.isMemberAvailable('codex', 'only', 'm'), true, 'nothing was parked')
+  const chunks = await collect(pool.stream(OPTIONS))
+  assert.equal(codex.calls, 2, 'the next request reaches the account again')
+  assert.equal((chunks[0] as { text?: string }).text, 'recovered')
+})
+
+test('stream: the default cooldown still parks a single account after a transient failure', async () => {
+  const codex = new FakeAdapter(() => serveFail(new LlmError('overloaded', 'SERVER')))
+  const single = new Map<string, PoolDefinition>([
+    [poolKey('codex', 'm'), { members: [{ provider: 'codex', account: 'only', model: 'm' }] }],
+  ])
+  const { pool, health } = makePool({ codex }, { families: single })
+  await assert.rejects(collect(pool.stream(OPTIONS)))
+  assert.equal(health.isMemberAvailable('codex', 'only', 'm'), false, 'the default parks the member')
+  await assert.rejects(collect(pool.stream(OPTIONS)), /every member is cooling down/)
+  assert.equal(codex.calls, 1, 'the second request never reaches the provider')
 })
 
 test('resolveModel uses the pool display name', async () => {

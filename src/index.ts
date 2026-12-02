@@ -37,6 +37,7 @@ import type {
   ModelDefaultsCatalog,
   ModelDefaultsController,
   ModelDefaultView,
+  PoolCooldownController,
   ProviderStatus,
   SpeedController,
   SpeedTier,
@@ -94,6 +95,7 @@ import type { HostSessionQuery } from './usage/host-events.js'
 import { PreTracking } from './usage/pre-tracking.js'
 import { UsageService } from './usage/service.js'
 import { createUsageHistoryController } from './usage/usage-rpc.js'
+import { PoolCooldown } from './pool-cooldown.js'
 import type { RequestEnd } from './providers/replay.js'
 import {
   CodexAdapter,
@@ -219,6 +221,13 @@ export interface Config {
     autoAccounts?: boolean
     /** @deprecated Use {@link autoAccounts}. */
     autoFamilies?: boolean
+    /**
+     * Remember failed members and skip them on later requests (default true).
+     * Set false to leave retry/backoff entirely to the host LLM retry policy:
+     * failover inside one request still works, but a transient failure no
+     * longer parks the account, so a single-account setup can retry.
+     */
+    cooldown?: boolean
     /** Explicit account lists for one catalog model (same provider); replaces the auto pool. */
     families?: Record<string, PoolMemberRef[]>
     /** Extra picker entries with heterogeneous fallbacks, listed under the first member's provider. */
@@ -272,6 +281,7 @@ export const Config: z<Config> = z.object({
     switchMargin: z.number().min(1).default(2),
     autoAccounts: z.boolean().default(true),
     autoFamilies: z.boolean(),
+    cooldown: z.boolean().default(true),
     families: z.dict(z.array(poolMemberSchema)),
     tiers: z.dict(z.array(poolMemberSchema)),
   }),
@@ -737,6 +747,10 @@ export function apply(ctx: Context, config: Config): void {
   const previousAttemptTimeout = ensureConnectAttemptTimeout()
   ctx.effect(() => () => { restoreConnectAttemptTimeout(previousAttemptTimeout) }, 'dsh-plugin-subscriptions: connect attempt timeout')
   const preferences = new ProviderSettingsStore()
+  // The Settings toggle's explicit choice wins over `pool.cooldown`; absent
+  // means "follow the config", so a YAML-only profile stays single-sourced.
+  const poolCooldownStore = new PoolCooldown()
+  const poolCooldownEnabled = (): boolean => poolCooldownStore.get() ?? (config.pool?.cooldown !== false)
   const codexVersion = new CodexClientVersionCache()
   const claudeVersion = new ClaudeCliVersionCache()
   const providers = [...new Set(config.providers ?? [...PROVIDER_IDS])]
@@ -800,8 +814,16 @@ export function apply(ctx: Context, config: Config): void {
   let poolAdapter: PoolAdapter | undefined
   const imagePool = new ImageAccountPool({
     enabled: config.pool?.enabled !== false && (config.pool?.autoAccounts ?? config.pool?.autoFamilies ?? true),
+    cooldown: poolCooldownEnabled(),
     onWarn,
   })
+  // The switch applies to the live pools at once, then persists; a failed save
+  // leaves the session on the old behaviour rather than lying about the state.
+  const applyPoolCooldown = async (enabled: boolean): Promise<void> => {
+    poolHealth?.setEnabled(enabled)
+    imagePool.setCooldown(enabled)
+    await poolCooldownStore.set(enabled)
+  }
   const catalogChanged = (): void => {
     poolAdapter?.invalidate()
     for (const [route, handle] of handles) handle.replace([route])
@@ -1170,7 +1192,7 @@ export function apply(ctx: Context, config: Config): void {
         return snapshot
       }
     }
-    poolHealth = new PoolHealthRegistry()
+    poolHealth = new PoolHealthRegistry({ enabled: poolCooldownEnabled() })
     poolUsage = new PoolUsageTracker(fetcherFor)
     const families = async (): Promise<Map<string, PoolDefinition>> => {
       const pools = new Map<string, PoolDefinition>()
@@ -1505,7 +1527,10 @@ export function apply(ctx: Context, config: Config): void {
       const label = accountOf(provider, session)
       return label === undefined ? { key } : { key, label }
     }),
-  ))
+  ), {
+    get: () => poolCooldownEnabled(),
+    set: enabled => applyPoolCooldown(enabled),
+  } satisfies PoolCooldownController)
 
   // OpenCode-style cadence: a startup check (five-minute cache freshness),
   // then one hour between completed runs. Picker reads never schedule refreshes.

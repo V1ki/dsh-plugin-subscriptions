@@ -435,8 +435,19 @@ export class PoolAdapter extends LlmAdapter {
    * registry is shared across pools). `retryNow` drops the hint: a member
    * that returned an empty completion keeps no cooldown and can be retried
    * at once, so another member's cooldown must not set the wait.
+   *
+   * A pool with exactly ONE member has nowhere to fail over to, so the
+   * wrapper only adds jargon: the member's own error is returned untouched,
+   * keeping its message, `status`, `requestId` and upstream `retry-after` —
+   * what the user needs to tell "my network" from "the account is dead", and
+   * what the host retry policy needs to back off correctly. The pool
+   * diagnosis stays for real failover pools (two or more members).
    */
   private exhausted(model: string, pool: ConcretePoolMember[], last?: MemberFailure, tried = 0, retryNow = false): LlmError {
+    if (pool.length === 1 && last !== undefined && last.error instanceof LlmError) {
+      this.options.onWarn(`pool "${model}": ${memberLabel(last.member)} failed (${describeFailure(last.error)})`)
+      return last.error
+    }
     const keys = new Set<string>()
     for (const member of pool) {
       keys.add(memberKey(member.provider, member.account, member.model))

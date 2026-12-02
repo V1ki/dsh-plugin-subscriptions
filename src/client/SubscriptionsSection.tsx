@@ -29,6 +29,7 @@ import { SettingHelp } from './SettingHelp.js'
 import { SubscriptionTabs } from './SubscriptionTabs.js'
 import { providerSettingsCss } from './provider-settings-styles.js'
 import { UsageBadgeDisplaySetting } from './UsageBadgeDisplaySetting.js'
+import { PoolCooldownSetting } from './PoolCooldownSetting.js'
 import type { SubscriptionsKey } from './locales.js'
 
 import { callSubscriptionsAuth, SubscriptionsAuthError } from './subscriptions-rpc.js'
@@ -82,6 +83,8 @@ const CLIENT_VERSION_SOURCES: Record<ClientVersionSource, SubscriptionsKey> = {
 /** `status` endpoint value: the node half owns this shape. */
 interface StatusResponse {
   providers: Record<SubscriptionProvider, ProviderStatus>
+  /** Effective pool-cooldown switch; absent on a headless/older node half. */
+  poolCooldown?: boolean
 }
 
 /** Purchased Codex credit balance. Not a usage-limit reset card. */
@@ -605,6 +608,25 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
   const [proxyTesting, setProxyTesting] = useState(false)
   const [proxyMessage, setProxyMessage] = useState<{ tone: 'success' | 'error'; text: string } | undefined>(undefined)
   const [proxyTestResult, setProxyTestResult] = useState<ProxyTestResult | undefined>(undefined)
+  const [poolCooldown, setPoolCooldown] = useState(true)
+  const [poolCooldownBusy, setPoolCooldownBusy] = useState(false)
+  const [poolCooldownFailed, setPoolCooldownFailed] = useState(false)
+  // Persisted by the node half next to the account preferences; the checkbox
+  // shows the effective value from `status`, not a local guess.
+  const togglePoolCooldown = useCallback((enabled: boolean): void => {
+    if (rpc === undefined) return
+    setPoolCooldownBusy(true)
+    setPoolCooldownFailed(false)
+    setPoolCooldown(enabled)
+    void callSubscriptionsAuth(rpc, 'setPoolCooldown', { enabled }).then(
+      () => { setPoolCooldownBusy(false) },
+      () => {
+        setPoolCooldown(!enabled)
+        setPoolCooldownBusy(false)
+        setPoolCooldownFailed(true)
+      },
+    )
+  }, [rpc])
   const setProviderError = useCallback((provider: SubscriptionProvider, message: string | undefined): void => {
     if (!mountedRef.current) return
     setErrors((prev) => {
@@ -642,6 +664,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
     const provider = focused instanceof HTMLElement ? focused.closest<HTMLElement>('[data-subscription-provider]')?.dataset.subscriptionProvider as SubscriptionProvider | undefined : undefined
     focusToRestore.current = focused instanceof HTMLElement && provider ? { element: focused, provider } : null
     setStatuses(response.providers)
+    if (typeof response.poolCooldown === 'boolean') setPoolCooldown(response.poolCooldown)
     setSelectedProvider(current => current ?? sortedSubscriptionProviders(response.providers)[0].id)
     // The poll recovered: drop any error line a previous failed poll left.
     for (const { id } of PROVIDERS) setProviderError(id, undefined)
@@ -1306,6 +1329,8 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
             </div>
             <aside className="dsh-subscriptions-embedded-aside">
               <UsageBadgeDisplaySetting t={t} />
+              <PoolCooldownSetting rpc={rpc} t={t} enabled={poolCooldown} busy={poolCooldownBusy}
+                failed={poolCooldownFailed} onChange={togglePoolCooldown} />
               {proxyCardNode}
             </aside>
           </div>
@@ -1318,6 +1343,8 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
           </div>
           <div style={styles.separator} />
           <UsageBadgeDisplaySetting t={t} />
+          <PoolCooldownSetting rpc={rpc} t={t} enabled={poolCooldown} busy={poolCooldownBusy}
+            failed={poolCooldownFailed} onChange={togglePoolCooldown} />
           {proxyCardNode}
         </>
       )}

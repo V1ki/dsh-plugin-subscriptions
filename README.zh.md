@@ -195,6 +195,7 @@ DSH profile 中的核心插件配置示例：
       strategy: quota_aware           # priority | quota_aware | quota_normalized
       switchMargin: 2                 # quota_aware / quota_normalized 的粘性切换滞后倍率
       autoAccounts: true              # 自动把共有目录模型池化到同服务商各账号
+      cooldown: true                  # 记住失败成员并在后续请求跳过；false 则完全交给宿主的重试策略
       families:                       # 可选：为单个模型显式指定同服务商账号列表
         claude-sonnet-5:
           - { provider: claude, model: claude-sonnet-5 }
@@ -205,6 +206,10 @@ DSH profile 中的核心插件配置示例：
           - { provider: codex, model: gpt-5.6-sol }
           - { provider: grok, model: grok-4.6 }
 ```
+
+`pool.cooldown: false` 关闭成员冷却记录：同一次请求内仍然会失败切换到下一个账号，但失败不会被记住，下一次请求照常重试同一个账号，退避交给 DSH 内核的重试引擎或你装的第三方重试插件接管。单账号应当关掉它——否则一次瞬时失败会把唯一账号停用 60 秒（codex 还可能沿用 SSE 里上游给的等待时长），重试只会立刻撞上 `every member is cooling down`。关掉后配额（429）与凭证失效也不再记忆，请配合重试插件的次数上限使用。
+
+也可以不碰配置文件：**设置 → 订阅** 里的「记住失败账号（冷却）」开关会立刻作用于聊天与图片账号池，并持久化到 `~/.dsh/plugins/subscriptions/pool-cooldown.json`；显式开关优先于 `pool.cooldown`，未设置时跟随配置。
 
 如需在单账号或整个账号池均处于冷却时自动等待服务端披露的 429 重开时刻（受 `rateLimit.maxWaitMs` 上限约束），请在 profile 编排中加入 [`@deepseek-ai/dsh-llm-retry`](https://www.npmjs.com/package/@deepseek-ai/dsh-llm-retry)：
 
