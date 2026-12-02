@@ -28,7 +28,7 @@ import { ImageGenerateToolview, createImageLoader } from './ImageGenerateToolvie
 import type { ImageGenerateToolviewInjected } from './ImageGenerateToolview.js'
 import { VideoGenerateToolview, createVideoLoader } from './VideoGenerateToolview.js'
 import type { VideoGenerateToolviewInjected } from './VideoGenerateToolview.js'
-import { SpeedSelect, createSpeedLoader, createSpeedSetter } from './SpeedSelect.js'
+import { SpeedSelect, createSpeedLoader, createSpeedSetter, fastDescriptionKey } from './SpeedSelect.js'
 import type { ModelDirectoriesLike, SpeedSelectInjected } from './SpeedSelect.js'
 import { SubscriptionUsageBadge, createCurrentModelReader } from './SubscriptionUsageBadge.js'
 import type { SubscriptionUsageBadgeInjected } from './SubscriptionUsageBadge.js'
@@ -149,7 +149,7 @@ export function apply(ctx: ClientContext): void {
     inject: videoToolviewInjected,
   }, VideoGenerateToolview))
 
-  // The composer Speed toggle (codex fast tier) sits in the right tool row,
+  // The composer Speed toggle (Codex fast tier, Claude fast mode) sits in the right tool row,
   // just left of the model selector; the framework synthesizes its `t` seat
   // from `locale: NS`, and the inject face binds each session's RPC calls.
   // The current-model read rides ui-model-selection's `modelDirectories`
@@ -186,7 +186,7 @@ export function apply(ctx: ClientContext): void {
   // The /fast slash command offers the same Standard/Fast choice as a popup.
   // `available` is synchronous and sees only the session id, so the command
   // stays listed everywhere; `options` throws the friendly gate when the
-  // session's current model is not a fast-capable codex model (the same
+  // session's current model is not a fast-capable codex or claude model (the same
   // in-popup error posture the /model contribution uses for its guards).
   ctx.inject(['commandUi'], (scope: ClientContext) => {
     const command = scope.get('commandUi') as CommandUiContract
@@ -208,7 +208,7 @@ export function apply(ctx: ClientContext): void {
           if (!state.visible) throw new Error(t('commandFastUnavailable'))
           return ([
             { id: 'standard', label: t('speedStandard'), detail: t('speedStandardDescription') },
-            { id: 'fast', label: t('speedFast'), detail: t('speedFastDescription') },
+            { id: 'fast', label: t('speedFast'), detail: t(fastDescriptionKey('fast', state.provider)) },
           ] as const).map(option => ({ ...option, active: option.id === state.tier }))
         },
         onSelect: async (option, session) => {

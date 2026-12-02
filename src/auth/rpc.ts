@@ -82,13 +82,13 @@ export type SpeedTier = 'standard' | 'fast'
 export interface SpeedState {
   /** Explicit session speed, or the subagent's model default when supplied. */
   tier: SpeedTier
-  /** Codex model ids whose catalog advertises a fast tier. */
+  /** Model ids with fast mode: Codex models whose catalog advertises the fast tier, and Claude fast mode models. */
   fastModels: string[]
 }
 
 /** Session overrides plus persisted subagent model defaults. */
 export interface SpeedController {
-  /** Pass the current Codex model to resolve a subagent's default speed. */
+  /** Pass the current Codex or Claude model to resolve its remembered speed or a subagent default. */
   speed(sessionId: string, model?: string): Promise<SpeedState>
   /** Set the session override and remember it for this model across restarts when supplied. */
   setSpeed(sessionId: string, tier: SpeedTier, model?: string): Promise<void>
