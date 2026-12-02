@@ -52,10 +52,24 @@ export const SUBSCRIPTIONS_AUTH_ENDPOINTS = [
   'status', 'login', 'manual', 'cancel', 'logout', 'setDefault', 'usage',
   'image', 'video', 'prepareReset', 'consumeReset',
   'speed', 'setSpeed',
+  'setPoolCooldown',
   'proxyGet', 'proxySet', 'proxyTest',
   'modelDefaults', 'setModelDefault',
   'usageDashboard', 'accountUsage', 'clearUsageHistory',
 ] as const
+
+/**
+ * The Settings page's pool-cooldown switch: the effective value and the write
+ * path behind it. The plugin owns persistence, so a profile that only edits
+ * YAML keeps working; headless compositions get no controller and the
+ * endpoint is simply not answered.
+ */
+export interface PoolCooldownController {
+  /** Whether failures are currently remembered and skipped. */
+  get(): boolean
+  /** Persist the choice and apply it to the live pools. */
+  set(enabled: boolean): Promise<void>
+}
 
 /** Media types the attachment store accepts (ImageMediaType). */
 const IMAGE_MEDIA_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const
@@ -618,6 +632,7 @@ async function dispatch(
   signal: AbortSignal,
   providerSettings?: ProviderSettingsController,
   usageHistory?: UsageHistoryController,
+  poolCooldown?: PoolCooldownController,
 ): Promise<RpcResult<unknown>> {
   switch (endpoint) {
     case 'usageDashboard': {
@@ -670,7 +685,14 @@ async function dispatch(
         return [provider, { ...status, ...(displayName ? { displayName } : {}),
           ...(visibleModels === undefined ? {} : { visibleModels }),
           ...(enabled === false ? { enabled: false } : {}) }]
-      })) })
+      })), ...(poolCooldown === undefined ? {} : { poolCooldown: poolCooldown.get() }) })
+    }
+    case 'setPoolCooldown': {
+      if (poolCooldown === undefined) throw new BadRequest('pool cooldown is unavailable')
+      const enabled = (payload as { enabled?: unknown } | undefined)?.enabled
+      if (typeof enabled !== 'boolean') throw new BadRequest('enabled must be a boolean')
+      await poolCooldown.set(enabled)
+      return ok({ ok: true, cooldown: enabled })
     }
     case 'login': {
       const provider = readProvider(payload)
@@ -749,6 +771,7 @@ async function dispatch(
  * @param proxy - optional proxy-config controller backing `proxyGet`/`proxySet`/`proxyTest`.
  * @param modelDefaults - optional per-model default-effort state backing `modelDefaults`/`setModelDefault`.
  * @param usageHistory - optional usage reader backing `accountUsage`/`clearUsageHistory`.
+ * @param poolCooldown - optional pool-cooldown switch backing `setPoolCooldown`.
  */
 export function registerAuthRpc(
   ctx: Context,
@@ -758,6 +781,7 @@ export function registerAuthRpc(
   modelDefaults: ModelDefaultsController | undefined = undefined,
   providerSettings: ProviderSettingsController | undefined = undefined,
   usageHistory: UsageHistoryController | undefined = undefined,
+  poolCooldown: PoolCooldownController | undefined = undefined,
 ): void {
   // `connection` is not in this plugin's inject list (headless compositions
   // lack it), so its startup order is unconstrained: defer registration until
@@ -775,7 +799,7 @@ export function registerAuthRpc(
     const connection = ctx.get('connection') as HostConnectionHandle
     const handler: SubscriptionsRpcHandler = async (endpoint, payload, signal) => {
       try {
-        return await dispatch(controller, speed, proxy, modelDefaults, endpoint, payload, signal, providerSettings, usageHistory)
+        return await dispatch(controller, speed, proxy, modelDefaults, endpoint, payload, signal, providerSettings, usageHistory, poolCooldown)
       } catch (error) {
         return failure(error)
       }

@@ -132,6 +132,19 @@ export interface CoolingRecord {
   reason: string
 }
 
+/** Options for {@link PoolHealthRegistry}. */
+export interface PoolHealthOptions {
+  /**
+   * Whether failures are remembered at all (default `true`). A disabled
+   * registry never parks anything: the pool still fails over inside one
+   * request, but it stops refusing the account on the NEXT request, so a
+   * transient failure reaches the caller — and the host's own LLM retry
+   * policy — instead of being turned into a self-inflicted outage. Meant for
+   * single-account users whose retry loop lives above this plugin.
+   */
+  enabled?: boolean
+}
+
 /**
  * Cooldown registry keyed by {@link memberKey}. A member whose cooldown has
  * expired is simply available again — recovery is proven by the next real
@@ -139,6 +152,21 @@ export interface CoolingRecord {
  */
 export class PoolHealthRegistry {
   private readonly records = new Map<string, HealthRecord>()
+  private enabled: boolean
+
+  constructor(options: PoolHealthOptions = {}) {
+    this.enabled = options.enabled !== false
+  }
+
+  /**
+   * Turn recording on or off at runtime (the Settings toggle). Disabling
+   * clears what was already parked, so the switch takes effect for the very
+   * next request instead of waiting out the longest existing cooldown.
+   */
+  setEnabled(enabled: boolean): void {
+    this.enabled = enabled
+    if (!enabled) this.records.clear()
+  }
 
   /** Whether a member may serve: neither it nor its whole account is cooling. */
   isMemberAvailable(provider: ProviderId, account: string, model: string, now = Date.now()): boolean {
@@ -159,6 +187,10 @@ export class PoolHealthRegistry {
 
   /** Park a member for `cooldownMs`; a longer existing cooldown wins. */
   markUnavailable(key: string, cooldownMs: number, reason: string, now = Date.now()): void {
+    // A disabled registry records nothing, so no member is ever skipped on a
+    // later request. Failover inside the current request is unaffected: the
+    // caller walks its candidate list regardless of what is recorded here.
+    if (!this.enabled) return
     const until = now + cooldownMs
     const existing = this.records.get(key)
     if (existing !== undefined && existing.unavailableUntil > until) return

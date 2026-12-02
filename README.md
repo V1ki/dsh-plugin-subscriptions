@@ -195,6 +195,7 @@ Core plugin configuration in your DSH profile:
       strategy: quota_aware           # priority | quota_aware | quota_normalized
       switchMargin: 2                 # hysteresis factor for quota_aware / quota_normalized
       autoAccounts: true              # automatically pool shared catalog models across accounts
+      cooldown: true                  # remember failed members and skip them later; false leaves backing off to the host retry policy
       families:                       # optional explicit same-provider account list for a model
         claude-sonnet-5:
           - { provider: claude, model: claude-sonnet-5 }
@@ -205,6 +206,10 @@ Core plugin configuration in your DSH profile:
           - { provider: codex, model: gpt-5.6-sol }
           - { provider: grok, model: grok-4.6 }
 ```
+
+`pool.cooldown: false` disables member cooldown records: failover inside one request still works, but the failure is not remembered, so the next request retries the same account and backing off is left to the DSH retry engine or whatever third-party retry plugin you installed. Single-account setups should turn it off — otherwise one transient failure parks the only account for 60 s (codex may instead adopt the wait advertised in the SSE error) and every retry hits `every member is cooling down` immediately. Quota (429) and credential failures stop being remembered too, so pair it with your retry plugin's attempt cap.
+
+No file editing is required either: the **Remember failed accounts (cooldown)** switch in **Settings → Subscriptions** applies immediately to both the chat and image account pools and persists to `~/.dsh/plugins/subscriptions/pool-cooldown.json`. An explicit switch wins over `pool.cooldown`; when unset, the config value applies.
 
 To automatically wait out a disclosed 429 rate-limit window when a single account or an entire pool is cooling down (up to `rateLimit.maxWaitMs`), include [`@deepseek-ai/dsh-llm-retry`](https://www.npmjs.com/package/@deepseek-ai/dsh-llm-retry) in your profile composition:
 

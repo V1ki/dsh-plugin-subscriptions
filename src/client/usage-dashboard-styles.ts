@@ -670,8 +670,12 @@ body[data-ds-dark-theme] .dsh-usage-dashboard {
   max-width: 240px;
   padding: 9px 11px;
   border-radius: var(--dsw-radius-md, 10px);
-  background: var(--dsw-alias-tooltip-bg, var(--dsw-alias-bg-layer-2));
-  color: var(--dsw-alias-tooltip-label, var(--dsw-alias-label-primary));
+  /* --dsw-alias-tooltip-label does not exist in the shipped theme, so the old
+     fallback (label-primary) painted near-black text on the dark tooltip in
+     the light theme (1.4:1). The toast pair is dark-surface-on-both-themes and
+     stays readable: 13.9:1 light, 9.6:1 dark. */
+  background: var(--dsw-alias-tooltip-bg, var(--dsw-alias-toast-bg, #2c2c2e));
+  color: var(--dsw-alias-tooltip-label, var(--dsw-alias-toast-label, #fff));
   border: 0.5px solid var(--dsw-alias-border-l2);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
   font-size: 11px;
