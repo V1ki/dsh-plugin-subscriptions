@@ -113,7 +113,7 @@
 | `proxy.json` | `0600` | 可选的插件级 HTTP/HTTPS 代理地址、绕过列表以及可选的 Basic Auth 用户名/密码（密码永不回传给浏览器）。 | **可能包含代理密码。** 删除后会关闭插件代理并回退至宿主网络路由。 |
 | `provider-settings.json` | `0600` | 界面中保存的 provider 设置：服务商与模型显示名、账号别名、账号池参与开关与 `poolModels` 白名单、独立账号模型入口、可见模型列表、Codex/Grok 上下文窗口覆盖、Codex 子代理默认速度、Claude `promptCacheTtl` 覆盖、Antigravity 手动启用开关 `enabled`，以及按会话创建时间生效的 `toolHistory`。 | 可安全重置以恢复默认界面偏好；注意删除会将 Antigravity 重置为默认禁用，并清空自定义工具与账号设置。 |
 | `model-defaults.json` | `0600` | 在 **编辑模型列表** 中为各 provider 模型保存的默认推理强度覆盖。 | 可安全删除；模型恢复为跟随服务商默认推理强度。 |
-| `model-speeds.json` | `0600` | 按底层模型记住的 Codex 输入框上次速度选择（`standard` / `fast`）。 | 可安全删除；输入框速度重置为 `standard`。 |
+| `model-speeds.json` | `0600` | 按底层模型记住的 Codex 或 Claude 输入框上次速度选择（`standard` / `fast`）。 | 可安全删除；输入框速度重置为 `standard`。 |
 | `models.json` | 默认 | 已发现模型目录（含默认与非默认账号）及其能力元数据（`reasoning`、`contextWindow` 等）的本地缓存。 | **纯缓存文件。** 可安全删除，下次目录发现时自动重建。 |
 | `usage/` | 文件 `0600` | 按 provider 存放的聚合 token 计数、额度周期元数据（`meta.json`、`open.json`、`closed-YYYY.jsonl`、`pre-tracking.json`）及临时 `.lock` 锁文件。绝不存储提示词、凭据或逐请求日志，详见[用量统计、额度周期与缓存语义](./usage-tracking.zh.md)。 | 可安全删除（或在用量看板中点击 **清空历史**）；仅清除本地用量统计。 |
 | `images/` | 默认 | `image_generate` 生成与编辑后保存的图片文件。 | 可按需清理；历史对话中引用已删除文件的图片将无法再加载。 |

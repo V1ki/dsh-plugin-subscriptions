@@ -101,7 +101,7 @@ Automated publishing lives in `.github/workflows/release.yml` and triggers on pu
 │   ├── http.ts                      # Outbound proxy routing (proxy.json) & Happy Eyeballs timeout floor
 │   ├── provider-settings.ts         # Persistent per-provider UI preferences (provider-settings.json)
 │   ├── model-defaults.ts            # Per-model default reasoning efforts (model-defaults.json)
-│   ├── model-speeds.ts              # Codex composer speed persistence (model-speeds.json)
+│   ├── model-speeds.ts              # Codex and Claude composer speed persistence (model-speeds.json)
 │   ├── codex-budget-defaults.ts     # Codex fallback context window & local output reserve constants
 │   ├── antigravity-model-id.ts      # Antigravity family ID & quota scope helpers
 │   ├── compat.ts / json-text.ts     # Cross-host type/BOM helpers

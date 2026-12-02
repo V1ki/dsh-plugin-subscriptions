@@ -1,11 +1,12 @@
 /**
- * Codex Speed toggle: one small control in the composer's right tool row
+ * Speed toggle: one small control in the composer's right tool row
  * (`conversation.input.right`), switching the session between standard routing
- * and the fast (priority) service tier — the Codex desktop app's Speed menu.
+ * and fast mode: the Codex fast (priority) service tier, or Claude fast mode
+ * (`speed: "fast"`), the same switch as Claude Code's `/fast`.
  * The choice is per session and lives in the node half (in-memory); this
  * component holds only viewing state. The control renders nothing until the
- * first load proves the session's current model is a codex model whose catalog
- * advertises the fast tier.
+ * first load proves the session's current model is a codex or claude model that
+ * supports fast mode.
  *
  * Every color resolves through a `--dsw-alias-*` design token and every
  * user-visible string goes through the locale `t` of the
@@ -29,10 +30,20 @@ export interface SpeedState {
   fastModels: string[]
 }
 
+/** Providers whose models can run in fast mode. */
+export const SPEED_PROVIDERS: readonly string[] = ['codex', 'claude']
+
+/** Whether a provider has a Speed toggle at all. */
+function hasSpeed(provider: string | undefined): boolean {
+  return provider !== undefined && SPEED_PROVIDERS.includes(provider)
+}
+
 /** What {@link SpeedSelect} renders from: visibility plus the current tier. */
 export interface SpeedSelectState {
   visible: boolean
   model?: string
+  /** Provider of the visible model; picks the fast tier's description. */
+  provider?: string
   tier: SpeedTier
 }
 
@@ -91,16 +102,16 @@ export function createSpeedLoader(
     const directory = directories?.directoryFor(sessionId)
     const current = (await directory?.load())?.current ?? null
     const state = await callSubscriptionsAuth<SpeedState>(connection.rpc, 'speed', {
-      sessionId, ...(current?.provider === 'codex' ? { model: current.model } : {}),
+      sessionId, ...(hasSpeed(current?.provider) ? { model: current!.model } : {}),
     })
-    const visible = current !== null && current.provider === 'codex'
+    const visible = current !== null && hasSpeed(current.provider)
       && state.fastModels.includes(current.model)
     // Selection may change while the speed RPC is pending.
     const latest = (await directory?.load())?.current ?? null
     if (latest?.provider !== current?.provider || latest?.model !== current?.model) {
       throw new Error('Model changed while loading speed')
     }
-    return { visible, tier: state.tier, ...(visible && current ? { model: current.model } : {}) }
+    return { visible, tier: state.tier, ...(visible && current ? { model: current.model, provider: current.provider } : {}) }
   }
 }
 
@@ -114,10 +125,10 @@ export function createSpeedSetter(
     try {
       const directories = models?.()
       const current = directories === undefined ? null : (await directories.directoryFor(sessionId).load()).current
-      if (models !== undefined && current?.provider !== 'codex') return false
+      if (models !== undefined && !hasSpeed(current?.provider)) return false
       if (displayedModel !== undefined && current?.model !== displayedModel) return false
       await callSubscriptionsAuth(connection.rpc, 'setSpeed', {
-        sessionId, tier, ...(current?.provider === 'codex' ? { model: current.model } : {}),
+        sessionId, tier, ...(hasSpeed(current?.provider) ? { model: current!.model } : {}),
       })
       return true
     } catch {
@@ -132,6 +143,12 @@ function fallbackTranslate(key: SubscriptionsKey): string {
 }
 
 const TIERS: readonly SpeedTier[] = ['standard', 'fast']
+
+/** Locale key describing one tier; Claude fast mode bills usage credits, so it says so. */
+export function fastDescriptionKey(tier: SpeedTier, provider: string | undefined): SubscriptionsKey {
+  if (tier !== 'fast') return 'speedStandardDescription'
+  return provider === 'claude' ? 'speedFastDescriptionClaude' : 'speedFastDescription'
+}
 
 /**
  * The composer Speed control: a trigger reading `速度 · 快速`/`速度 · 标准`
@@ -229,7 +246,7 @@ export function SpeedSelect({ loadSpeed, setSpeed, t }: SpeedSelectProps) {
   const tierName = (tier: SpeedTier): string =>
     translate(tier === 'fast' ? 'speedFast' : 'speedStandard')
   const tierDescription = (tier: SpeedTier): string =>
-    translate(tier === 'fast' ? 'speedFastDescription' : 'speedStandardDescription')
+    translate(fastDescriptionKey(tier, state.provider))
   const triggerLabel = `${translate('speed')} · ${tierName(state.tier)}`
 
   return (
