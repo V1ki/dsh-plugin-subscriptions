@@ -484,12 +484,18 @@ test('SubscriptionsPage renders unified top tabs (default usage, switchable to s
   assert.match(settingsHtml, /dsh-subscriptions-embedded-aside/)
   assert.match(settingsHtml, /dsh-subscription-select-chevron/)
   assert.doesNotMatch(settingsHtml, /dsh-subscriptions-page-settings-wrap/)
-  assert.doesNotMatch(settingsHtml, /已移至侧边栏「用量」页面/)
+  assert.doesNotMatch(settingsHtml, /在用量看板中查看/)
 
-  // Standalone Settings page (for backwards compatibility) keeps classic 1-column layout and sidebar Usage hint
+  // Standalone Settings page (for backwards compatibility) keeps classic 1-column layout and the dashboard pointer
   const standaloneHtml = renderToStaticMarkup(createElement(SubscriptionsSection, { rpc: fakeRpc, t: tZh }))
-  assert.match(standaloneHtml, /已移至侧边栏「用量」页面/)
+  assert.match(standaloneHtml, /在用量看板中查看/)
   assert.doesNotMatch(standaloneHtml, /dsh-subscriptions-embedded-grid/)
+  // Without the optional layout service the section renders no dashboard button.
+  assert.doesNotMatch(standaloneHtml, /打开用量看板/)
+  const openableHtml = renderToStaticMarkup(createElement(SubscriptionsSection, {
+    rpc: fakeRpc, t: tZh, openUsageDashboard() {}, close() {},
+  }))
+  assert.match(openableHtml, /打开用量看板/)
 })
 
 test('ClearUsageHistoryDialog renders scope selector and Cancel button cleanly', () => {

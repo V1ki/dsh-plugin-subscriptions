@@ -62,10 +62,13 @@ const rpc = { call: async (_channel: string, method: string, payload: any) => {
 function SettingsFixture() {
   const [open, setOpen] = useState(true)
   const [connection, setConnection] = useState(rpc)
+  const [dashboardOpen, setDashboardOpen] = useState(false)
   return <>
     <button onClick={() => setConnection({ ...rpc })}>Switch connection</button>
     <button onClick={() => setOpen(!open)}>Toggle settings</button>
-    {open && <SubscriptionsSection rpc={connection} />}
+    {open && <SubscriptionsSection rpc={connection}
+      openUsageDashboard={() => setDashboardOpen(true)} close={() => setOpen(false)} />}
+    {dashboardOpen && <h1>Usage dashboard</h1>}
   </>
 }
 createRoot(document.getElementById('root')!).render(<SettingsFixture />)

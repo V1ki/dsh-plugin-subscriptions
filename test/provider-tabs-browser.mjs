@@ -23,7 +23,12 @@ try {
     const page = await browser.newPage({ viewport: { width, height: 900 }, reducedMotion })
     page.setDefaultTimeout(5000)
     page.on('pageerror', error => errors.push(error.message))
-    await page.setContent('<meta charset="utf-8"><style>body{margin:0;font:14px system-ui;--dsw-alias-label-primary:#111;--dsw-alias-bg-layer-3:#ddd;--dsw-alias-state-business-primary:#2455aa;--dsw-focus-ring-color:#2455aa}</style><div id="root"></div>')
+    await page.route('**/*', route => route.abort())
+    await page.route('https://subscriptions.example.test/', route => route.fulfill({
+      contentType: 'text/html',
+      body: '<meta charset="utf-8"><style>body{margin:0;font:14px system-ui;--dsw-alias-label-primary:#111;--dsw-alias-bg-layer-3:#ddd;--dsw-alias-state-business-primary:#2455aa;--dsw-focus-ring-color:#2455aa}</style><div id="root"></div>',
+    }))
+    await page.goto('https://subscriptions.example.test/')
     await page.addScriptTag({ content: code })
     await page.getByRole('tablist').waitFor()
     return page
@@ -89,6 +94,18 @@ try {
   assert.equal(await reopen.getByText('updated@example.test', { exact: true }).count(), 0)
   await reopen.evaluate(() => window.finishReopen())
   await reopen.getByText('updated@example.test', { exact: true }).waitFor()
+
+  await reopen.getByLabel('Left sidebar entry', { exact: true }).selectOption('hidden')
+  await toggle.click()
+  await reopen.evaluate(() => { window.reopenPending = new Promise(resolve => { window.finishReopen = resolve }) })
+  await toggle.click()
+  await reopen.getByText('updated@example.test', { exact: true }).waitFor()
+  assert.equal(await reopen.getByLabel('Left sidebar entry', { exact: true }).inputValue(), 'hidden')
+  assert.equal(await previewManage.isDisabled(), true)
+  await reopen.getByRole('button', { name: 'Open usage dashboard', exact: true }).click()
+  await reopen.getByRole('heading', { name: 'Usage dashboard', exact: true }).waitFor()
+  await reopen.getByRole('tablist').waitFor({ state: 'detached' })
+  await reopen.evaluate(() => window.finishReopen())
   await reopen.close()
 
   const page = await setup()
