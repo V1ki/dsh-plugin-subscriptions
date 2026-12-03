@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { readUsageBadgeMode, setUsageBadgeMode, subscribeUsageBadgeMode, readQuotaDisplayMode, setQuotaDisplayMode, subscribeQuotaDisplayMode } from '../src/client/usage-badge-preferences.js'
+import { readUsageBadgeMode, setUsageBadgeMode, subscribeUsageBadgeMode, readQuotaDisplayMode, setQuotaDisplayMode, subscribeQuotaDisplayMode, readSidebarEntry, setSidebarEntry, subscribeSidebarEntry } from '../src/client/usage-badge-preferences.js'
 const { UsageBadgeDisplaySetting } = await import('../src/client/UsageBadgeDisplaySetting.js')
 import { en, zh } from '../src/client/locales.js'
 
@@ -29,13 +29,28 @@ function withBrowser(run: (browser: Browser) => void): void {
 
 test('display preference defaults safely without a browser and renders bilingual settings', () => {
   assert.equal(readUsageBadgeMode(), 'recent')
+  assert.equal(readSidebarEntry(), 'shown')
   for (const dictionary of [en, zh]) {
     const html = renderToStaticMarkup(createElement(UsageBadgeDisplaySetting, { t: key => dictionary[key] }))
     assert.ok(html.includes(dictionary.usageBadgeDisplay))
     assert.ok(html.includes(dictionary.usageBadgeDisplayHidden))
     assert.ok(html.includes(dictionary.usageBadgeDisplayRecent))
-    assert.equal((html.match(/<option /g) ?? []).length, 4)
+    assert.ok(html.includes(dictionary.sidebarEntry))
+    assert.ok(html.includes(dictionary.sidebarEntryShown))
+    assert.ok(html.includes(dictionary.sidebarEntryHidden))
+    // Two options per control: badge, quota, and the sidebar launcher.
+    assert.equal((html.match(/<option /g) ?? []).length, 6)
+    // The dashboard button belongs to the Settings host, which injects it.
+    assert.ok(!html.includes(dictionary.openUsageDashboard))
     assert.ok(html.includes('<label'))
+  }
+  for (const dictionary of [en, zh]) {
+    const html = renderToStaticMarkup(createElement(UsageBadgeDisplaySetting, {
+      t: key => dictionary[key],
+      onOpenUsageDashboard: () => {},
+    }))
+    assert.ok(html.includes(dictionary.openUsageDashboard))
+    assert.ok(html.includes('type="button"'))
   }
 })
 
@@ -121,4 +136,34 @@ test('quota mode defaults to used and remains independent from legacy hiding', (
   assert.throws(() => setQuotaDisplayMode('remaining'), { name: 'QuotaExceededError' })
   assert.equal(updates, 2)
   unsubscribe()
+}))
+
+const sidebarKey = 'dsh.subscriptions.sidebarEntry'
+test('sidebar launcher defaults to shown and toggles independently of the badge', () => withBrowser(browser => {
+  assert.equal(readSidebarEntry(), 'shown')
+  let updates = 0
+  const unsubscribe = subscribeSidebarEntry(() => { updates++ })
+  setSidebarEntry('hidden')
+  assert.equal(readSidebarEntry(), 'hidden')
+  assert.equal(browser.values.get(sidebarKey), 'hidden')
+  assert.equal(readUsageBadgeMode(), 'recent')
+  assert.equal(updates, 1)
+  setUsageBadgeMode('hidden')
+  assert.equal(readSidebarEntry(), 'hidden')
+  assert.equal(updates, 1)
+  browser.values.set(sidebarKey, 'collapsed')
+  assert.equal(readSidebarEntry(), 'shown')
+  assert.throws(() => Reflect.apply(setSidebarEntry, undefined, ['collapsed']), TypeError)
+  const storage = new Event('storage')
+  Object.defineProperty(storage, 'key', { value: sidebarKey })
+  browser.dispatchEvent(storage)
+  assert.equal(updates, 2)
+  unsubscribe()
+}))
+
+test('sidebar launcher reads fall back to shown when storage is blocked', () => withBrowser(browser => {
+  browser.localStorage.getItem = () => { throw new DOMException('denied', 'SecurityError') }
+  assert.equal(readSidebarEntry(), 'shown')
+  browser.localStorage.setItem = () => { throw new DOMException('full', 'QuotaExceededError') }
+  assert.throws(() => setSidebarEntry('hidden'), { name: 'QuotaExceededError' })
 }))

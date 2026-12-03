@@ -168,6 +168,8 @@ export interface SubscriptionsSectionInjected {
   rpc: ConnectionHandle['rpc']
   /** Section copy: translate a 'settings.subscriptions' key with `{name}` template params. */
   t: (key: SubscriptionsKey, params?: Record<string, unknown>) => string
+  /** Selects the dashboard page; absent on hosts without the optional layout service. */
+  openUsageDashboard?: (() => void) | undefined
 }
 
 /**
@@ -179,6 +181,8 @@ export type SubscriptionsSectionProps = Partial<SubscriptionsSectionInjected> & 
   hideUsageHint?: boolean
   /** Expand section max-width comfortably when rendered inside the full-width sidebar page. */
   embedded?: boolean
+  /** Close the Settings panel; the shell supplies it, embedded renders do not get one. */
+  close?: () => void
 }
 
 /** Card display metadata, in page order (names are brand names, not translated). */
@@ -538,8 +542,17 @@ export function modelDefaultsSignature(
 export function SubscriptionsSection(props: SubscriptionsSectionProps) {
   const quotaMode = useQuotaDisplayMode()
   const quotaNow = useQuotaClock()
-  const { rpc, hideUsageHint = false, embedded = false } = props
+  const { rpc, hideUsageHint = false, embedded = false, close, openUsageDashboard } = props
   const t = props.t ?? fallbackTranslate
+  // Settings → Subscriptions must stay a way into the dashboard once the
+  // sidebar launcher is hidden; the shell owns the Settings dialog, so the
+  // section closes it after asking the layout service for the page.
+  const openDashboard = openUsageDashboard === undefined || embedded
+    ? undefined
+    : (): void => {
+        openUsageDashboard()
+        close?.()
+      }
   const [statuses, setStatuses] = useState<Partial<Record<SubscriptionProvider, ProviderStatus>>>({})
   // Undefined until a status snapshot arrives or the user chooses a tab.
   const [selectedProvider, setSelectedProvider] = useState<SubscriptionProvider>()
@@ -1305,7 +1318,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
               {providerPanels}
             </div>
             <aside className="dsh-subscriptions-embedded-aside">
-              <UsageBadgeDisplaySetting t={t} />
+              <UsageBadgeDisplaySetting t={t} onOpenUsageDashboard={openDashboard} />
               {proxyCardNode}
             </aside>
           </div>
@@ -1317,7 +1330,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
             {providerPanels}
           </div>
           <div style={styles.separator} />
-          <UsageBadgeDisplaySetting t={t} />
+          <UsageBadgeDisplaySetting t={t} onOpenUsageDashboard={openDashboard} />
           {proxyCardNode}
         </>
       )}
