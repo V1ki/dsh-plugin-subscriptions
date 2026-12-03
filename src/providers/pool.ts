@@ -25,7 +25,7 @@ import type { ProviderId } from '../auth/store.js'
 import type { AccountAwareAdapter } from './accounts.js'
 import type { ConcretePoolMember, PoolDefinition, PoolMemberRef } from './pool-family.js'
 import { poolKey } from './pool-family.js'
-import { accountKey, classifyPoolFailure, memberKey, PoolHealthRegistry } from './pool-health.js'
+import { accountKey, classifyPoolFailure, isQuotaCooldownReason, memberKey, PoolHealthRegistry } from './pool-health.js'
 import type { MemberQuota, PoolUsageTracker } from './pool-usage.js'
 import { llmErrorFromFailure, withAbortSignal } from './common.js'
 import { streamAccountWithReplay, type RequestEndObserver } from './replay.js'
@@ -361,9 +361,20 @@ export class PoolAdapter extends LlmAdapter {
     members: ConcretePoolMember[],
     sessionId: GenerateOptions['sessionId'],
   ): Promise<ConcretePoolMember[]> {
-    const usable = members.filter(member =>
-      this.options.adapters[member.provider] !== undefined
-      && this.options.health.isMemberAvailable(member.provider, member.account, member.model))
+    const routable = members.filter(member => this.options.adapters[member.provider] !== undefined)
+    const healthy = routable.filter(member =>
+      this.options.health.isMemberAvailable(member.provider, member.account, member.model))
+    // A quota park is one request's reading of a window, not a verdict on the
+    // account: the provider may have reopened the window since, or the 429 may
+    // have been a burst that the usage snapshot never corroborated. So a member
+    // parked ONLY by quota-derived records is re-checked against the
+    // authoritative snapshot, and released when that snapshot still shows
+    // quota. Auth, suspension and plan-availability parks are NOT re-checked —
+    // no usage lookup can contradict them.
+    const quarantined = routable.filter(member => !healthy.includes(member)
+      && this.options.health.blockingRecords(member.provider, member.account, member.model)
+        .every(record => isQuotaCooldownReason(record.reason)))
+    const usable = [...healthy, ...await this.releaseContradictedParks(quarantined)]
     if (usable.length === 0) return []
     const quotas = new Map<ConcretePoolMember, MemberQuota>(
       await Promise.all(usable.map(async member => [member, await this.options.usage.quotaFor(member, this.options.strategy === 'quota_normalized')] as const)),
@@ -411,6 +422,50 @@ export class PoolAdapter extends LlmAdapter {
       quotaFull.unshift(stickyMember)
     }
     return [...scored, ...quotaFull]
+  }
+
+  /**
+   * Release quota-derived parks that the authoritative usage snapshot
+   * contradicts, and drop the accounts it does not corroborate.
+   *
+   * A member here is cooling down only because a request was rejected with a
+   * quota/rate-limit status. That one response cannot speak for a subscription
+   * window that reopens hours later, and it never arrives again once the pool
+   * stops sending requests — so without this reconciliation the park outlives
+   * the condition it describes and every model on the account stays unreachable
+   * for the whole disclosed window.
+   *
+   * The snapshot decides. A member still reporting an exhausted applicable
+   * window keeps its park (the ordinary exhaustion path then skips it, with a
+   * message naming quota rather than a wall-clock wait). A member reporting
+   * live quota has already been cleared by
+   * {@link PoolHealthRegistry.clearQuotaCooldowns} and joins the candidates;
+   * if it is genuinely still rejected the next attempt re-parks it, now with a
+   * capped cooldown.
+   * @param members - members parked only by quota-derived records.
+   * @returns the members the snapshot says may serve now.
+   */
+  private async releaseContradictedParks(members: ConcretePoolMember[]): Promise<ConcretePoolMember[]> {
+    if (members.length === 0) return []
+    const normalized = this.options.strategy === 'quota_normalized'
+    const released = await Promise.all(members.map(async member => {
+      let quota: MemberQuota
+      try {
+        quota = await this.options.usage.quotaFor(member, normalized)
+      } catch {
+        // An unreadable snapshot is not evidence the window reopened: keep the
+        // park, which expires on its own now that it is capped.
+        return undefined
+      }
+      if (quota.exhausted === true) return undefined
+      const freed = this.options.health.clearQuotaCooldowns(member.provider, member.account)
+      if (freed === 0) return undefined
+      this.options.onWarn(
+        `pool: released ${memberLabel(member)} from a quota cooldown — the usage snapshot still reports available quota`,
+      )
+      return member
+    }))
+    return released.filter((member): member is ConcretePoolMember => member !== undefined)
   }
 
   /** Pin the serving member to the session (with bounded memory). */
