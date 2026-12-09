@@ -11,9 +11,10 @@
  * (the request itself is at fault and another account would fail alike).
  */
 
+import { ACCOUNT_SUSPENDED_CODE } from './common.js'
+import { GOOGLE_ALLOWANCE_LIMIT_CODE } from './google-ai-ultra-errors.js'
 import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError, QUOTA_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
 import type { ProviderId } from '../auth/store.js'
-import { ACCOUNT_SUSPENDED_CODE } from './common.js'
 
 /** Registry key for one pool member. */
 export function memberKey(provider: ProviderId, account: string, model: string): string {
@@ -43,14 +44,9 @@ export type PoolFailureAction =
 
 /**
  * Providers whose quota windows are model-scoped, so a quota failure on one
- * model says nothing about its siblings (Claude's Opus/Sonnet lanes;
- * Antigravity's per-model quotas, whose 429 names the exhausted model and
- * can disclose a reset 35 hours out that must not park its Gemini siblings).
- * Every other provider meters the account as a whole: one member hitting the
- * wall means its siblings on the SAME account would too, so the cooldown
- * parks the account (other accounts of the provider are unaffected).
+ * model says nothing about its siblings (for example, Claude’s Opus/Sonnet lanes).
  */
-const MODEL_SCOPED_QUOTA_PROVIDERS: ReadonlySet<ProviderId> = new Set(['claude', 'antigravity'])
+const MODEL_SCOPED_QUOTA_PROVIDERS: ReadonlySet<ProviderId> = new Set(['claude'])
 
 /** The `retry-after` an adapter propagated through `httpLlmError`, when any. */
 function retryAfterMs(error: LlmError): number | undefined {
@@ -74,6 +70,7 @@ function retryAfterMs(error: LlmError): number | undefined {
  */
 export function classifyPoolFailure(error: unknown, provider: ProviderId): PoolFailureAction {
   if (!(error instanceof LlmError)) return { action: 'throw' }
+  if (error.code === GOOGLE_ALLOWANCE_LIMIT_CODE) return { action: 'switch' }
   switch (error.code) {
     case QUOTA_EXCEEDED_CODE:
     case 'RATE_LIMIT':
@@ -84,16 +81,6 @@ export function classifyPoolFailure(error: unknown, provider: ProviderId): PoolF
         scope: MODEL_SCOPED_QUOTA_PROVIDERS.has(provider) ? 'member' : 'account',
       }
     case ACCOUNT_SUSPENDED_CODE:
-      // A ToS ban is a permanent state of the account, not a credential fault
-      // that a re-login clears, and retrying the same account can never succeed:
-      // only a Google appeal lifts it. The pool therefore has to park it exactly
-      // as it parks a rejected credential — switch away from every member of the
-      // account — while the surfaced code keeps the real reason visible. The
-      // cooldown deliberately stays AUTH_COOLDOWN_MS rather than something
-      // longer: nothing here can tell a banned account from one whose appeal
-      // succeeded, and a day-long park is already long enough that the member is
-      // not retried within a session.
-      return { action: 'switch', cooldownMs: AUTH_COOLDOWN_MS, reason: error.code, scope: 'account' }
     case 'AUTH':
     case 'INVALID_CREDENTIAL':
     case 'MISSING_CREDENTIAL':

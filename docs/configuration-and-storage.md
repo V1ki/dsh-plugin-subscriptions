@@ -14,7 +14,7 @@ Configure the plugin under its entry in your DSH composition (`name: dsh-plugin-
 - id: llm-subscriptions
   name: dsh-plugin-subscriptions
   config:
-    providers: [codex, claude, grok, copilot, antigravity]
+    providers: [codex, claude, grok, copilot, google-ai-ultra]
     # codexClientVersion: '0.153.4'
     streamIdleTimeoutMs: 300000
     claudePromptCacheTtl: 5m
@@ -27,12 +27,10 @@ Configure the plugin under its entry in your DSH composition (`name: dsh-plugin-
     #     - { id: gpt-5.6-sol, name: GPT-5.6 Sol, contextWindow: 272000, inputModalities: [text, image] }
     #   copilot:
     #     - { id: gpt-5.6-sol, wire: responses }
-    # antigravity:
+    # googleAiUltra:
     #   clientId: '...'
     #   clientSecret: '...'
-    #   baseURL: 'https://daily-cloudcode-pa.googleapis.com'
-    #   userAgent: '...'
-    #   onboard: true
+    #   baseURL: 'https://generativelanguage.googleapis.com/v1beta'
     pool:
       enabled: true
       strategy: quota_aware
@@ -46,7 +44,7 @@ Configure the plugin under its entry in your DSH composition (`name: dsh-plugin-
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `providers` | `('codex' \| 'claude' \| 'grok' \| 'copilot' \| 'antigravity')[]` | All five | Subset of provider routes to register. Note: Antigravity also remains disabled by default until manually opted in via **Settings → Subscriptions** (`provider-settings.json`). |
+| `providers` | `('codex' \| 'claude' \| 'grok' \| 'copilot' \| 'google-ai-ultra')[]` | All five | Subset of provider routes to register. |
 | `codexClientVersion` | `string` | Auto (npm `@openai/codex` latest, fallback `0.153.4`) | Explicit `client_version` sent to the Codex `/models` catalog endpoint. When set, takes precedence and disables automatic npm lookup. Requires restarting DSH after change. |
 | `streamIdleTimeoutMs` | `number` (≥ `1`) | `300000` (5 min) | Maximum provider idle time in milliseconds while a single stream read is outstanding. |
 | `claudePromptCacheTtl` | `'5m' \| '1h'` | `'5m'` | Default Anthropic prompt-cache lifetime for Claude main conversations. Can be overridden without restart in **Settings → Subscriptions → Claude → Manage** (`provider-settings.json`). Compaction and session-title requests stay on `5m`. |
@@ -61,7 +59,7 @@ Configure the plugin under its entry in your DSH composition (`name: dsh-plugin-
 
 ### `models.<provider>` Options
 
-Each provider (`codex`, `claude`, `grok`, `copilot`, `antigravity`) accepts an optional array of manual `ModelEntry` items. Supplying a non-empty list overrides live catalog discovery for that provider; an empty or omitted list keeps discovery/built-in defaults.
+Each provider (`codex`, `claude`, `grok`, `copilot`, `google-ai-ultra`) accepts an optional array of manual `ModelEntry` items. A non-empty list overrides live catalog discovery. For Google AI Ultra, any explicit list replaces the fixed catalog, and omitting the list uses the built-ins.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -72,15 +70,17 @@ Each provider (`codex`, `claude`, `grok`, `copilot`, `antigravity`) accepts an o
 | `inputModalities` | `('text' \| 'image')[]` | No | Supported input modalities. |
 | `wire` | `'chat-completions' \| 'responses'` | No | **Copilot only.** Pins a manual model to `/chat/completions` or `/responses` (pinning `chat-completions` also opts out of automatic tools+effort rerouting to `/responses`). |
 
-### `antigravity` Options
+### `googleAiUltra` options
 
-| Key | Type | Default | Description |
-| --- | --- | --- | --- |
-| `antigravity.clientId` | `string` | Bundled desktop client | Custom Google OAuth client ID. Overrides `ANTIGRAVITY_CLIENT_ID` and the bundled client. |
-| `antigravity.clientSecret` | `string` (secret) | Bundled desktop secret (only with bundled ID) | Optional Google OAuth client secret paired with `antigravity.clientId`. A custom client ID never inherits the bundled secret, and a secret without a matching ID from the same source is rejected. |
-| `antigravity.baseURL` | `string` | Auto (`daily` → `prod` fallback) | Pins a single upstream origin instead of trying the daily endpoint with production fallback on transport/404/502/503/504 errors. |
-| `antigravity.userAgent` | `string` | Built-in CLI user-agent | Overrides the `User-Agent` sent to Antigravity endpoints. |
-| `antigravity.onboard` | `boolean` | `true` | Controls automatic Cloud AI Companion project onboarding during login. |
+| Key | Default | Description |
+| --- | --- | --- |
+| `googleAiUltra.clientId` | Unset | Google-approved Desktop OAuth client ID. |
+| `googleAiUltra.clientSecret` | Unset | Matching client secret, marked secret in the config schema. |
+| `googleAiUltra.baseURL` | `https://generativelanguage.googleapis.com/v1beta` | Custom Interactions API base URL. The version segment is normalized to `v1beta`. Use HTTPS for remote origins. |
+
+OAuth credentials are read from **Settings → Subscriptions → Google AI Ultra** first, then plugin config, then the environment. Settings stores `oauthClientId` and `oauthClientSecret`. The environment uses `GOOGLE_AI_ULTRA_CLIENT_ID` and `GOOGLE_AI_ULTRA_CLIENT_SECRET`. Each source that supplies either field must supply both. Clearing the Settings pair restores fallback to config and the environment. The browser only receives whether a secret has been saved.
+
+The plugin skips legacy `antigravity` auth entries, provider preferences, tool history, and usage files. If your plugin configuration explicitly lists the former provider, replace that ID with `google-ai-ultra` and configure an approved OAuth client.
 
 ### `pool` Options
 
@@ -99,8 +99,8 @@ Each provider (`codex`, `claude`, `grok`, `copilot`, `antigravity`) accepts an o
 | Variable | Scope | Behavior & Precedence |
 | --- | --- | --- |
 | `CLAUDE_CONFIG_DIR` | Claude credential import | Directory where the plugin looks for Claude Code's `.credentials.json` file (defaults to `~/.claude`). On macOS, Keychain is also checked for Claude Code credentials. |
-| `ANTIGRAVITY_CLIENT_ID` | Antigravity OAuth | Custom Google OAuth client ID. Precedence: `config.antigravity.clientId` → `ANTIGRAVITY_CLIENT_ID` → bundled desktop client. |
-| `ANTIGRAVITY_CLIENT_SECRET` | Antigravity OAuth | Optional Google OAuth client secret paired with `ANTIGRAVITY_CLIENT_ID`. Never mixed with a client ID from another source. |
+| `GOOGLE_AI_ULTRA_CLIENT_ID` | Google AI Ultra OAuth | Google-approved Desktop OAuth client ID. |
+| `GOOGLE_AI_ULTRA_CLIENT_SECRET` | Google AI Ultra OAuth | Secret paired with the client ID in the same environment layer. |
 | `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` | Host-managed proxy | Handled by DSH's global undici dispatcher when the plugin's own proxy override (`proxy.json`) is disabled or bypassed. Note that host environment variables are inherited by child commands, whereas credentials in `proxy.json` remain private to this plugin. |
 
 ## Local Data Layout
@@ -111,7 +111,7 @@ All persistent plugin state lives under `~/.dsh/plugins/subscriptions/` (resolve
 | --- | --- | --- | --- |
 | `auth.json` | `0600` | OAuth access/refresh tokens, expiry timestamps, account keys, default-account pointers, and legacy key aliases for all five providers. On first read, if absent, automatically migrates and removes legacy `~/.dsh/plugins/router/auth.json`. | **Contains credentials.** Deleting logs out every subscription account. |
 | `proxy.json` | `0600` | Optional plugin-scoped HTTP/HTTPS proxy URL, bypass list, and optional basic-auth username/password (the password is never returned to the browser). | **May contain proxy password.** Deleting disables the plugin proxy override and falls back to host routing. |
-| `provider-settings.json` | `0600` | UI-managed provider settings: provider/model display names, account aliases, pool participation and `poolModels` allowlists, independent account entries, visible model lists, Codex/Grok context window overrides, Codex subagent speed defaults, Claude `promptCacheTtl` override, Antigravity opt-in `enabled` flag, and creation-time `toolHistory`. | Safe to reset if you want default UI preferences; note that deleting also resets Antigravity to disabled and clears custom tool/account preferences. |
+| `provider-settings.json` | `0600` | UI-managed provider settings: provider/model display names, account aliases, pool participation and `poolModels` allowlists, independent account entries, visible model lists, Codex/Grok context window overrides, Codex subagent speed defaults, Claude `promptCacheTtl` override, Google AI Ultra OAuth credentials under `providers["google-ai-ultra"]`, and creation-time `toolHistory`. | Deleting removes saved UI preferences and the OAuth client configured in Settings. |
 | `model-defaults.json` | `0600` | Per-provider, per-model default reasoning effort overrides saved from **Edit model list**. | Safe to delete; models revert to following provider defaults. |
 | `model-speeds.json` | `0600` | Last remembered Codex composer Speed choice (`standard` / `fast`) per underlying model. | Safe to delete; composer speed resets to `standard`. |
 | `models.json` | default | Cached discovered model catalogs (default and non-default accounts) with capability metadata (`reasoning`, `contextWindow`, etc.). | **Cache only.** Safe to delete; repopulated on the next catalog discovery. |

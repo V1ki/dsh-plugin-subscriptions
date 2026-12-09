@@ -125,7 +125,6 @@ function sampleResponse(overrides: Partial<UsageDashboardResponse> = {}): UsageD
         ],
       },
       { provider: 'grok', totalTokens: 0, accounts: [] },
-      { provider: 'antigravity', totalTokens: 0, accounts: [] },
     ],
     summary: {
       totalTokens: 3_750_000,
@@ -303,7 +302,6 @@ function sampleResponse(overrides: Partial<UsageDashboardResponse> = {}): UsageD
       codex: { provider: 'codex', accounts: 1, from: now - 86_400_000, to: now, earlierHistory: false },
       claude: { provider: 'claude', accounts: 2, from: now - 172_800_000, to: now, earlierHistory: true },
       grok: { provider: 'grok', accounts: 0, earlierHistory: false },
-      antigravity: { provider: 'antigravity', accounts: 0, earlierHistory: false },
     },
     cleared: false,
     trackingStartedAt: now - 86_400_000 * 30,
@@ -424,7 +422,6 @@ test('UsageDashboardView renders empty, cleared, and RPC error states cleanly', 
       { provider: 'codex', totalTokens: 0, accounts: [] },
       { provider: 'claude', totalTokens: 0, accounts: [] },
       { provider: 'grok', totalTokens: 0, accounts: [] },
-      { provider: 'antigravity', totalTokens: 0, accounts: [] },
     ],
     summary: {
       totalTokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,

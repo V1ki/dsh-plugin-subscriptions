@@ -10,7 +10,6 @@ export const TRACKED_PROVIDERS: readonly { id: TrackedProvider; name: string; co
   { id: 'codex', name: 'Codex', colorVar: 'var(--dsh-provider-codex, #10a37f)' },
   { id: 'claude', name: 'Claude', colorVar: 'var(--dsh-provider-claude, #d97757)' },
   { id: 'grok', name: 'Grok', colorVar: 'var(--dsh-provider-grok, #7c6cff)' },
-  { id: 'antigravity', name: 'Antigravity', colorVar: 'var(--dsh-provider-antigravity, #3b82f6)' },
 ]
 
 export function providerDisplayName(provider: TrackedProvider): string {

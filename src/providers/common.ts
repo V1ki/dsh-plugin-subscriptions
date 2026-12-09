@@ -16,7 +16,7 @@ import {
   ReasoningEffortId,
 } from '@deepseek-ai/dsh-llm'
 import type { ProviderRequestId } from '@deepseek-ai/dsh-llm'
-import { durationMs, rateLimitDiagnostics, retryAfterInstant, waitFromReset } from './rate-limit.js'
+import { rateLimitDiagnostics, retryAfterInstant, waitFromReset } from './rate-limit.js'
 import type { RateLimitResetReader } from './rate-limit.js'
 
 /** One configured model catalog entry. */
@@ -132,7 +132,7 @@ export interface HttpLlmErrorOptions {
  * Decide whether a 403 body reports an account Google has disabled for a
  * terms-of-service violation.
  *
- * Antigravity and Cloud Code Private API answer a ToS ban with a Google RPC
+ * Some Google-backed routes answer a ToS ban with a Google RPC
  * error carrying `details[].reason: "TOS_VIOLATION"`, an appeal URL, and the
  * wording "This service has been disabled in this account for violation of
  * Terms of Service". That is a permanent state of the account, not a rejected
@@ -186,11 +186,6 @@ export async function httpLlmError(
     ? `${label} error (HTTP ${String(response.status)})${requestTag}: ${shown}`
     : `${label} error (HTTP ${String(response.status)})${requestTag}`
   let code: ConstructorParameters<typeof LlmError>[1]
-  // A 403 covers two unrelated failures: a credential this route will not
-  // accept, and an account Google has permanently disabled. Only the former is
-  // an authentication problem; classifying the ban as `AUTH` showed it to the
-  // user as an invalid API key, so the real reason never reached the surface.
-  // A 401 is always about the credential itself and is never a ToS ban.
   if (response.status === 401) code = 'AUTH'
   else if (response.status === 403) code = googleAccountSuspended(body) ? ACCOUNT_SUSPENDED_CODE : 'AUTH'
   else if (response.status === 429) code = 'RATE_LIMIT'
@@ -214,7 +209,7 @@ export async function httpLlmError(
   // re-hitting the same closed window.
   const rateLimited = response.status === 429
   const reset = rateLimited
-    ? options.rateLimitReset?.(response, body, now) ?? googleQuotaReset(body, now) ?? retryAfterInstant(response, now)
+    ? options.rateLimitReset?.(response, body, now) ?? retryAfterInstant(response, now)
     : retryAfterInstant(response, now)
   if (reset === undefined && rateLimited) {
     options.onWarn?.(`${label}: ${rateLimitDiagnostics(response, body)}`)
@@ -224,31 +219,6 @@ export async function httpLlmError(
     ...reset === undefined ? {} : { providerRetryAfterMs: waitFromReset(reset, now) },
     ...requestId === undefined ? {} : { requestId: requestId as ProviderRequestId },
   })
-}
-
-/**
- * Read a Google RPC quota reset from a 429 body.
- *
- * Antigravity discloses the window in `quotaResetDelay` and
- * `quotaResetTimeStamp` and supplies no rate-limit reader. A wait beyond the
- * route's delay ceiling makes the retry plugin fail the turn immediately
- * rather than spending its local retry budget on a closed window. The
- * relative delay wins: it is measured from this response, so a skewed local
- * clock cannot stretch or erase it the way it would an absolute timestamp.
- * @param body - the complete response body.
- * @param now - the current epoch milliseconds.
- * @returns the reset instant, or undefined when the body does not name one.
- */
-function googleQuotaReset(body: string, now: number): number | undefined {
-  const delay = /"quotaResetDelay"\s*:\s*"([^"]+)"/.exec(body)
-  if (delay !== null) {
-    const ms = durationMs(delay[1])
-    if (ms !== undefined && ms > 0) return now + ms
-  }
-  const stamp = /"quotaResetTimeStamp"\s*:\s*"([^"]+)"/.exec(body)
-  if (stamp === null) return undefined
-  const instant = Date.parse(stamp[1])
-  return Number.isFinite(instant) && instant > now ? instant : undefined
 }
 
 /**
@@ -269,6 +239,8 @@ export interface IdleWatchdog {
   readonly signal: AbortSignal
   /** Reset the idle timer (call on every received SSE event). */
   pulse(): void
+  /** Pause during deliberate retry backoff. */
+  pause(): void
   /** Stop the timer and detach from the caller signal. */
   stop(): void
   /** Whether the last abort came from idle expiry rather than caller cancellation. */
@@ -300,6 +272,7 @@ export function idleWatchdog(caller: AbortSignal | undefined, timeoutMs: number)
   return {
     signal: controller.signal,
     pulse: arm,
+    pause() { if (timer !== undefined) clearTimeout(timer) },
     stop() {
       if (timer !== undefined) clearTimeout(timer)
       caller?.removeEventListener('abort', onCallerAbort)
@@ -401,9 +374,11 @@ export interface TokenManagerOptions<S extends TimedSession> {
   displayName: string
   /** Refresh this long before `expiresAt`. */
   preemptMs: number
+  /** Some grants become unusable before the access token expires. */
+  mustRefresh?(session: S): boolean
   load(): Promise<S | undefined>
-  save(session: S): Promise<void>
-  remove(): Promise<void>
+  save(session: S, attempted: S): Promise<void>
+  remove(attempted?: S): Promise<void>
   /** Perform the provider's refresh-token grant. */
   refresh(session: S): Promise<S>
   /** Whether a refresh failure is permanent (re-login required). */
@@ -461,7 +436,8 @@ export class TokenManager<S extends TimedSession> {
         'MISSING_CREDENTIAL',
       )
     }
-    if (!forceRefresh && session.expiresAt - Date.now() > this.options.preemptMs) {
+    const mustRefresh = this.options.mustRefresh?.(session) === true
+    if (!forceRefresh && !mustRefresh && session.expiresAt - Date.now() > this.options.preemptMs) {
       return session
     }
     this.inflight ??= this.doRefresh(session).finally(() => {
@@ -479,7 +455,7 @@ export class TokenManager<S extends TimedSession> {
         if (stored !== undefined && attempted !== undefined && stored.refreshToken !== attempted.refreshToken) {
           return stored
         }
-        await this.options.remove()
+        await this.options.remove(attempted)
         this.options.onRemoved?.()
         throw new LlmError(
           `${this.options.displayName} login expired or was revoked; log in again via Settings → Subscriptions`,
@@ -487,7 +463,8 @@ export class TokenManager<S extends TimedSession> {
           { cause: error },
         )
       }
-      if (!forceRefresh && session.expiresAt > Date.now()) {
+      if (error instanceof LlmError && error.code === 'MISSING_CREDENTIAL') throw error
+      if (!forceRefresh && !mustRefresh && session.expiresAt > Date.now()) {
         // Transient refresh failure with a still-valid token: use it.
         return session
       }
@@ -509,7 +486,7 @@ export class TokenManager<S extends TimedSession> {
     const attempted = current ?? session
     this.attempted = attempted
     const next = await this.options.refresh(attempted)
-    await this.options.save(next)
+    await this.options.save(next, attempted)
     return next
   }
 }
@@ -649,12 +626,6 @@ export interface DiscoveredModel {
   inputModalities?: ('text' | 'image')[]
   /** Claude-specific: which extended-thinking wire shape this model accepts. */
   thinkingType?: 'enabled' | 'adaptive'
-  /** Antigravity's selectable roster and fixed SKU thinking settings. */
-  antigravity?: {
-    visible: boolean
-    thinkingLevel?: 'LOW' | 'MEDIUM' | 'HIGH'
-    thinkingBudget?: number
-  }
   /** Codex-specific: the catalog advertises a fast (priority) service tier. */
   fastTier?: boolean
   /** Copilot-specific: which upstream protocol the model's endpoints speak. */

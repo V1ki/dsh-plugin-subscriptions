@@ -6,7 +6,7 @@
  * usage); clicking it opens a trigger-anchored dialog listing every logged-in
  * account of every provider, with long window lists collapsed into previews,
  * the current provider first and the default account (starred) first within
- * a provider. Model-scoped Antigravity usage follows the current model.
+ * a provider.
  *
  * Usage rides the `subscriptions-auth` `status` + `usage` endpoints on a slow
  * poll (the server shares its cache across UI surfaces); the current model
@@ -23,8 +23,6 @@
  * user-visible string goes through the locale `t` of the
  * 'settings.subscriptions' namespace.
  */
-import { antigravityQuotaApplies, antigravityQuotaScope } from '../antigravity-model-id.js'
-import { AntigravityQuotaSummary } from './AntigravityQuotaSummary.js'
 import { creditBalanceText, quotaPercent, quotaText, quotaUnavailableText, UsageFreshness, useQuotaClock } from './quota-display.js'
 import { readUsageCache, subscribeUsage, failUsage } from './usage-cache.js'
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -43,7 +41,6 @@ import { en } from './locales.js'
 import type { SubscriptionsKey } from './locales.js'
 import { hostIcon } from './host-icons.js'
 import { useUsageBadgeMode, useQuotaDisplayMode, type QuotaDisplayMode } from './usage-badge-preferences.js'
-import { visibleUsageWindows } from './usage-window-filter.js'
 import { DISPLAY_NAME_CHANGED, type DisplayNameChange } from './display-name-events.js'
 
 /** DSH renamed the data icon in 0.1.7; retain older supported hosts too. */
@@ -137,14 +134,14 @@ export function pillAccountOf(d: ProviderUsageDisplay): AccountUsageDisplay {
   return d.accounts.find(a => a.isDefault) ?? d.accounts[0]!
 }
 
-/** Connected accounts eligible for composer badge polling (skips disabled providers). */
+/** Connected accounts eligible for composer badge polling. */
 export function enabledBadgeRoster(
   providers: Partial<Record<SubscriptionProvider, ProviderStatus>>,
 ): { provider: SubscriptionProvider; account: AccountStatus }[] {
   const roster: { provider: SubscriptionProvider; account: AccountStatus }[] = []
   for (const provider of Object.keys(providers) as SubscriptionProvider[]) {
+    if (provider === 'google-ai-ultra') continue
     const status = providers[provider]
-    if (status?.enabled === false) continue
     for (const account of accountsOf(status)) roster.push({ provider, account })
   }
   return roster
@@ -154,7 +151,7 @@ const PROVIDER_NAMES: Record<SubscriptionProvider, string> = {
   claude: 'Claude',
   grok: 'Grok',
   copilot: 'Copilot',
-  antigravity: 'Antigravity',
+  'google-ai-ultra': 'Google AI Ultra',
 }
 
 /**
@@ -201,22 +198,18 @@ export function windowLabel(w: UsageWindow): string {
 }
 
 /** Keep model quotas separate: matching percentages do not imply a shared pool. */
-export function prioritizeWindows(windows: readonly UsageWindow[], model?: string, provider?: SubscriptionProvider): UsageWindow[] {
+export function prioritizeWindows(windows: readonly UsageWindow[], model?: string): UsageWindow[] {
   return model === undefined ? [...windows] : [
-    ...windows.filter(w => provider === 'antigravity' ? antigravityQuotaApplies(w.scope, model) : w.scope === model),
-    ...windows.filter(w => provider === 'antigravity' ? !antigravityQuotaApplies(w.scope, model) : w.scope !== model),
+    ...windows.filter(w => w.scope === model),
+    ...windows.filter(w => w.scope !== model),
   ]
 }
 
 /** Small previews keep a live model catalog from taking over the dialog. */
 export const WINDOW_PREVIEW_LIMIT = 4
-export function previewWindows(windows: readonly UsageWindow[], model?: string, provider?: SubscriptionProvider) {
-  const ordered = prioritizeWindows(windows, model, provider)
-  // Antigravity has many model-specific quotas: preview only the current model.
-  const limit = provider === 'antigravity'
-    ? Math.min(2, model === undefined ? 0 : windows.filter(w => antigravityQuotaApplies(w.scope, model)).length)
-    : WINDOW_PREVIEW_LIMIT
-  return { shown: ordered.slice(0, limit), hidden: ordered.slice(limit) }
+export function previewWindows(windows: readonly UsageWindow[], model?: string) {
+  const ordered = prioritizeWindows(windows, model)
+  return { shown: ordered.slice(0, WINDOW_PREVIEW_LIMIT), hidden: ordered.slice(WINDOW_PREVIEW_LIMIT) }
 }
 
 /**
@@ -235,27 +228,17 @@ function compactPercentages(windows: readonly UsageWindow[], t: Translate, mode:
 }
 
 /**
- * Bounded readout; Antigravity quotas belong to individual models, not the
- * account. The composer stats row is narrow, so the pill carries only the
+ * The composer stats row is narrow, so the pill carries only the
  * provider name and at most two percentages ("Gemini · 13% used / 15% used"):
  * the default/listed source, the window labels, the freshness note and the
  * remaining windows are all one click away in the dialog.
  */
-export function compactSegment(d: ProviderUsageDisplay, model?: string, t: Translate = fallbackTranslate, mode: QuotaDisplayMode = 'used'): string {
+export function compactSegment(d: ProviderUsageDisplay, t: Translate = fallbackTranslate, mode: QuotaDisplayMode = 'used'): string {
   if (d.accounts.length > 1) return `${d.name} · ${t('quotaSignedIn', { count: d.accounts.length })}`
   const account = pillAccountOf(d)
   if (!account) return `${d.name} · ${t('quotaUnknown')}`
   const windows = account.windows
-  if (windows.length === 0) return `${d.name} · ${quotaUnavailableText(account.usage, account.loadFailed === true, t) ?? t('usageNoVisibleModels')}`
-  if (d.provider === 'antigravity') {
-    const matching = model === undefined ? [] : windows.filter(w => antigravityQuotaApplies(w.scope, model))
-    if (matching.length === 0) {
-      return `${d.name} · ${t(model === undefined ? 'usageBadgeModelCount' : 'usageBadgeModelUnavailable', {
-        count: new Set(windows.map(w => w.scope).filter(Boolean)).size,
-      })}`
-    }
-    return `${d.name} · ${compactPercentages(matching, t, mode)}`
-  }
+  if (windows.length === 0) return `${d.name} · ${quotaUnavailableText(account.usage, account.loadFailed === true, t) ?? t('usageNoWindows')}`
   return `${d.name} · ${compactPercentages(windows, t, mode)}`
 }
 
@@ -433,7 +416,7 @@ export function SubscriptionUsageBadge({ rpc, currentModel, t }: SubscriptionUsa
           ...plan === undefined ? {} : { plan },
           // Filter only the display row, not lastKnown: restoring visibility
           // must also work when the next usage request fails and uses the cache.
-          windows: visibleUsageWindows(provider, windows, statusResp.providers[provider]?.visibleModels),
+          windows: windows,
         }
         const display = byProvider.get(provider)
         if (display === undefined) byProvider.set(provider, { provider, name: statusResp.providers[provider]?.displayName || PROVIDER_NAMES[provider], accounts: [row] })
@@ -559,7 +542,7 @@ export function SubscriptionUsageBadge({ rpc, currentModel, t }: SubscriptionUsa
 
   if (!visible) return seat
 
-  const label = compactSegment(collapsed[0]!, badgeSelection?.model, translate, quotaMode)
+  const label = compactSegment(collapsed[0]!, translate, quotaMode)
   // The dialog opens from the badge, so it follows the provider and model the
   // badge shows (the subscription this view retained while the shell reports no
   // current model at all).
@@ -631,7 +614,6 @@ export function SubscriptionUsageBadge({ rpc, currentModel, t }: SubscriptionUsa
                     key={`${d.provider}:${badgeSelection?.model ?? ''}`}
                     windows={account.windows}
                     model={d.provider === badgeSelection?.provider ? badgeSelection.model : undefined}
-                    provider={d.provider}
                     translate={translate}
                     mode={quotaMode}
                   />}
@@ -684,18 +666,15 @@ function AccountMeta({ account, translate }: { account: AccountUsageDisplay; tra
 }
 
 /** Preview each account independently; remaining visible quotas stay accessible. */
-export function AccountWindows({ windows, model, provider, translate, mode }: {
-  windows: readonly UsageWindow[]; model: string | undefined; provider?: SubscriptionProvider; translate: Translate; mode?: QuotaDisplayMode | undefined
+export function AccountWindows({ windows, model, translate, mode }: {
+  windows: readonly UsageWindow[]; model: string | undefined; translate: Translate; mode?: QuotaDisplayMode | undefined
 }) {
-  if (windows.length === 0) return <p style={styles.providerMeta}>{translate('usageNoVisibleModels')}</p>
-  if (provider === 'antigravity' && windows.some(window => antigravityQuotaScope(window.scope))) {
-    return <AntigravityQuotaSummary windows={windows} t={translate} mode={mode} />
-  }
-  const { shown, hidden } = previewWindows(windows, model, provider)
+  if (windows.length === 0) return <p style={styles.providerMeta}>{translate('usageNoWindows')}</p>
+  const { shown, hidden } = previewWindows(windows, model)
   const rows = (items: readonly UsageWindow[]) => (
     <dl style={styles.details}>
       {items.map((w, i) => (
-        <WindowRow key={i} label={`${usageWindowLabel(translate, w)}${model !== undefined && (provider === 'antigravity' ? antigravityQuotaApplies(w.scope, model) : w.scope === model) ? ` · ${translate('usageBadgeCurrent')}` : ''}`} window={w} translate={translate} mode={mode} />
+        <WindowRow key={i} label={`${usageWindowLabel(translate, w)}${model !== undefined && w.scope === model ? ` · ${translate('usageBadgeCurrent')}` : ''}`} window={w} translate={translate} mode={mode} />
       ))}
     </dl>
   )

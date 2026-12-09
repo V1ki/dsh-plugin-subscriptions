@@ -1,3 +1,5 @@
+import { LlmError } from '@deepseek-ai/dsh-llm'
+import { isEcPrivateJwk, type EcPrivateJwk } from '../providers/google-ai-ultra-dpop.js'
 /**
  * On-disk OAuth session store at `~/.dsh/plugins/subscriptions/auth.json`.
  *
@@ -21,10 +23,10 @@ import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { parseJsonText } from '../json-text.js'
 
 /** Provider routes this plugin can serve. */
-export type ProviderId = 'codex' | 'claude' | 'grok' | 'copilot' | 'antigravity'
+export type ProviderId = 'codex' | 'claude' | 'grok' | 'copilot' | 'google-ai-ultra'
 
 /** Every provider route, in display order. */
-export const PROVIDER_IDS: readonly ProviderId[] = ['codex', 'claude', 'grok', 'copilot', 'antigravity']
+export const PROVIDER_IDS: readonly ProviderId[] = ['codex', 'claude', 'grok', 'copilot', 'google-ai-ultra']
 
 /** Stored ChatGPT/Codex subscription session. */
 export interface CodexSession {
@@ -89,19 +91,17 @@ export interface CopilotSession {
   account?: string
 }
 
-/** Stored Google OAuth session for the Antigravity v1internal API. */
-export interface AntigravitySession {
+/** OAuth session for Google AI Ultra's Interactions API. */
+export interface GoogleAiUltraSession {
   accessToken: string
   refreshToken: string
-  /** Epoch milliseconds at which the Google access token expires. */
   expiresAt: number
-  /** Cloud AI Companion project required by Antigravity request envelopes. */
-  projectId: string
-  /** Google account email, for the status display. */
+  refreshTokenExpiresAt?: number
+  dpopKey: EcPrivateJwk
+  dpopNonce?: string
+  sub: string
   account?: string
-  /** Subscription tier observed during project discovery. */
-  plan?: string
-  /** Granted Google OAuth scopes, when the token endpoint returned them. */
+  name?: string
   scopes?: string
 }
 
@@ -120,11 +120,11 @@ export interface SessionMap {
   claude?: ProviderAccounts<ClaudeSession>
   grok?: ProviderAccounts<GrokSession>
   copilot?: ProviderAccounts<CopilotSession>
-  antigravity?: ProviderAccounts<AntigravitySession>
+  'google-ai-ultra'?: ProviderAccounts<GoogleAiUltraSession>
 }
 
 /** Any stored session, for provider-agnostic plumbing. */
-export type StoredSession = CodexSession | ClaudeSession | GrokSession | CopilotSession | AntigravitySession
+export type StoredSession = CodexSession | ClaudeSession | GrokSession | CopilotSession | GoogleAiUltraSession
 
 /** The session type one provider stores. */
 export type SessionOf<K extends ProviderId> = NonNullable<SessionMap[K]>['accounts'][string]
@@ -166,8 +166,8 @@ export function accountKeyOf(provider: ProviderId, session: StoredSession): stri
       return (session as ClaudeSession).emailAddress ?? tokenHash(session.refreshToken)
     case 'grok':
       return (session as GrokSession).account ?? tokenHash(session.refreshToken)
-    case 'antigravity':
-      return (session as AntigravitySession).account ?? tokenHash(session.refreshToken)
+    case 'google-ai-ultra':
+      return (session as GoogleAiUltraSession).account ?? (session as GoogleAiUltraSession).sub ?? tokenHash(session.refreshToken)
     case 'copilot':
       return (session as CopilotSession).account ?? tokenHash(session.refreshToken)
   }
@@ -308,11 +308,8 @@ function assertSessionShape(provider: ProviderId, account: string, value: unknow
       `subscriptions auth store: entry "${provider}/${account}" is missing accessToken/refreshToken/expiresAt; fix or delete the store file`,
     )
   }
-  if (provider === 'antigravity'
-    && (typeof entry.projectId !== 'string' || entry.projectId.length === 0)) {
-    throw new Error(
-      'subscriptions auth store: entry "antigravity" is missing projectId; log out and complete Antigravity login again',
-    )
+  if (provider === 'google-ai-ultra' && !validGoogleSession(entry)) {
+    throw new Error('Invalid Google AI Ultra session; sign in again')
   }
 }
 
@@ -377,7 +374,7 @@ function parseStore(text: string, path: string): SessionMap {
     const record = entry as Record<string, unknown>
     if (typeof record.accessToken === 'string') {
       // Single-account format: wrap the bare session, preserving every field.
-      if (!isValidSessionShape(record)) {
+      if (!isValidSessionShape(record) || (provider === 'google-ai-ultra' && !validGoogleSession(record))) {
         console.warn(`subscriptions auth store: legacy entry "${provider}" has no usable tokens; skipped`)
         continue
       }
@@ -397,7 +394,7 @@ function parseStore(text: string, path: string): SessionMap {
     }
     const kept: Record<string, StoredSession> = {}
     for (const [account, session] of Object.entries(accounts)) {
-      if (isValidSessionShape(session)) {
+      if (isValidSessionShape(session) && (provider !== 'google-ai-ultra' || validGoogleSession(session))) {
         kept[account] = session as StoredSession
       } else {
         console.warn(
@@ -416,6 +413,15 @@ function parseStore(text: string, path: string): SessionMap {
 }
 
 /** Whether a value carries the fields every stored session needs (non-empty tokens). */
+function validGoogleSession(value: unknown): boolean {
+  const entry = value as Record<string, unknown>
+  return isEcPrivateJwk(entry.dpopKey)
+    && typeof entry.sub === 'string' && entry.sub.trim().length > 0
+    && (entry.refreshTokenExpiresAt === undefined
+      || (typeof entry.refreshTokenExpiresAt === 'number' && Number.isFinite(entry.refreshTokenExpiresAt)))
+    && ['account', 'name', 'scopes', 'dpopNonce'].every(field => entry[field] === undefined || typeof entry[field] === 'string')
+}
+
 function isValidSessionShape(value: unknown): boolean {
   if (typeof value !== 'object' || value === null) return false
   const entry = value as Record<string, unknown>
@@ -526,6 +532,7 @@ export async function saveAccountSession<K extends ProviderId>(
   account: string,
   session: SessionOf<K>,
   path = authFilePath(),
+  expected?: { accessToken: string; refreshToken: string },
 ): Promise<void> {
   assertSessionShape(provider, account, session)
   return serialize(path, async () => {
@@ -538,6 +545,12 @@ export async function saveAccountSession<K extends ProviderId>(
           entry as unknown as ProviderAccounts<CodexSession>,
           session as unknown as CodexSession,
         ) ?? accountKeyOf('codex', session as unknown as CodexSession)
+      }
+    }
+    if (expected !== undefined) {
+      const current = entry?.accounts[account] as StoredSession | undefined
+      if (current?.accessToken !== expected.accessToken || current.refreshToken !== expected.refreshToken) {
+        throw new LlmError('Google AI Ultra sign-in changed during token refresh. Retry with the current account.', 'MISSING_CREDENTIAL')
       }
     }
     ;(store as Record<string, unknown>)[provider] = {
@@ -560,13 +573,14 @@ export async function deleteAccountSession(
   provider: ProviderId,
   account: string,
   path = authFilePath(),
+  matches?: (session: StoredSession) => boolean,
 ): Promise<void> {
   return serialize(path, async () => {
     const store = await loadStore(path)
     const entry = store[provider]
     if (entry === undefined) return
     account = resolveAccount(entry, account)
-    if (!Object.hasOwn(entry.accounts, account)) return
+    if (!Object.hasOwn(entry.accounts, account) || matches?.(entry.accounts[account]) === false) return
     const accounts = { ...entry.accounts }
     delete accounts[account]
     if (Object.keys(accounts).length === 0) {

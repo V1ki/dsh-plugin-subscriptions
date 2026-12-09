@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-const { AntigravityRiskNotice, sortedSubscriptionProviders } = await import('../src/client/SubscriptionsSection.js')
+const { GoogleOAuthSettings, sortedSubscriptionProviders } = await import('../src/client/SubscriptionsSection.js')
 import type { ProviderStatus } from '../src/client/SubscriptionsSection.js'
 import { en, zh } from '../src/client/locales.js'
 
@@ -15,18 +15,18 @@ const ids = (statuses: Parameters<typeof sortedSubscriptionProviders>[0]) =>
   sortedSubscriptionProviders(statuses).map(provider => provider.id)
 
 test('tabs are alphabetic when no account is connected', () => {
-  assert.deepEqual(ids({}), ['claude', 'codex', 'copilot', 'antigravity', 'grok'])
+  assert.deepEqual(ids({}), ['claude', 'codex', 'copilot', 'google-ai-ultra', 'grok'])
 })
 
 test('connected tabs precede disconnected tabs and sort by displayed name', () => {
   assert.deepEqual(ids({
     grok: connected(), copilot: connected('Alpha'), claude: disconnected('Zulu'), codex: disconnected(),
-  }), ['copilot', 'grok', 'codex', 'antigravity', 'claude'])
+  }), ['copilot', 'grok', 'codex', 'google-ai-ultra', 'claude'])
 })
 
 test('busy without an account remains disconnected; an empty alias uses the brand name', () => {
-  assert.deepEqual(ids({ grok: { ...disconnected(''), busy: true }, antigravity: connected() }),
-    ['antigravity', 'claude', 'codex', 'copilot', 'grok'])
+  assert.deepEqual(ids({ grok: { ...disconnected(''), busy: true }, 'google-ai-ultra': connected() }),
+    ['google-ai-ultra', 'claude', 'codex', 'copilot', 'grok'])
 })
 
 test('tab list has localized accessible labels', () => {
@@ -34,18 +34,17 @@ test('tab list has localized accessible labels', () => {
   assert.ok(zh.providerTabs)
 })
 
-test('disabled Antigravity sorts after enabled providers even with saved accounts, and renders bilingual risk notice', () => {
-  assert.deepEqual(ids({
-    antigravity: { ...connected(), enabled: false },
-    grok: connected(),
-    codex: disconnected(),
-  }), ['grok', 'claude', 'codex', 'copilot', 'antigravity'])
+test('Google OAuth settings and terms are accessible before sign-in in English and Chinese', () => {
   for (const dictionary of [en, zh]) {
-    const html = renderToStaticMarkup(createElement(AntigravityRiskNotice, { t: key => dictionary[key] }))
-    assert.ok(html.includes(dictionary.antigravityNoticeTitle))
-    assert.ok(html.includes(dictionary.antigravityNoticeBody))
-    assert.doesNotMatch(html, /dsh-agy-link/i)
+    const html = renderToStaticMarkup(createElement(GoogleOAuthSettings, {
+      status: { busy: false, accounts: [], oauthConfigured: false },
+      rpc: { call: async () => { throw new Error('render should not call RPC') } },
+      t: key => dictionary[key],
+      refresh: async () => {},
+    }))
+    assert.ok(html.includes(dictionary.googleOAuthEdit))
+    assert.ok(html.includes(dictionary.googleOAuthUnconfigured))
+    assert.ok(html.includes(dictionary.googleTerms))
+    assert.match(html, /href="https:\/\/ai\.dev\/ultra"/)
   }
-  assert.match(zh.antigravityNoticeBody, /用量/)
-  assert.match(en.antigravityNoticeBody, /usage/i)
 })

@@ -19,7 +19,7 @@ When a provider has two or more logged-in accounts and `pool.enabled` + `pool.au
 ### Account Key Resolution (`pool.families` / `pool.tiers`)
 
 - Omitting `account` resolves to the provider's current default account.
-- For Claude, Grok, Copilot, and Antigravity, `account` is the stable account key (typically email or login name).
+- For Claude, Grok, Copilot, and Google AI Ultra, `account` is the stable account key (typically email or login name).
 - For **Codex**, canonical account keys include both workspace and user (`["<workspace-id>","user","<user-id>"]`). In config, you may pin the canonical key, the login email, or a bare workspace ID (when only one user of that workspace is logged in). Ambiguous references resolve to nothing rather than guessing an account.
 
 ## Selection Strategies and Quota Tiers
@@ -56,7 +56,7 @@ Failover only occurs **before** the first content chunk is yielded (leading `usa
 
 | Failure Code | Action | Cooldown Duration | Scope |
 | --- | --- | --- | --- |
-| `QUOTA`, `RATE_LIMIT` | Switch & expire usage cache | Provider `retry-after` / reset hint, else `5m` (`DEFAULT_QUOTA_COOLDOWN_MS`) | **Member** for `claude` and `antigravity` (model-scoped quotas); **Account** for `codex`, `grok`, `copilot`. |
+| `QUOTA`, `RATE_LIMIT` | Switch & expire usage cache | Provider `retry-after` / reset hint, else `5m` (`DEFAULT_QUOTA_COOLDOWN_MS`) | **Member** for `claude` (model-scoped quotas); **Account** for `codex`, `grok`, `copilot`, `google-ai-ultra`. |
 | `ACCOUNT_SUSPENDED` | Switch | `24h` (`AUTH_COOLDOWN_MS`) | Account |
 | `AUTH`, `INVALID_CREDENTIAL`, `MISSING_CREDENTIAL` | Switch | `24h` (`AUTH_COOLDOWN_MS`, cleared immediately on re-login) | Account |
 | `SERVER` | Switch | `60s` (`TRANSIENT_COOLDOWN_MS`); Codex honors SSE overload `retry-after` when disclosed | Member |
@@ -73,7 +73,7 @@ Only signals that identify the specific window that rejected a request are parse
 | **Codex** | JSON body fields `resets_in_seconds`, `reset_after_seconds`, `resets_at`, `reset_at` → fallback `retry-after` header | `x-codex-{primary,secondary}-reset-after-seconds` (rollover snapshots sent on every response) |
 | **Claude** | `anthropic-ratelimit-unified-reset`, `anthropic-ratelimit-unified-fallback-reset` headers → JSON body `resets_at`, `resetsAt`, `reset_at`, `retry_after` → fallback `retry-after` header | `anthropic-ratelimit-{requests,tokens,input-tokens,output-tokens}-reset` (per-bucket rollover snapshots) |
 | **Grok** | JSON body fields `retry_after`, `retry_after_seconds`, `resets_at`, `reset_at` → fallback `retry-after` header | `x-ratelimit-reset-*` (per-bucket rollover snapshots) |
-| **Antigravity** | JSON body `quotaResetDelay` / `quotaResetTimeStamp` (`googleQuotaReset`) → fallback `retry-after` header | — |
+| **Google AI Ultra** | Google RPC `RetryInfo` and `Retry-After` | Shared monthly allowance. Exhaustion allows failover to another account. |
 | **Copilot** | RFC 7231 `retry-after` header | Unrecognized GitHub headers are logged via `onWarn` |
 
 When a 429 discloses no recognized reset instant, a single diagnostic line naming rate-limit headers and the first 200 characters of the body is emitted to `onWarn`.

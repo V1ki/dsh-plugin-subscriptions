@@ -10,7 +10,7 @@ state.providers = {
   claude: { busy: false, accounts: [account('claude')], displayName: 'Alpha' },
   grok: { busy: false, accounts: [] },
   copilot: { busy: false, accounts: [] },
-  antigravity: { busy: false, accounts: [] },
+  'google-ai-ultra': { busy: false, accounts: [] },
 }
 let releaseStatus!: () => void
 const firstStatus = new Promise<void>(resolve => { releaseStatus = resolve })
@@ -22,11 +22,28 @@ const rpc = { call: async (_channel: string, method: string, payload: any) => {
     if (++statusCalls === 1) await firstStatus
     return { ok: true, value: { providers: structuredClone(state.providers) } }
   }
+  if (endpoint === 'setGoogleOAuth') {
+    const provider = state.providers['google-ai-ultra']
+    state.oauthWrite = { clientId: payload.clientId, secretSupplied: Boolean(payload.clientSecret), clear: payload.clear }
+    if (payload.clear) {
+      delete provider.oauthClientId
+      delete provider.oauthClientSecretSet
+      delete provider.oauthSource
+      provider.oauthConfigured = false
+    } else {
+      provider.oauthClientId = payload.clientId
+      provider.oauthClientSecretSet = true
+      provider.oauthConfigured = true
+      provider.oauthSource = 'settings'
+    }
+    return { ok: true, value: {} }
+  }
   if (endpoint === 'login') {
     state.providers[payload.provider].accounts = [account(payload.provider)]
     return { ok: true, value: { authorizeUrl: '' } }
   }
   if (endpoint === 'logout') {
+    state.logoutPayload = payload
     state.providers[payload.provider].accounts = []
     return { ok: true, value: {} }
   }
@@ -40,6 +57,7 @@ const rpc = { call: async (_channel: string, method: string, payload: any) => {
     return { ok: true, value: {} }
   }
   if (endpoint === 'usage') {
+    if (payload.provider === 'google-ai-ultra') state.googleUsageCalls = (state.googleUsageCalls ?? 0) + 1
     if (payload.provider === 'codex') {
       const now = Date.now()
       state.resetExpiry = now + 86_400_000

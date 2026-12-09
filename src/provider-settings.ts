@@ -4,14 +4,13 @@ import { dirname } from 'node:path'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { PROVIDER_IDS, type ProviderId } from './auth/store.js'
 import { parseJsonText } from './json-text.js'
-import { antigravityModelId } from './antigravity-model-id.js'
 
 export const PROVIDER_TOOLS = {
   codex: ['image_generate', 'web_search'],
   claude: [],
   grok: ['image_generate', 'video_generate', 'x_search'],
   copilot: [],
-  antigravity: [],
+  'google-ai-ultra': [],
 } as const
 export type SubscriptionTool = 'image_generate' | 'video_generate' | 'x_search' | 'web_search'
 /** Mirrors `PromptCacheTtl` in translate/anthropic.ts; kept here so the client bundle needs no translate import. */
@@ -43,8 +42,9 @@ export interface ProviderPreferences {
   tools?: Partial<Record<SubscriptionTool, boolean>>
   /** Claude only: overrides the plugin config's `claudePromptCacheTtl`; absent follows config. */
   promptCacheTtl?: PromptCacheTtlSetting
-  /** Antigravity only: opt-in toggle; absent or false keeps the provider disabled by default. */
-  enabled?: boolean
+  /** Google AI Ultra Desktop OAuth credentials. Server-side only. */
+  oauthClientId?: string
+  oauthClientSecret?: string
 }
 interface ToolRevision {
   at: number
@@ -141,10 +141,11 @@ export function validatePreferences(provider: ProviderId, input: unknown): Provi
     }
     result.promptCacheTtl = raw.promptCacheTtl as PromptCacheTtlSetting
   }
-  if (raw.enabled !== undefined) {
-    if (provider !== 'antigravity') throw new Error('enabled is currently supported only for Antigravity')
-    if (typeof raw.enabled !== 'boolean') throw new Error('enabled must be a boolean')
-    if (raw.enabled) result.enabled = true
+  for (const key of ['oauthClientId', 'oauthClientSecret'] as const) {
+    const value = raw[key]
+    if (value === undefined) continue
+    if (provider !== 'google-ai-ultra' || typeof value !== 'string') throw new Error('Invalid Google AI Ultra OAuth settings')
+    if (value.trim()) result[key] = value.trim()
   }
   if (raw.subagentSpeeds !== undefined) {
     if (provider !== 'codex') throw new Error('subagent speeds are currently supported only for Codex')
@@ -186,7 +187,7 @@ export class ProviderSettingsStore {
       for (const provider of PROVIDER_IDS) {
         if (Object.hasOwn(raw.providers, provider)) this.current.providers[provider] = validatePreferences(provider, raw.providers[provider])
       }
-      this.current.toolHistory = raw.toolHistory.map(revision => {
+      this.current.toolHistory = raw.toolHistory.filter(revision => String(revision?.provider) !== 'antigravity').map(revision => {
         if (!PROVIDER_IDS.includes(revision.provider) || !Number.isSafeInteger(revision.at) || revision.at < 0) throw new Error('invalid tool history')
         const tools = validatePreferences(revision.provider, { tools: revision.tools }).tools ?? {}
         return { at: revision.at, provider: revision.provider, tools }
@@ -202,11 +203,7 @@ export class ProviderSettingsStore {
 
   visible(provider: ProviderId, model: string): boolean {
     const selected = this.current.providers[provider]?.visibleModels
-    if (selected === undefined) return true
-    if (selected.includes(model)) return true
-    // Old selections name concrete variants; the picker now enumerates families.
-    return provider === 'antigravity' && antigravityModelId(model) === model
-      && selected.some(id => antigravityModelId(id) === model)
+    return selected === undefined || selected.includes(model)
   }
 
   modelName(provider: ProviderId, model: string, fallback: string): string {
@@ -228,11 +225,6 @@ export class ProviderSettingsStore {
   /** The Settings-page Claude cache TTL; undefined follows the plugin config. Read per request, so no clone. */
   promptCacheTtl(): PromptCacheTtlSetting | undefined {
     return this.current.providers.claude?.promptCacheTtl
-  }
-
-  /** Antigravity is opt-in (disabled by default); every other provider stays enabled. */
-  providerEnabled(provider: ProviderId): boolean {
-    return provider !== 'antigravity' || this.current.providers.antigravity?.enabled === true
   }
 
   /** Creation-time policy survives restarts and never changes an existing session. */
@@ -257,15 +249,23 @@ export class ProviderSettingsStore {
     this.current = next
   }
 
-  setProviderEnabled(provider: ProviderId, enabled: boolean): Promise<void> {
-    if (provider !== 'antigravity') throw new Error('enabled is currently supported only for Antigravity')
-    if (typeof enabled !== 'boolean') throw new Error('enabled must be a boolean')
+  setGoogleOAuth(input: { clientId?: string; clientSecret?: string; clear?: boolean }): Promise<void> {
     const run = this.writes.then(async () => {
       const next = structuredClone(this.current)
-      const current = { ...(next.providers[provider] ?? {}) }
-      if (enabled) current.enabled = true
-      else delete current.enabled
-      next.providers[provider] = current
+      const current = next.providers['google-ai-ultra'] ?? {}
+      if (input.clear) {
+        delete current.oauthClientId
+        delete current.oauthClientSecret
+      } else {
+        const clientId = input.clientId?.trim()
+        const secret = input.clientSecret?.trim()
+          || (clientId === current.oauthClientId ? current.oauthClientSecret : undefined)
+        if (!clientId) throw new Error('Google AI Ultra OAuth settings are missing OAuth Client ID')
+        if (!secret) throw new Error('Google AI Ultra OAuth settings are missing OAuth Client Secret')
+        current.oauthClientId = clientId
+        current.oauthClientSecret = secret
+      }
+      next.providers['google-ai-ultra'] = current
       await this.persist(next)
     })
     this.writes = run.catch(() => undefined)
@@ -277,6 +277,14 @@ export class ProviderSettingsStore {
     const run = this.writes.then(async () => {
       const next = structuredClone(this.current)
       const before = next.providers[provider]?.tools ?? {}
+      if (provider === 'google-ai-ultra') {
+        // Only the dedicated write-only operation can change credentials.
+        const { oauthClientId, oauthClientSecret } = next.providers[provider] ?? {}
+        delete preferences.oauthClientId
+        delete preferences.oauthClientSecret
+        if (oauthClientId !== undefined) preferences.oauthClientId = oauthClientId
+        if (oauthClientSecret !== undefined) preferences.oauthClientSecret = oauthClientSecret
+      }
       next.providers[provider] = preferences
       if (PROVIDER_TOOLS[provider].some(tool => (before[tool] !== false) !== (preferences.tools?.[tool] !== false))) {
         next.toolHistory.push({ at: Date.now(), provider, tools: preferences.tools ?? {} })

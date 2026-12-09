@@ -134,37 +134,20 @@
 
 ---
 
-## Google Antigravity
+## Google AI Ultra
 
-### 默认禁用与手动启用风险提示
+在 **设置 → 订阅 → Google AI Ultra** 配置经 Google 批准的桌面应用 OAuth 客户端并登录。需要符合条件的 Google AI Ultra 套餐。请求适用 Gemini API 免费服务条款，Google 要求 API 使用者年满 18 岁。[套餐](https://ai.dev/ultra) · [Gemini API 免费服务条款](https://ai.google.dev/gemini-api/terms#unpaid-services)
 
-- **显式启用门控**：Google Antigravity **默认禁用**（`ProviderSettingsStore.providerEnabled('antigravity')` 返回 `false`，需在 **设置 → 订阅 → Google Antigravity → 手动启用** 中确认风险提示后才会开启）。
-- **原因说明**：直连上游私有端点存在较高的账号封禁（ToS）风控，且上游目前会直接拦截 DSH 原生对话请求并返回 HTTP 429。本插件不合入规避客户端身份校验的改写，因此手动启用后目前实际仅可用于查看账号用量，无法正常进行模型对话。禁用状态下，本地已保存的账号凭据会原样保留，但路由、登录、后台目录刷新与用量查询均会被阻断。
+- **登录与刷新**使用 PKCE、OIDC nonce 和每账号独立的 ES256 DPoP 密钥。回调侦听 `127.0.0.1` 的随机端口，路径为 `/oauth2callback`，最多等待 10 分钟。手动完成时粘贴完整回调 URL。访问令牌会提前 5 分钟刷新。Google 授权的默认有效期为 7 天，过期后需重新登录。
+- **推理**使用 `POST /v1beta/interactions:createPerUserQuota`。每次请求发送完整的类型化对话步骤，始终设置 `store: false`。支持用户和工具结果中的图片、函数工具，以及同账号同模型的思考签名回放。请求最多生成 65,536 个输出 token。
+- **额度**由同一账号的全部模型共享。插件没有额度查询入口。服务端返回至少 5 分钟的重置等待时间时，插件在该账号下的所有模型上执行冷却。账号池可切换至其他账号。
 
-### OAuth 客户端优先级与端点回退
+| 模型 | 推理等级 | 默认 |
+| --- | --- | --- |
+| Gemini 4 Hydrogen | low、medium、high、xhigh | high |
+| Gemini 4 Neon | low、medium、high、xhigh | high |
+| Gemini 4 Carbon | low、medium、high | medium |
+| Gemini 3.5 Flash-Lite | minimal、low、medium、high | low |
+| Gemini Flash-Lite (Latest) | minimal、low、medium、high | low |
 
-- **OAuth 客户端解析优先级（`resolveAntigravityOAuthConfig`）**：
-  1. 插件 YAML 配置：`antigravity.clientId`（及可选 `antigravity.clientSecret`）。
-  2. 环境变量：`ANTIGRAVITY_CLIENT_ID`（及可选 `ANTIGRAVITY_CLIENT_SECRET`）。
-  3. 内置公开 Antigravity 桌面 OAuth 客户端标识（`src/providers/antigravity-oauth-client.ts`）。
-  - 仅配置密钥而不配置对应客户端 ID 会直接报错，确保自定义纯 PKCE 客户端不会误继承其他客户端的密钥。
-  - 本地 PKCE 回调监听 `localhost:51121/oauth-callback`（端口被占时回退到随机端口），超时 5 分钟。
-- **daily → production 回退**：`v1internal` 请求默认优先访问 `https://daily-cloudcode-pa.googleapis.com`，遇到传输故障或 HTTP `404`/`502`/`503`/`504` 时自动回退到 `https://cloudcode-pa.googleapis.com`。若显式配置了 `antigravity.baseURL`（必须是无路径、无查询参数、无片段、无凭据的 `https://` 源站），则严格锁定该单一源站不回退；`onboardUser` 也不会跨端点重复执行。
-- **项目发现与激活**：登录时调用 `loadCodeAssist` 读取 `cloudaicompanionProject`；若尚未初始化且 `antigravity.onboard !== false`，则最多轮询 `onboardUser` 10 次（间隔 1 秒）。
-
-### 模型分组（`agentModelSorts` 与 `tieredModelIds`）及配额
-
-- **目录可见性与分组**：
-  - `fetchAvailableModels` 以 `agentModelSorts` 作为原生选择器的可见清单，而非 `tieredModelIds`（后者包含 `pro`、`flashLite` 等纯类别路由），同时剔除 `tabModelIds`、`imageGenerationModelIds`、内部/禁用/不可选条目及非对话 ID。
-  - `groupAntigravityModels` 将 `-low`、`-medium`、`-high`、`-xhigh` 变体合并为同一个模型分组并提供推理档位选择器（存在 `high` 时默认选 `high`，绝不凭空编造缺失档位，上下文与最大输出取各变体最小值），同时保留旧版具体模型 ID 的直接可调用性。
-- **配额与用量（`retrieveUserQuotaSummary` + `loadCodeAssist`）**：
-  - `fetchAntigravityUsage` 并行调用 `retrieveUserQuotaSummary`（获取共享配额分组）与 `loadCodeAssist`（获取套餐等级与 `availableCredits`）。
-  - 当共享分组未能覆盖所有可选模型（如部分独立计费模型）时，补充读取 `fetchAvailableModels` 中的单模型 `quotaInfo`/`weeklyQuotaInfo`；若遇到认证错误、`ACCOUNT_SUSPENDED` 或 `RATE_LIMIT`，立即向上抛出而不发起多余的补充请求。
-
-### 工具 Schema 转换与输出图片
-
-- **工具 Schema 转换（`src/translate/antigravity-schema.ts`、`src/translate/antigravity.ts`）**：
-  - 展开本地 `#/...` JSON Schema `$ref` 引用（拒绝循环引用与远程引用），并移除 `$schema`、`$id`、`$defs` 与 `definitions`。
-  - Gemini 路由使用 `parametersJsonSchema`；Antigravity 下的 Claude 与 GPT-OSS 路由（`^(claude-|gpt-oss-)`）使用精简版 `parameters`，仅保留 `{type, description, properties, required, items, enum}`，合并 `allOf`、无损放宽 `anyOf`/`oneOf` 联合类型（不收窄合法调用），并清理可空类型数组。
-  - 由于 Antigravity 的 `FunctionResponse.response` 映射到 protobuf `Struct`，非对象类型的 JSON 工具结果（如数组或标量）会自动包裹在 `{ output: ... }` 中。
-- **输出图片**：Antigravity 的 `inlineData` 图片响应在 SSE 与 JSON 模式下都会持久化为 DSH 图片附件，详见[Antigravity 输出图片](./antigravity-output-images.zh.md)。
+内置目录固定，可通过 `models.google-ai-ultra` 覆盖。凭据优先级见[配置与存储](./configuration-and-storage.zh.md#googleaiultra-配置项)。

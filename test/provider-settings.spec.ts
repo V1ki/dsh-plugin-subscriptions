@@ -38,7 +38,7 @@ test('Codex global budgets validate, persist, and clear independently of per-mod
       for (const invalid of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, Infinity, NaN, null, '5', true]) {
         assert.throws(() => validatePreferences('codex', { [field]: invalid }), /positive safe integer/)
       }
-      for (const provider of ['claude', 'grok', 'copilot', 'antigravity'] as const) {
+      for (const provider of ['claude', 'grok', 'copilot', 'google-ai-ultra'] as const) {
         assert.throws(() => validatePreferences(provider, { [field]: 100 }), /only for Codex/)
       }
     }
@@ -89,27 +89,6 @@ test('provider selections survive refresh-independent reloads and concurrent pro
     assert.equal(reload.visible('codex', 'future-model'), true)
     assert.equal(reload.contextWindow('codex', 'gpt-6-astra'), undefined)
     assert.equal(reload.contextWindow('grok', 'grok-4.7'), 500000)
-  } finally { await rm(dir, { recursive: true, force: true }) }
-})
-
-test('legacy Antigravity visibility keeps grouped picker entries without rewriting preferences', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'antigravity-visibility-'))
-  try {
-    const store = new ProviderSettingsStore(join(dir, 'settings.json'))
-    const selected = ['gemini-4-argon-medium', 'claude-opus-5-5-high']
-    await store.set('antigravity', { visibleModels: selected })
-    const before = await readFile(store.path, 'utf8')
-    const reload = new ProviderSettingsStore(store.path)
-    assert.equal(reload.visible('antigravity', 'gemini-4-argon'), true)
-    assert.equal(reload.visible('antigravity', 'claude-opus-5-5'), true)
-    assert.equal(reload.visible('antigravity', 'claude-sonnet-5-5'), false)
-    assert.equal(reload.visible('antigravity', 'gemini-4-argon-high'), false)
-    assert.deepEqual(reload.get('antigravity').visibleModels, selected)
-    assert.equal(await readFile(store.path, 'utf8'), before)
-    await reload.set('antigravity', { visibleModels: [] })
-    assert.equal(reload.visible('antigravity', 'gemini-4-argon'), false)
-    await reload.set('codex', { visibleModels: ['gemini-4-argon-medium'] })
-    assert.equal(reload.visible('codex', 'gemini-4-argon'), false)
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
@@ -195,30 +174,5 @@ test('Codex subagent speed defaults persist independently and validate model key
       assert.throws(() => validatePreferences('codex', { subagentSpeeds }), /subagent speeds/)
     }
     assert.throws(() => validatePreferences('claude', { subagentSpeeds: { m: 'fast' } }), /only for Codex/)
-  } finally { await rm(dir, { recursive: true, force: true }) }
-})
-
-test('Antigravity defaults to disabled and setProviderEnabled preserves other preferences', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'antigravity-enabled-'))
-  try {
-    const store = new ProviderSettingsStore(join(dir, 'settings.json'))
-    assert.equal(store.providerEnabled('antigravity'), false)
-    for (const provider of ['codex', 'claude', 'grok', 'copilot'] as const) {
-      assert.equal(store.providerEnabled(provider), true)
-    }
-    await store.set('antigravity', { displayName: 'AGY', visibleModels: ['gemini-4-argon'], accounts: { alice: { alias: 'Work' } } })
-    assert.equal(store.providerEnabled('antigravity'), false)
-    await store.setProviderEnabled('antigravity', true)
-    assert.equal(store.providerEnabled('antigravity'), true)
-    const reloaded = new ProviderSettingsStore(store.path)
-    assert.equal(reloaded.providerEnabled('antigravity'), true)
-    assert.equal(reloaded.get('antigravity').displayName, 'AGY')
-    assert.deepEqual(reloaded.get('antigravity').visibleModels, ['gemini-4-argon'])
-    assert.equal(reloaded.get('antigravity').accounts?.alice?.alias, 'Work')
-    await reloaded.setProviderEnabled('antigravity', false)
-    assert.equal(new ProviderSettingsStore(store.path).providerEnabled('antigravity'), false)
-    assert.equal(new ProviderSettingsStore(store.path).get('antigravity').displayName, 'AGY')
-    assert.throws(() => validatePreferences('codex', { enabled: true }), /only for Antigravity/)
-    assert.throws(() => validatePreferences('antigravity', { enabled: 'yes' }), /boolean/)
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
