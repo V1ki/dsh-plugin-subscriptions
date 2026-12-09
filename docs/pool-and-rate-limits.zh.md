@@ -57,6 +57,7 @@ Failover 仅发生在输出首个内容块**之前**（前置 `usage` 元数据�
 | 错误码 | 处理动作 | 冷却时长 | 冷却范围 |
 | --- | --- | --- | --- |
 | `QUOTA`、`RATE_LIMIT` | 切换成员并使该账号用量缓存过期 | 优先使用服务商披露的 `retry-after` / 重置时间，否则 `5 分钟`（`DEFAULT_QUOTA_COOLDOWN_MS`） | `claude` 为**单成员**（按模型限额）；`codex`、`grok`、`copilot`、`google-ai-ultra` 为**整账号**。 |
+| `GOOGLE_AI_ULTRA_ALLOWANCE_LIMIT` | 切换成员 | Google 提供重置等待时间时，按该时间冷却 | **整账号**（该账号的所有 Gemini 模型） |
 | `ACCOUNT_SUSPENDED` | 切换成员 | `24 小时`（`AUTH_COOLDOWN_MS`） | 整账号 |
 | `AUTH`、`INVALID_CREDENTIAL`、`MISSING_CREDENTIAL` | 切换成员 | `24 小时`（`AUTH_COOLDOWN_MS`，重新登录后立即清除） | 整账号 |
 | `SERVER` | 切换成员 | `60 秒`（`TRANSIENT_COOLDOWN_MS`）；Codex 在 SSE 过载错误披露 `retry-after` 时优先采用该值 | 单成员 |

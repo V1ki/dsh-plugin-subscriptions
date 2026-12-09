@@ -8,7 +8,7 @@ import {
   isGoogleAiUltraPermanentRefreshError, refreshGoogleAiUltra, revokeGoogleAiUltraToken,
 } from '../src/providers/google-ai-ultra-oauth.js'
 import type { GoogleAiUltraSession } from '../src/auth/store.js'
-import { mockGoogleLoopback } from './google-oauth-loopback.js'
+import { mockOAuthLoopback } from './google-oauth-loopback.js'
 
 const credentials = { clientId: 'fixture-client', clientSecret: 'fixture-secret', source: 'settings' } as const
 const fakeCode = 'fixture-code'
@@ -42,7 +42,7 @@ function proofOf(init: RequestInit | undefined) {
 }
 
 test('Google authorization binds an ephemeral loopback and validates callback state and a 32-byte OIDC nonce', async t => {
-  const sendCallback = mockGoogleLoopback(t)
+  const sendCallback = mockOAuthLoopback(t)
   const manager = new OAuthFlowManager()
   const spec = googleAiUltraFlow(credentials)
   assert.deepEqual(spec.listen, { host: '127.0.0.1', ports: [0] })
@@ -119,7 +119,13 @@ test('Google code exchange binds proof to SHA-256(code), validates scopes, and i
   assert.equal(Buffer.from(d, 'base64url').length, 32)
   assert.deepEqual(storedPublic, publicKey)
   assert.ok(session.expiresAt >= before + 3_600_000)
-  assert.ok(session.refreshTokenExpiresAt! >= before + 604_800_000)
+  assert.equal(Object.hasOwn(session, 'refreshTokenExpiresAt'), false)
+
+  const timed = await exchangeGoogleAiUltraCode(fakeCode, attempt, credentials, async () => Response.json({
+    access_token: 'access', refresh_token: 'refresh', scope: grantedScopes, id_token: token(claims), refresh_token_expires_in: 600,
+  }))
+  assert.ok(timed.refreshTokenExpiresAt! >= before + 600_000)
+  assert.ok(timed.refreshTokenExpiresAt! <= Date.now() + 600_000)
 
   await assert.rejects(exchangeGoogleAiUltraCode(fakeCode, attempt, credentials, async () =>
     Response.json({ access_token: 'access', refresh_token: 'refresh', scope: 'openid', id_token: token(claims) })), /quota scope/)
@@ -148,10 +154,12 @@ test('Google refresh fixes nonce and clock skew once each in either order and ro
       if (seen.length > 2) return Response.json({ access_token: 'new-access', refresh_token: 'rotated-token', refresh_token_expires_in: 100 },
         { headers: { 'DPoP-Nonce': 'newest' } })
       const error = errors[seen.length - 1]
-      return Response.json({ error }, { status: 400, headers: error === 'use_dpop_nonce' ? { 'DPoP-Nonce': 'challenge' } : { Date: date } })
+      return Response.json({ error }, { status: 400, headers: error === 'use_dpop_nonce'
+        ? { 'DPoP-Nonce': 'challenge' } : { Date: date, 'DPoP-Nonce': 'skew-nonce' } })
     })
     assert.equal(seen.length, 3)
-    assert.deepEqual(seen.map(proof => proof.nonce), errors[0] === 'use_dpop_nonce' ? ['stored', 'challenge', 'challenge'] : ['stored', 'stored', 'challenge'])
+    assert.deepEqual(seen.map(proof => proof.nonce), errors[0] === 'use_dpop_nonce'
+      ? ['stored', 'challenge', 'skew-nonce'] : ['stored', 'skew-nonce', 'challenge'])
     assert.equal(seen.at(-1)?.iat, Date.parse(date) / 1000)
     assert.equal(new Set(seen.map(proof => proof.jti)).size, 3)
     assert.ok(seen.every(proof => Buffer.from(proof.jti, 'base64url').length === 24))
@@ -159,31 +167,78 @@ test('Google refresh fixes nonce and clock skew once each in either order and ro
     assert.equal(updated.refreshToken, 'rotated-token')
     assert.ok(updated.refreshTokenExpiresAt! - Date.now() <= 100_000)
   }
-  const retained = await refreshGoogleAiUltra(session, credentials, async () => Response.json({ access_token: 'new-access', refresh_token_expires_in: 100 }))
-  assert.equal(retained.dpopNonce, 'stored')
-  assert.equal(retained.refreshTokenExpiresAt, session.refreshTokenExpiresAt)
-  assert.equal(retained.refreshToken, session.refreshToken)
 })
 
-test('Google refresh rejects expired grants and invalid keys locally and terminal OAuth errors after one request', async () => {
+test('Google refresh retries DPoP challenges from WWW-Authenticate when the response body has no error', async () => {
   const session: GoogleAiUltraSession = {
-    accessToken: 'access', refreshToken: 'refresh', dpopKey: await generateDpopKey(),
-    sub: 'subject', expiresAt: Date.now(),
+    accessToken: 'access', refreshToken: 'refresh', dpopKey: await generateDpopKey(), sub: 'subject', expiresAt: Date.now(),
   }
-  const terminal = (error: Error) => /7-day/.test(error.message) && isGoogleAiUltraPermanentRefreshError(error)
+  const date = 'Thu, 01 Jan 2026 00:00:00 GMT'
+  const seen: { nonce?: string; iat: number }[] = []
+  const updated = await refreshGoogleAiUltra(session, credentials, async (_url, init) => {
+    seen.push(proofOf(init).proof)
+    if (seen.length === 1) return new Response(null, { status: 401, headers: {
+      'WWW-Authenticate': 'DPoP error="use_dpop_nonce"', 'DPoP-Nonce': 'challenge',
+    } })
+    if (seen.length === 2) return new Response('not JSON', { status: 400, headers: {
+      'WWW-Authenticate': 'DPoP realm="token", error="invalid_dpop_proof"', Date: date, 'DPoP-Nonce': 'rotated',
+    } })
+    return Response.json({ access_token: 'new-access' })
+  })
+  assert.deepEqual(seen.map(proof => proof.nonce), [undefined, 'challenge', 'rotated'])
+  assert.equal(seen.at(-1)?.iat, Date.parse(date) / 1000)
+  assert.equal(updated.dpopNonce, 'rotated')
+})
+
+test('Google refresh consults the token endpoint after the advisory grant expiry and updates it without rotation', async () => {
+  const session: GoogleAiUltraSession = {
+    accessToken: 'access', refreshToken: 'refresh', dpopKey: await generateDpopKey(), dpopNonce: 'stored',
+    sub: 'subject', expiresAt: Date.now(), refreshTokenExpiresAt: 1,
+  }
+  const before = Date.now()
   let requests = 0
-  for (const invalid of [{ ...session, refreshTokenExpiresAt: 1 }, { ...session, dpopKey: { ...session.dpopKey, d: 'invalid-key' } }]) {
-    await assert.rejects(refreshGoogleAiUltra(invalid, credentials, async () => { requests++; return Response.json({}) }), terminal)
-  }
-  assert.equal(requests, 0)
+  const updated = await refreshGoogleAiUltra(session, credentials, async (url, init) => {
+    requests++
+    assert.equal(url, GOOGLE_TOKEN_URL)
+    assert.equal((init?.body as URLSearchParams).get('refresh_token'), session.refreshToken)
+    return Response.json({ access_token: 'new-access', refresh_token_expires_in: 100 })
+  })
+  assert.equal(requests, 1)
+  assert.equal(updated.accessToken, 'new-access')
+  assert.equal(updated.dpopNonce, 'stored')
+  assert.equal(updated.refreshToken, session.refreshToken)
+  assert.ok(updated.refreshTokenExpiresAt! >= before + 100_000)
+  assert.ok(updated.refreshTokenExpiresAt! <= Date.now() + 100_000)
+  const retained = await refreshGoogleAiUltra(updated, credentials, async () => Response.json({ access_token: 'next-access' }))
+  assert.equal(retained.refreshTokenExpiresAt, updated.refreshTokenExpiresAt)
+
+  const terminal = (error: Error) => /7-day/.test(error.message) && isGoogleAiUltraPermanentRefreshError(error)
   for (const error of ['invalid_grant', 'unauthorized_client']) {
-    await assert.rejects(refreshGoogleAiUltra(session, credentials, async () => {
+    await assert.rejects(refreshGoogleAiUltra(session, credentials, async url => {
+      assert.equal(url, GOOGLE_TOKEN_URL)
       requests++
       return Response.json({ error, error_description: session.refreshToken }, { status: 400 })
     }), terminal)
   }
-  assert.equal(requests, 2)
-  requests = 0
+  assert.equal(requests, 3)
+  await assert.rejects(refreshGoogleAiUltra(session, credentials, async () => {
+    requests++
+    return Response.json({ error: 'temporarily_unavailable' }, { status: 503 })
+  }), error => !isGoogleAiUltraPermanentRefreshError(error))
+  assert.equal(requests, 4)
+})
+
+test('Google refresh rejects an invalid signing key and retries a nonce challenge only once', async () => {
+  const session: GoogleAiUltraSession = {
+    accessToken: 'access', refreshToken: 'refresh', dpopKey: await generateDpopKey(), sub: 'subject', expiresAt: Date.now(),
+  }
+  let requests = 0
+  const invalid = { ...session, dpopKey: { ...session.dpopKey, d: 'invalid-key' } }
+  await assert.rejects(refreshGoogleAiUltra(invalid, credentials, async () => {
+    requests++
+    return Response.json({})
+  }), isGoogleAiUltraPermanentRefreshError)
+  assert.equal(requests, 0)
   await assert.rejects(refreshGoogleAiUltra(session, credentials, async () => {
     requests++
     return Response.json({ error: 'use_dpop_nonce' }, { status: 400, headers: { 'DPoP-Nonce': 'nonce-' + requests } })

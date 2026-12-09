@@ -70,8 +70,12 @@ function retryAfterMs(error: LlmError): number | undefined {
  */
 export function classifyPoolFailure(error: unknown, provider: ProviderId): PoolFailureAction {
   if (!(error instanceof LlmError)) return { action: 'throw' }
-  if (error.code === GOOGLE_ALLOWANCE_LIMIT_CODE) return { action: 'switch' }
   switch (error.code) {
+    case GOOGLE_ALLOWANCE_LIMIT_CODE: {
+      const cooldownMs = retryAfterMs(error)
+      return cooldownMs === undefined ? { action: 'switch' }
+        : { action: 'switch', cooldownMs, reason: error.code, scope: 'account' }
+    }
     case QUOTA_EXCEEDED_CODE:
     case 'RATE_LIMIT':
       return {
@@ -135,13 +139,22 @@ export class PoolHealthRegistry {
 
   /** Whether one registry key is clear right now. */
   isAvailable(key: string, now = Date.now()): boolean {
+    return this.activeRecord(key, now) === undefined
+  }
+
+  /** The reason and recovery time for one key, while its cooldown is active. */
+  coolingRecord(key: string, now = Date.now()): CoolingRecord | undefined {
+    const record = this.activeRecord(key, now)
+    return record === undefined ? undefined : { key, ...record }
+  }
+
+  private activeRecord(key: string, now: number): HealthRecord | undefined {
     const record = this.records.get(key)
-    if (record === undefined) return true
-    if (record.unavailableUntil <= now) {
+    if (record !== undefined && record.unavailableUntil <= now) {
       this.records.delete(key)
-      return true
+      return undefined
     }
-    return false
+    return record
   }
 
   /** Park a member for `cooldownMs`; a longer existing cooldown wins. */

@@ -8,7 +8,6 @@ import { generateDpopKey, GOOGLE_TOKEN_URL, importDpopKey, signDpopProof } from 
 
 export const GOOGLE_AI_ULTRA_SCOPE = 'https://www.googleapis.com/auth/generative-language.peruserquota'
 export const GOOGLE_AI_ULTRA_PREEMPT_MS = 5 * 60_000
-const GRANT_SECONDS = 604_800
 const REVOKE_URL = 'https://oauth2.googleapis.com/revoke'
 const CONFIG_REQUIRED = 'Configure a Google-approved Desktop OAuth client in Settings → Subscriptions → Google AI Ultra, or set GOOGLE_AI_ULTRA_CLIENT_ID and GOOGLE_AI_ULTRA_CLIENT_SECRET.'
 export const GOOGLE_SIGN_IN_AGAIN = 'Your Google AI Ultra sign-in expired or was revoked. Sign in again in Settings → Subscriptions. Google AI Ultra grants have a 7-day sign-in window.'
@@ -133,6 +132,12 @@ function expiry(now: number, value: unknown, fallback: number): number {
   return now + (typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback) * 1000
 }
 
+function refreshTokenExpiry(now: number, seconds: unknown) {
+  return typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0
+    ? { refreshTokenExpiresAt: now + seconds * 1000 }
+    : {}
+}
+
 export async function exchangeGoogleAiUltraCode(
   code: string,
   attempt: Pick<OAuthAttempt, 'pkce' | 'redirectUri' | 'nonce'>,
@@ -159,16 +164,13 @@ export async function exchangeGoogleAiUltraCode(
     accessToken, refreshToken, dpopKey, scopes,
     ...googleIdentity(body.id_token, attempt.nonce, credentials.clientId, now),
     expiresAt: expiry(now, body.expires_in, 3599),
-    refreshTokenExpiresAt: expiry(now, body.refresh_token_expires_in, GRANT_SECONDS),
+    ...refreshTokenExpiry(now, body.refresh_token_expires_in),
   }
 }
 
 export async function refreshGoogleAiUltra(
   session: GoogleAiUltraSession, credentials: GoogleAiUltraCredentials | (() => GoogleAiUltraCredentials), fetchFn: FetchFn = proxiedFetch,
 ): Promise<GoogleAiUltraSession> {
-  if (session.refreshTokenExpiresAt !== undefined && session.refreshTokenExpiresAt <= Date.now()) {
-    throw new GoogleReauthError()
-  }
   const signingKey = await importDpopKey(session.dpopKey).catch(() => { throw new GoogleReauthError() })
   const client = typeof credentials === 'function' ? credentials() : credentials
   let nonce = session.dpopNonce
@@ -186,19 +188,22 @@ export async function refreshGoogleAiUltra(
       return {
         ...session, accessToken, expiresAt: expiry(now, body.expires_in, 3599),
         ...(dpopNonce && { dpopNonce }),
-        ...(rotated && rotated !== session.refreshToken && {
-          refreshToken: rotated, refreshTokenExpiresAt: expiry(now, body.refresh_token_expires_in, GRANT_SECONDS),
-        }),
+        ...(rotated && { refreshToken: rotated }),
+        ...refreshTokenExpiry(now, body.refresh_token_expires_in),
       }
     }
     if (body.error === 'invalid_grant' || body.error === 'unauthorized_client') throw new GoogleReauthError()
-    if (body.error === 'use_dpop_nonce' && !retriedNonce && result.nonce && result.nonce !== nonce) {
+    const challenge = response.status === 400 || response.status === 401 ? response.headers.get('www-authenticate') : null
+    const error = nonEmpty(body.error) ?? /(?:^|[\s,])error\s*=\s*"?(use_dpop_nonce|invalid_dpop_proof)"?(?=[\s,]|$)/i
+      .exec(challenge ?? '')?.[1]?.toLowerCase()
+    if (error === 'use_dpop_nonce' && !retriedNonce && result.nonce && result.nonce !== nonce) {
       nonce = result.nonce
       retriedNonce = true
       continue
     }
-    if (body.error === 'invalid_dpop_proof' && iat === undefined && Number.isFinite(result.date)) {
+    if (error === 'invalid_dpop_proof' && iat === undefined && Number.isFinite(result.date)) {
       iat = Math.floor(result.date / 1000)
+      if (result.nonce) nonce = result.nonce
       continue
     }
     throw new Error(`Google AI Ultra token refresh failed (HTTP ${response.status})`)

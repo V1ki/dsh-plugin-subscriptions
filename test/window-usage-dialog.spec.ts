@@ -36,6 +36,14 @@ const tEn = (key: SubscriptionsKey, params: Record<string, unknown> = {}) =>
 const tZh = (key: SubscriptionsKey, params: Record<string, unknown> = {}) =>
   zh[key].replace(/\{(\w+)\}/g, (_, k) => String(params[k] ?? ''))
 
+test('usage dashboard locales omit retired Antigravity labels', () => {
+  for (const locale of [en, zh]) {
+    for (const key of ['usageGeminiModels', 'usageClaudeGptModels', 'usageArgon']) {
+      assert.equal(Object.hasOwn(locale, key), false, key)
+    }
+  }
+})
+
 function sampleResponse(overrides: Partial<UsageDashboardResponse> = {}): UsageDashboardResponse {
   const now = Date.UTC(2026, 10, 23, 2, 0)
   const daily = [

@@ -96,6 +96,7 @@ export interface GoogleAiUltraSession {
   accessToken: string
   refreshToken: string
   expiresAt: number
+  /** Advisory grant expiry reported by Google, in epoch milliseconds. */
   refreshTokenExpiresAt?: number
   dpopKey: EcPrivateJwk
   dpopNonce?: string

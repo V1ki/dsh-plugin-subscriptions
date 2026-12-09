@@ -116,10 +116,9 @@ function buildInput(messages: readonly TranslatableMessage[], provider: string, 
           signed = true
         }
         if (block.type === 'reasoning') {
-          const validSignature = typeof signature === 'string' && signature
-          signed ||= Boolean(validSignature)
-          if (validSignature || block.text.trim()) {
-            input.push({ type: 'thought', ...(validSignature ? { signature: validSignature } : {}),
+          if (typeof signature === 'string' && signature) {
+            signed = true
+            input.push({ type: 'thought', signature,
               ...(block.text.trim() ? { summary: [textBlock(block.text)] } : {}) })
           }
         } else if (block.type === 'tool-call') {
@@ -201,9 +200,9 @@ function textParts(value: unknown): string {
 export class GoogleInteractionsStream {
   private readonly open = new Map<number, Block>()
   private readonly replay: { thoughtSignature?: string }[] = []
-  private next = 0
   private interactionId = ''
   private status = ''
+  private sawToolCall = false
   completed = false
 
   constructor(private readonly onError: (body: unknown) => never) {}
@@ -228,7 +227,8 @@ export class GoogleInteractionsStream {
         const incompleteReason = googleRecord(interaction.incomplete_details).reason
         const truncated = ['incomplete', 'budget_exceeded', 'requires_continuation'].includes(status)
           || (status === 'requires_action' && (incompleteReason === 'budget_exceeded' || incompleteReason === 'max_tokens'))
-        const kind = truncated ? 'max-tokens' : status === 'completed' ? 'stop' : status === 'requires_action' ? 'tool-calls' : undefined
+        const needsTools = status === 'requires_action' || (status === 'completed' && this.sawToolCall)
+        const kind = truncated ? 'max-tokens' : needsTools ? 'tool-calls' : status === 'completed' ? 'stop' : undefined
         if (!kind) return this.onError(interaction.error ?? interaction.errors ?? event.error ?? interaction)
         const chunks = [...this.open.keys()].flatMap(key => this.stop(key))
         if (interaction.usage && typeof interaction.usage === 'object') {
@@ -246,7 +246,8 @@ export class GoogleInteractionsStream {
   }
 
   private start(key: number, step: Record<string, unknown>): StreamChunk[] {
-    const index = this.next
+    const chunks = this.stop(key)
+    const index = this.replay.length
     let block: Block
     if (step.type === 'thought' || step.type === 'model_output') {
       block = {
@@ -257,12 +258,17 @@ export class GoogleInteractionsStream {
       const initial = typeof step.arguments === 'string' ? step.arguments
         : step.arguments && typeof step.arguments === 'object' ? JSON.stringify(step.arguments) : '{}'
       block = { index, type: 'tool-call', id: ToolCallId(asText(step.id) || 'call_' + randomUUID()), name: asText(step.name), args: '', initial }
-    } else return []
-    this.next++
+      this.sawToolCall = true
+    } else return chunks
+    this.replay.push({})
     this.open.set(key, block)
-    const start: StreamChunk = { type: 'block-start', index, blockType: block.type }
-    if (block.type === 'tool-call') return [start, { type: 'tool-call-delta', index, id: block.id, name: block.name, argumentsDelta: '' }]
-    return block.text ? [start, { type: block.type === 'text' ? 'text-delta' : 'reasoning-delta', index, text: block.text }] : [start]
+    chunks.push({ type: 'block-start', index, blockType: block.type })
+    if (block.type === 'tool-call') {
+      chunks.push({ type: 'tool-call-delta', index, id: block.id, name: block.name, argumentsDelta: '' })
+    } else if (block.text) {
+      chunks.push({ type: block.type === 'text' ? 'text-delta' : 'reasoning-delta', index, text: block.text })
+    }
+    return chunks
   }
 
   private delta(key: number, delta: Record<string, unknown>): StreamChunk[] {
@@ -296,10 +302,9 @@ export class GoogleInteractionsStream {
         chunks.push({ type: 'tool-call-delta', index, id: block.id, argumentsDelta: block.args })
       }
       content = { type: 'tool-call', id: block.id, name: block.name, arguments: block.args }
-      this.replay[index] = {}
     } else {
       content = { type: block.type, text: block.text }
-      this.replay[index] = block.signature ? { thoughtSignature: block.signature } : {}
+      if (block.signature) this.replay[index] = { thoughtSignature: block.signature }
     }
     chunks.push({ type: 'block-end', index, block: content })
     return chunks

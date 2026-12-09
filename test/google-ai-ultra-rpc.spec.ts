@@ -10,9 +10,13 @@ import { accountKeyOf, authFilePath, deleteAccountSession, loadStore, PROVIDER_I
 import { ProviderSettingsStore } from '../src/provider-settings.js'
 import { generateDpopKey } from '../src/providers/google-ai-ultra-dpop.js'
 import { GOOGLE_AI_ULTRA_SCOPE } from '../src/providers/google-ai-ultra-oauth.js'
+import { UsageService } from '../src/usage/service.js'
+import { createUsageHistoryController } from '../src/usage/usage-rpc.js'
+import { parseMeta } from '../src/usage/usage-schema.js'
+import { WindowStore } from '../src/usage/window-store.js'
 import * as plugin from '../src/index.js'
 import { createFakeConnection } from './fake-connection.js'
-import { mockGoogleLoopback } from './google-oauth-loopback.js'
+import { mockOAuthLoopback } from './google-oauth-loopback.js'
 
 const provider = 'google-ai-ultra'
 const codex = { accessToken: 'codex-access', refreshToken: 'codex-refresh', expiresAt: 2_000_000_000_000, accountId: 'codex-user' }
@@ -62,6 +66,40 @@ test('legacy auth, provider settings, and tool history are ignored, including ma
   assert.equal(reloaded.get(provider).oauthClientSecret, 'write-only')
   await reloaded.setGoogleOAuth({ clear: true })
   assert.deepEqual(reloaded.get(provider), { displayName: 'Google alias' })
+})
+
+test('usageDashboard keeps tracking Codex, Claude, and Grok after a legacy clear of Antigravity', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'subscriptions-usage-migration-'))
+  const dir = join(root, 'usage')
+  const now = Date.UTC(2026, 11, 9, 12)
+  const trackingStartedAt = now - 60_000
+  const tracked = { codex: now - 30_000, claude: now - 20_000, grok: now - 10_000 }
+  const meta = { v: 1, trackingStartedAt, clearedAt: { ...tracked, antigravity: now - 5_000 } }
+  await mkdir(dir)
+  await writeFile(join(dir, 'meta.json'), JSON.stringify(meta))
+  const warnings: string[] = []
+  const store = new WindowStore({ dir, now: () => now, onWarn: warning => warnings.push(warning) })
+  const service = new UsageService({ store })
+  t.after(async () => {
+    service.dispose()
+    await store.dispose()
+    await rm(root, { recursive: true, force: true })
+  })
+  await store.ready
+  for (const provider of ['codex', 'claude', 'grok'] as const) {
+    store.recordRequest({ provider, account: `${provider}-account`, model: 'test-model', finishedAt: now,
+      chunk: { type: 'usage', usage: { inputTokens: 10, outputTokens: 5 } } })
+  }
+  const controller = createUsageHistoryController(service, async () => [], () => now)
+  const dashboard = await controller.usageDashboard({})
+  assert.equal(dashboard.trackingStartedAt, trackingStartedAt)
+  assert.deepEqual(dashboard.providers.map(({ provider, totalTokens, clearedAt }) => ({ provider, totalTokens, clearedAt })),
+    Object.entries(tracked).map(([provider, clearedAt]) => ({ provider, totalTokens: 15, clearedAt })))
+  assert.equal(dashboard.summary.totalTokens, 45)
+  assert.deepEqual(dashboard.errors, [])
+  assert.deepEqual(warnings, [])
+  assert.equal(parseMeta({ ...meta, clearedAt: { ...meta.clearedAt, antigravity: 'invalid' } }), undefined)
+  assert.equal(parseMeta({ ...meta, clearedAt: { ...meta.clearedAt, unexpected: now } }), undefined)
 })
 
 test('the mounted Google AI Ultra route supports write-only settings, login, local logout and disconnect', async t => {
@@ -131,7 +169,7 @@ test('the mounted Google AI Ultra route supports write-only settings, login, loc
   assert.equal(dashboard.providers.some(row => row.provider === 'antigravity' || row.provider === provider), false)
   assert.ok(await stat(join(retired, 'open.json')))
 
-  mockGoogleLoopback(t)
+  mockOAuthLoopback(t)
   let nonce = ''
   let refreshed = 0
   let revoked = 0
@@ -158,7 +196,7 @@ test('the mounted Google AI Ultra route supports write-only settings, login, loc
       return new Response(null, { status: revokeFails ? 503 : 200 })
     }
     assert.equal(String(url), 'https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota')
-    assert.equal(headers.get('authorization'), 'Bearer new-access')
+    assert.equal(headers.get('authorization'), refreshed > 0 ? 'Bearer new-access' : 'Bearer old-access')
     assert.equal(headers.has('dpop'), false)
     return new Response('data: {"event_type":"interaction.completed","interaction":{"status":"completed"}}\n\n')
   }
@@ -177,6 +215,16 @@ test('the mounted Google AI Ultra route supports write-only settings, login, loc
   assert.equal((await stat(authFilePath())).mode & 0o777, 0o600)
   assert.deepEqual(await value('usage', { provider, account: key }), { supported: false })
   assert.deepEqual((await llm.listModels(provider)).map(model => model.id), ['gemini-4-carbon'])
+  const session = (await loadStore(authFilePath()))[provider]?.accounts[key]
+  assert.ok(session)
+  const legacy = { ...session, refreshTokenExpiresAt: 1 }
+  await saveAccountSession(provider, key, { ...legacy, expiresAt: Date.now() + 3_600_000 })
+  for await (const chunk of llm.stream({ provider, model: 'gemini-4-carbon', messages: [] })) {
+    if (chunk.type === 'finish') assert.equal(chunk.reason.kind, 'stop')
+  }
+  assert.equal(refreshed, 0, 'advisory expiry must not trigger a refresh while the access token is fresh')
+  assert.equal((await loadStore(authFilePath()))[provider]?.accounts[key]?.accessToken, 'old-access')
+  await saveAccountSession(provider, key, legacy)
   for await (const chunk of llm.stream({ provider, model: 'gemini-4-carbon', messages: [] })) {
     if (chunk.type === 'finish') assert.equal(chunk.reason.kind, 'stop')
   }

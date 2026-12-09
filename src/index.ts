@@ -1097,7 +1097,6 @@ export function apply(ctx: Context, config: Config): void {
             preemptMs: GOOGLE_AI_ULTRA_PREEMPT_MS,
             refresh: session => refreshGoogleAiUltra(session, googleCredentials),
             isPermanent: isGoogleAiUltraPermanentRefreshError,
-            mustRefresh: session => session.refreshTokenExpiresAt !== undefined && session.refreshTokenExpiresAt <= Date.now(),
           }),
           onAccountRemoved: account => {
             googleCooldowns.clear(account)

@@ -374,8 +374,6 @@ export interface TokenManagerOptions<S extends TimedSession> {
   displayName: string
   /** Refresh this long before `expiresAt`. */
   preemptMs: number
-  /** Some grants become unusable before the access token expires. */
-  mustRefresh?(session: S): boolean
   load(): Promise<S | undefined>
   save(session: S, attempted: S): Promise<void>
   remove(attempted?: S): Promise<void>
@@ -436,8 +434,7 @@ export class TokenManager<S extends TimedSession> {
         'MISSING_CREDENTIAL',
       )
     }
-    const mustRefresh = this.options.mustRefresh?.(session) === true
-    if (!forceRefresh && !mustRefresh && session.expiresAt - Date.now() > this.options.preemptMs) {
+    if (!forceRefresh && session.expiresAt - Date.now() > this.options.preemptMs) {
       return session
     }
     this.inflight ??= this.doRefresh(session).finally(() => {
@@ -464,7 +461,7 @@ export class TokenManager<S extends TimedSession> {
         )
       }
       if (error instanceof LlmError && error.code === 'MISSING_CREDENTIAL') throw error
-      if (!forceRefresh && !mustRefresh && session.expiresAt > Date.now()) {
+      if (!forceRefresh && session.expiresAt > Date.now()) {
         // Transient refresh failure with a still-valid token: use it.
         return session
       }

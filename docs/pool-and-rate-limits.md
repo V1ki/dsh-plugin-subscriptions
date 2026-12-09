@@ -57,6 +57,7 @@ Failover only occurs **before** the first content chunk is yielded (leading `usa
 | Failure Code | Action | Cooldown Duration | Scope |
 | --- | --- | --- | --- |
 | `QUOTA`, `RATE_LIMIT` | Switch & expire usage cache | Provider `retry-after` / reset hint, else `5m` (`DEFAULT_QUOTA_COOLDOWN_MS`) | **Member** for `claude` (model-scoped quotas); **Account** for `codex`, `grok`, `copilot`, `google-ai-ultra`. |
+| `GOOGLE_AI_ULTRA_ALLOWANCE_LIMIT` | Switch | Google's reported reset delay, when available | **Account** (all Gemini models on that account) |
 | `ACCOUNT_SUSPENDED` | Switch | `24h` (`AUTH_COOLDOWN_MS`) | Account |
 | `AUTH`, `INVALID_CREDENTIAL`, `MISSING_CREDENTIAL` | Switch | `24h` (`AUTH_COOLDOWN_MS`, cleared immediately on re-login) | Account |
 | `SERVER` | Switch | `60s` (`TRANSIENT_COOLDOWN_MS`); Codex honors SSE overload `retry-after` when disclosed | Member |

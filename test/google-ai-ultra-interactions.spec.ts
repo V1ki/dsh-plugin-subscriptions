@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { LlmError, MessageId, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { BlockAssembler, LlmError, MessageId, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -108,6 +108,25 @@ test('Interactions builds stateless typed history with replay, tool results and 
   })
   const recursive = { properties: { node: { $ref: '#/$defs/node' } }, $defs: { node: { $ref: '#/$defs/node' } } }
   assert.deepEqual(googleToolParameters(recursive), { type: 'object', ...recursive })
+})
+
+test('Interactions drops unsigned reasoning on same-model history and provider or model switches', () => {
+  const replayState = { response: { kind: provider, version: 1 }, blocks: [{ thoughtSignature: 'foreign-signature' }] }
+  for (const source of [
+    { kind: 'model' as const, provider, model },
+    { kind: 'model' as const, provider, model: 'gemini-4-neon', replayState },
+    { kind: 'model' as const, provider: 'claude', model: 'claude-sonnet', replayState },
+  ]) {
+    const reasoning = { type: 'reasoning' as const, text: 'Do not replay this summary without a signature' }
+    assert.deepEqual(request({}, [{ role: 'assistant', source, content: [reasoning, text('Answer')] }]).input, [
+      { type: 'model_output', content: [text('Answer')] },
+    ])
+    assert.deepEqual(request({}, [{ role: 'assistant', source, content: [reasoning, call('one'), call('two')] }]).input, [
+      { type: 'thought', signature: 'skip_thought_signature_validator' },
+      { type: 'function_call', id: 'one', name: 'lookup', arguments: {} },
+      { type: 'function_call', id: 'two', name: 'lookup', arguments: {} },
+    ])
+  }
 })
 
 test('the fixed catalog uses supported thinking bounds, output limits, and a normalized endpoint', async () => {
@@ -219,8 +238,56 @@ test('Interactions finish reasons, truncation and in-band errors are distinct', 
   await assert.rejects(run(failed.adapter.stream(base)), /active eligible Google AI Ultra plan/)
 })
 
+test('Interactions dispatches completed tool calls and keeps truncated calls unexecutable', async () => {
+  const step = { event_type: 'step.start', index: 0, step: { type: 'function_call', id: 'tool', name: 'lookup' } }
+  for (const [status, kind] of [['completed', 'tool-calls'], ['incomplete', 'max-tokens'], ['budget_exceeded', 'max-tokens']] as const) {
+    const { adapter } = await harness(async () => sse([step, completed(status)]))
+    const assembler = new BlockAssembler()
+    for (const chunk of await run(adapter.stream(base))) assembler.push(chunk)
+    assert.equal(assembler.finish.kind, kind)
+    assert.deepEqual(assembler.blocks(), kind === 'tool-calls' ? [call('tool')] : [])
+  }
+})
+
+test('Interactions closes a reused wire step index before opening its replacement and keeps replay aligned', async () => {
+  const { adapter } = await harness(async () => sse([
+    { event_type: 'step.start', index: 7, step: { type: 'thought', signature: 'signed', summary: [text('Think')] } },
+    { event_type: 'step.start', index: 4, step: { type: 'model_output', content: [text('First')] } },
+    { event_type: 'step.start', index: 7, step: { type: 'model_output', content: [text('Second')] } },
+    { event_type: 'step.stop', index: 7 },
+    completed(),
+  ]))
+  const chunks = await run(adapter.stream(base))
+  const assembler = new BlockAssembler()
+  for (const chunk of chunks) assembler.push(chunk)
+  assert.deepEqual(chunks.flatMap(chunk => chunk.type === 'block-end' ? [chunk.index] : []), [0, 2, 1])
+  assert.deepEqual(assembler.blocks(), [{ type: 'reasoning', text: 'Think' }, text('First'), text('Second')])
+  assert.deepEqual(assembler.replayState?.blocks, [{ thoughtSignature: 'signed' }, {}, {}])
+})
+
 const detail = (type: string, fields: object) => ({ '@type': 'type.googleapis.com/google.rpc.' + type, ...fields })
 const quota = (quotaId: string, quotaValue: string) => detail('QuotaFailure', { violations: [{ quotaId, quotaValue }] })
+
+test('Google keeps RPC error details in SSE responses that end with a DONE frame', () => {
+  const sseError = (...details: object[]) => [
+    'event: error\r\ndata: {"error":{"status":"RESOURCE_EXHAUSTED",',
+    'data: "details":' + JSON.stringify(details) + '}}',
+    '\r\ndata: [DONE]\r\n\r\n',
+  ].join('\r\n')
+  const retry = detail('RetryInfo', { retryDelay: '301.2s' })
+  const errorInfo = detail('ErrorInfo', { reason: 'QUOTA_LIMIT_EXCEEDED' })
+  assert.equal(classifyGoogleAiUltraError(undefined, sseError(quota('GeminiPerDay', '0'), errorInfo, retry)).kind, 'model_unavailable')
+  assert.equal(classifyGoogleAiUltraError(undefined, sseError(errorInfo)).kind, 'allowance_limit')
+  assert.equal(classifyGoogleAiUltraError(undefined, sseError(retry)).waitSeconds, 301.2)
+})
+
+test('Google formats multi-day allowance reset countdowns in days and hours', () => {
+  for (const [seconds, expected] of [[86_400, '1d'], [18 * 86_400 + 4 * 3600, '18d 4h']] as const) {
+    const decision = classifyGoogleAiUltraError(429, {}, new Headers({ 'Retry-After': String(seconds) }))
+    assert.equal(decision.waitSeconds, seconds)
+    assert.ok(decision.message.includes(`It resets in ${expected}.`))
+  }
+})
 
 test('Google classifies all 429 formats and keeps terminal messages free of upstream secrets', () => {
   const now = Date.UTC(2026, 0, 1)

@@ -20,8 +20,21 @@ const rpcStatus: Record<number, number> = { 3: 400, 4: 504, 5: 404, 7: 403, 8: 4
 
 function parseErrorBody(value: unknown) {
   if (typeof value === 'string') {
-    const data = value.trim().split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trim())
-    try { value = JSON.parse(data.length ? data.join('\n') : value) as unknown } catch { return { message: value as string } }
+    const raw = value
+    try {
+      value = JSON.parse(raw) as unknown
+    } catch {
+      value = { message: raw }
+      for (const event of raw.split(/\r?\n\r?\n/)) {
+        const data = event.split(/\r?\n/).filter(line => line.startsWith('data:'))
+          .map(line => line.slice(5).replace(/^ /, '')).join('\n').trim()
+        if (!data || data === '[DONE]') continue
+        try {
+          value = JSON.parse(data) as unknown
+          break
+        } catch { /* Skip malformed frames. */ }
+      }
+    }
   }
   const envelope = googleRecord(Array.isArray(value) ? value[0] : value)
   const inner = googleRecord(envelope.error)
@@ -66,12 +79,16 @@ function unavailableMessage() {
     + GOOGLE_AI_ULTRA_MODELS.map(model => model.name).join(', ') + `. You can also use a Gemini API key (${KEY_LINK}).`
 }
 
-function allowanceDecision(waitSeconds?: number): GoogleErrorDecision {
+export function allowanceDecision(waitSeconds?: number): GoogleErrorDecision {
   let countdown = ''
   if (waitSeconds !== undefined) {
     const minutes = Math.ceil(waitSeconds / 60)
-    const hours = Math.floor(minutes / 60)
-    countdown = ` It resets in ${hours > 0 ? hours + 'h ' : ''}${minutes % 60}m.`
+    const days = Math.floor(minutes / 1440)
+    const hours = Math.floor(minutes / 60) % 24
+    const remaining = hours > 0 ? `${hours}h` : ''
+    const time = days > 0 ? [`${days}d`, remaining].filter(Boolean).join(' ')
+      : [remaining, `${minutes % 60}m`].filter(Boolean).join(' ')
+    countdown = ` It resets in ${time}.`
   }
   return {
     kind: 'allowance_limit', status: 429, code: GOOGLE_ALLOWANCE_LIMIT_CODE, retryable: false, waitSeconds,

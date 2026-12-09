@@ -9,6 +9,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { LlmError } from '@deepseek-ai/dsh-llm'
+import { llmErrorFromFailure } from '../src/providers/common.js'
+import { GOOGLE_ALLOWANCE_LIMIT_CODE } from '../src/providers/google-ai-ultra-errors.js'
 import {
   accountKey,
   AUTH_COOLDOWN_MS,
@@ -51,6 +53,15 @@ test('classifyPoolFailure: the provider retry-after wins over the default cooldo
     reason: 'RATE_LIMIT',
     scope: 'account',
   })
+})
+
+test('classifyPoolFailure: Google monthly allowance cools the account only with a reset hint', () => {
+  const failure = { message: 'monthly allowance', code: GOOGLE_ALLOWANCE_LIMIT_CODE }
+  const error = llmErrorFromFailure({ ...failure, providerRetryAfterMs: 330_000 })
+  assert.deepEqual(classifyPoolFailure(error, 'google-ai-ultra'), {
+    action: 'switch', cooldownMs: 330_000, reason: GOOGLE_ALLOWANCE_LIMIT_CODE, scope: 'account',
+  })
+  assert.deepEqual(classifyPoolFailure(llmErrorFromFailure(failure), 'google-ai-ultra'), { action: 'switch' })
 })
 
 test('classifyPoolFailure: auth failures park the account until re-login', () => {
