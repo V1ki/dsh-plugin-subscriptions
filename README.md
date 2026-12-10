@@ -2,11 +2,11 @@
 
 English | [中文](README.zh.md)
 
-Use your **ChatGPT (Codex)**, **Claude**, **Grok (X Premium)**, **GitHub Copilot**, and **Google AI Ultra** subscriptions as LLM providers in [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) — no API keys required. Codex, Grok, and Google AI Ultra log in via browser OAuth in the DSH web UI (**Settings → Subscriptions**), Copilot uses the GitHub OAuth device flow, and Claude imports credentials automatically from an existing Claude Code session (macOS Keychain or `~/.claude/.credentials.json`) or falls back to the same browser OAuth flow — no Claude Code CLI required. Tokens are stored at `~/.dsh/plugins/subscriptions/auth.json` (mode `0600`) and refresh automatically.
+Use your **ChatGPT (Codex)**, **Claude**, **Grok (X Premium)**, **GitHub Copilot**, **Google AI Ultra**, **Kimi Code**, **GLM Coding Plan**, and **Qwen 千问AI平台** subscriptions as LLM providers in [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). Codex, Grok, and Google AI Ultra log in via browser OAuth in the DSH web UI (**Settings → Subscriptions**), Copilot uses the GitHub OAuth device flow, and Claude imports credentials automatically from an existing Claude Code session (macOS Keychain or `~/.claude/.credentials.json`) or falls back to the same browser OAuth flow — no Claude Code CLI required. Kimi uses OAuth device authorization, GLM uses ZCode browser authorization to obtain a plan key, and Qwen uses a platform API key. Credentials are stored at `~/.dsh/plugins/subscriptions/auth.json` (mode `0600`) and refreshed where supported.
 
 ### Highlights
 
-- **Five subscription providers, zero API keys** — live model catalogs, vision inputs, native reasoning-effort selectors, and Codex Fast mode (`/fast`).
+- **Eight subscription routes** — live model catalogs, vision inputs, native reasoning-effort selectors, and Codex Fast mode (`/fast`).
 - **Multi-account pools & rate-limit resilience** — automatic per-provider failover (`quota_aware`, `quota_normalized`, or `priority`), Codex purchased-credits fallback, and 429 window waiting with [`@deepseek-ai/dsh-llm-retry`](https://www.npmjs.com/package/@deepseek-ai/dsh-llm-retry).
 - **Built-in subscription tools** — Codex `web_search`, Grok `x_search`, GPT/Grok `image_generate` (generation & editing), and Grok `video_generate`.
 - **Live quota pill & Usage Dashboard** — composer status-bar quota display plus a sidebar **Subscriptions → Usage** dashboard with a 26-week heatmap, token trends, and quota-cycle charts.
@@ -14,7 +14,7 @@ Use your **ChatGPT (Codex)**, **Claude**, **Grok (X Premium)**, **GitHub Copilot
 
 ## Demo
 
-**Settings → Subscriptions** manages per-provider login/logout, live quota windows, and client version visibility with no API keys (settings screenshots use demo accounts and catalog data):
+**Settings → Subscriptions** manages per-provider login/logout, live quota windows, and client version visibility (settings screenshots use demo accounts and catalog data):
 
 ![Subscriptions settings page](https://raw.githubusercontent.com/V1ki/dsh-plugin-subscriptions/main/docs/images/subscriptions.png)
 
@@ -42,7 +42,7 @@ The composer's stats row shows a compact **subscription usage** pill for the act
 
 ![Subscription usage pill expanded to show every provider and account](https://raw.githubusercontent.com/V1ki/dsh-plugin-subscriptions/main/docs/images/usage-badge.png)
 
-Open **Subscriptions** from the DSH sidebar for the unified **Usage** (default) and **Settings** tabs (older hosts without sidebar panels, and browsers where the sidebar entry is hidden, keep **Settings → Subscriptions → Open usage dashboard**). The **Usage Dashboard** aggregates input, output (including reasoning without double-counting), cache-read, and cache-write tokens across **Codex**, **Claude**, and **Grok** (excludes Copilot and Google AI Ultra), filterable by provider, account (including signed-out historical accounts), and time range (`7D`, `30D`, `90D`, `All`):
+Open **Subscriptions** from the DSH sidebar for the unified **Usage** (default) and **Settings** tabs (older hosts without sidebar panels, and browsers where the sidebar entry is hidden, keep **Settings → Subscriptions → Open usage dashboard**). The **Usage Dashboard** aggregates input, output (including reasoning without double-counting), cache-read, and cache-write tokens across **Codex**, **Claude**, **Grok**, **Kimi**, **GLM**, and **Qwen** (Copilot and Google AI Ultra are not tracked), filterable by provider, account (including signed-out historical accounts), and time range (`7D`, `30D`, `90D`, `All`):
 
 - **Overview & trends** — KPI cards, a **26-week UTC calendar heatmap** (click any day for per-model/provider details), a daily stacked token trend chart, and a ranked **By Model / By Provider** breakdown.
 - **Quota cycles** — a dual-axis combo chart comparing each 5-hour or weekly cycle's token consumption against observed quota utilization `%`, with active-cycle pills and an inline inspector.
@@ -74,6 +74,9 @@ The `video_generate` tool plays generated MP4 clips inline:
 | `grok` | X Premium (xAI) | Live chat catalog from `api.x.ai/v1/models` + Grok CLI reasoning efforts & context tiers; browser OAuth | Shared weekly pool & tier (`cli-chat-proxy.grok.com/v1/billing`) |
 | `copilot` | GitHub Copilot | Live catalog from `api.githubcopilot.com/models` (`/chat/completions` & `/responses`); GitHub OAuth device flow | Not exposed by Copilot |
 | `google-ai-ultra` | Google AI Ultra | Fixed Gemini catalog via the Interactions API and browser OAuth | No usage endpoint |
+| `kimi` | Kimi Code | OAuth device flow; live catalog with a built-in fallback | 5-hour, legacy weekly, shared monthly pool, and Extra Usage wallet |
+| `glm` | GLM Coding Plan | ZCode browser authorization; catalog follows the account's station | 5-hour, weekly, and monthly MCP quota; available reset cards |
+| `qwen` | Qwen 千问AI平台 | Platform API key; optional console login for the account catalog | Token Plan quota or pay-as-you-go balance after console login |
 
 > Google AI Ultra can sign in with the built-in Desktop OAuth client. For a custom client, the plugin checks **Settings → Subscriptions → Google AI Ultra → Edit OAuth override**, then `config.googleAiUltra`, then `GOOGLE_AI_ULTRA_CLIENT_ID` and `GOOGLE_AI_ULTRA_CLIENT_SECRET`, and finally the built-in client. Each override layer requires both fields. Clearing the Settings override uses the next configured layer or the built-in client. See [Configuration and storage](docs/configuration-and-storage.md#googleaiultra-options).
 
@@ -147,6 +150,9 @@ Restart `dsh web` after updating so the new version loads.
    - **Claude** imports credentials immediately if you have logged into Claude Code before; otherwise it uses browser OAuth.
    - **Codex** and **Grok** authorize in a browser tab and accept a pasted callback URL or code. **Google AI Ultra** uses browser OAuth and requires the full callback URL with its state for manual completion.
    - **Copilot** displays a GitHub device code to enter at `github.com/login/device`.
+   - **Kimi** displays a device code to confirm in the browser.
+   - **GLM** opens ZCode authorization for the configured station and obtains the account's plan key.
+   - **Qwen** uses an API key from 千问AI平台. To see quota, select **Log in for quota** on that account's row.
 3. In any session, open the model picker (`/model`) and select a model under your connected subscription. Logged-out providers stay out of the picker and direct requests fail cleanly with `MISSING_CREDENTIAL`.
 
 ### Multiple accounts & model pools
@@ -168,7 +174,7 @@ Open **Settings → Subscriptions → provider → Manage** to set account alias
 
 - **Composer pill** — shows up to two percentages for a single-account provider (5-hour first, weekly second) or an account count for multi-account providers; click to inspect every provider, account, reset time, and Codex credit balance.
 - **Display preferences** — **Settings → Subscriptions → Status-bar quota display** (`Current subscription only` / `Hidden`), **Quota percentages** (`Used` / `Remaining`), and **Left sidebar entry** (`Shown` / `Hidden`) save locally in the browser and sync across tabs without affecting routing or exhaustion guards. Hiding the launcher never unregisters the dashboard page, and an open dashboard returns to the conversation instead of being stranded.
-- **Usage Dashboard** — open **Subscriptions** in the sidebar to view KPIs, the 26-week heatmap, daily token trends, and 5-hour/weekly quota cycles across Codex, Claude, and Grok, or clear local plugin usage history. See [Usage Tracking & Dashboard](docs/usage-tracking.md).
+- **Usage Dashboard** — open **Subscriptions** in the sidebar to view KPIs, the 26-week heatmap, daily token trends, and quota cycles across Codex, Claude, Grok, Kimi, GLM, and Qwen, or clear local plugin usage history. See [Usage Tracking & Dashboard](docs/usage-tracking.md).
 
 ## Configure
 
@@ -178,7 +184,9 @@ Core plugin configuration in your DSH profile:
 - id: llm-subscriptions
   name: dsh-plugin-subscriptions
   config:
-    providers: [codex, claude]        # subset; default all five
+    providers: [codex, claude]        # subset; default all eight
+    # glm:
+    #   station: bigmodel            # China (default) or zai (international)
     streamIdleTimeoutMs: 300000
     claudePromptCacheTtl: 5m          # Claude prompt-cache TTL: 5m (default) or 1h (also live-toggleable in Manage)
     claudeDeferTools: []              # Claude: literal tool names or prefix* patterns sent with defer_loading
@@ -216,7 +224,7 @@ Where to find detailed configuration and tuning references:
 
 - **Full YAML schema, environment variables & `~/.dsh/plugins/subscriptions/` storage layout** → [Configuration & Storage](docs/configuration-and-storage.md)
 - **Pool strategies (`priority`, `quota_aware`, `quota_normalized`), Codex credits fallback, cooldowns, 429 waiting & Codex reset cards** → [Model Pools & Rate Limits](docs/pool-and-rate-limits.md)
-- **Provider-specific options & protocol quirks** (`claudePromptCacheTtl` — also adjustable without restart under **Settings → Subscriptions → Claude → Manage → Prompt cache lifetime**, `claudeDeferTools`, Claude extended thinking replay, Copilot `wire`, `codexClientVersion`, Google AI Ultra OAuth) → [Provider Guide](docs/providers.md)
+- **Provider-specific options & protocol quirks** (`claudePromptCacheTtl` — also adjustable without restart under **Settings → Subscriptions → Claude → Manage → Prompt cache lifetime**, `claudeDeferTools`, Claude extended thinking replay, Copilot `wire`, `codexClientVersion`, Google AI Ultra OAuth, Kimi, GLM, and Qwen) → [Provider Guide](docs/providers.md)
 
 ### Proxy
 
@@ -229,7 +237,7 @@ An optional per-plugin override remains available in **Settings → Subscription
 - [Documentation Index](docs/README.md) — overview of all guides
 - [Account & Model Management](docs/account-management.md) — multi-account Manage panel, aliases, pool allowlists, independent entries, display names & Claude cache TTL toggle
 - [Configuration & Storage](docs/configuration-and-storage.md) — complete YAML schema, environment variables & `~/.dsh/plugins/subscriptions/` local file layout
-- [Provider Guide](docs/providers.md) — protocol details, catalog/version discovery, quirks & advanced options for Codex, Claude, Grok, Copilot & Google AI Ultra
+- [Provider Guide](docs/providers.md) — authentication, catalog discovery, protocol details, and advanced options for each route
 - [Model Pools & Rate Limits](docs/pool-and-rate-limits.md) — scheduling strategies (`priority`, `quota_aware`, `quota_normalized`), credits fallback, cooldowns, 429 window waiting & Codex reset cards
 - [Usage Tracking & Dashboard](docs/usage-tracking.md) — Usage Dashboard storage, quota-cycle tracking, status-bar badge caching & multi-process durability
 - [Image Account Scheduling](docs/image-account-pool.md) — multi-account failover for `image_generate` (generation & editing)

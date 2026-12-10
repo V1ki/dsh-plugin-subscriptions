@@ -14,7 +14,9 @@
 - id: llm-subscriptions
   name: dsh-plugin-subscriptions
   config:
-    providers: [codex, claude, grok, copilot, google-ai-ultra]
+    providers: [codex, claude, grok, copilot, google-ai-ultra, kimi, glm, qwen]
+    # glm:
+    #   station: bigmodel
     # codexClientVersion: '0.153.4'
     streamIdleTimeoutMs: 300000
     claudePromptCacheTtl: 5m
@@ -44,7 +46,8 @@
 
 | 配置键 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `providers` | `('codex' \| 'claude' \| 'grok' \| 'copilot' \| 'google-ai-ultra')[]` | 全部五个 | 要注册的 provider 路由子集。 |
+| `providers` | `('codex' \| 'claude' \| 'grok' \| 'copilot' \| 'google-ai-ultra' \| 'kimi' \| 'glm' \| 'qwen')[]` | 全部八个 | 要注册的 provider 路由子集。 |
+| `glm.station` | `'bigmodel' \| 'zai'` | `'bigmodel'` | 为新登录选择国内或国际站。已保存账号的推理、模型目录和额度仍使用原站点。 |
 | `codexClientVersion` | `string` | 自动查询（npm `@openai/codex` 最新稳定版，兜底 `0.153.4`） | 显式指定发送给 Codex `/models` 目录接口的 `client_version`。配置后优先使用该值并关闭自动 npm 查询；修改后需重启 DSH 生效。 |
 | `streamIdleTimeoutMs` | `number`（≥ `1`） | `300000`（5 分钟） | 单次流式读取等待期间允许的最长空闲时间（毫秒）。 |
 | `claudePromptCacheTtl` | `'5m' \| '1h'` | `'5m'` | Claude 主对话的默认 Anthropic 提示缓存时长。可在 **设置 → 订阅 → Claude → 管理** 中免重启覆盖（保存于 `provider-settings.json`）。压缩（compaction）与会话标题请求固定保持 `5m`。 |
@@ -59,7 +62,7 @@
 
 ### `models.<provider>` 配置项
 
-每个 provider（`codex`、`claude`、`grok`、`copilot`、`google-ai-ultra`）均支持可选的手动 `ModelEntry` 数组。配置非空列表会覆盖在线目录。Google AI Ultra 使用固定目录，显式配置的列表会替换内置目录，省略时使用内置目录。
+每个 provider（`codex`、`claude`、`grok`、`copilot`、`google-ai-ultra`、`kimi`、`glm`、`qwen`）均支持可选的手动 `ModelEntry` 数组。配置非空列表会覆盖在线目录。Google AI Ultra 使用固定目录，显式配置的列表会替换内置目录，省略时使用内置目录。
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
@@ -116,7 +119,8 @@ Google AI Ultra 默认使用内置桌面应用 OAuth 客户端。插件按以下
 
 | 路径 | 权限 | 内容说明 | 是否可安全删除 / 重置 |
 | --- | --- | --- | --- |
-| `auth.json` | `0600` | 五个 provider 的 OAuth access/refresh token、过期时间、账号 key、默认账号指针与历史 key 别名。首次读取若文件不存在，会自动迁移并删除更名前的 `~/.dsh/plugins/router/auth.json`。 | **包含登录凭据。** 删除将导致所有订阅账号退出登录。 |
+| `auth.json` | `0600` | 八个 provider 的 OAuth access/refresh token、过期时间、账号 key、默认账号与历史别名，也保存 GLM 套餐 Key、Qwen API Key 和可选的 Qwen 用量控制台凭据。首次读取若文件不存在，会自动迁移并删除更名前的 `~/.dsh/plugins/router/auth.json`。 | **包含登录凭据。** 删除将导致所有订阅账号退出登录。 |
+| `kimi-device-id` | `0600` | Kimi 登录、续期和推理请求使用的持久设备 ID。 | 删除后会生成新 ID。 |
 | `proxy.json` | `0600` | 可选的插件级 HTTP/HTTPS 代理地址、绕过列表以及可选的 Basic Auth 用户名/密码（密码永不回传给浏览器）。 | **可能包含代理密码。** 删除后会关闭插件代理并回退至宿主网络路由。 |
 | `provider-settings.json` | `0600` | 界面中保存的 provider 设置：服务商与模型显示名、账号别名、账号池参与开关与 `poolModels` 白名单、独立账号模型入口、可见模型列表、Codex/Grok 上下文窗口覆盖、Codex 子代理默认速度、Claude `promptCacheTtl` 覆盖、`providers["google-ai-ultra"]` 下的 Google AI Ultra OAuth 凭据，以及按会话创建时间生效的 `toolHistory`。 | 删除会清空界面偏好和通过设置保存的 OAuth 客户端凭据。 |
 | `model-defaults.json` | `0600` | 在 **编辑模型列表** 中为各 provider 模型保存的默认推理强度覆盖。 | 可安全删除；模型恢复为跟随服务商默认推理强度。 |

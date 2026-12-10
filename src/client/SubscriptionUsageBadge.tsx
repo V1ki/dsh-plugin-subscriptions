@@ -152,6 +152,9 @@ const PROVIDER_NAMES: Record<SubscriptionProvider, string> = {
   grok: 'Grok',
   copilot: 'Copilot',
   'google-ai-ultra': 'Google AI Ultra',
+  kimi: 'Kimi',
+  glm: 'GLM',
+  qwen: 'Qwen',
 }
 
 /**
@@ -238,7 +241,7 @@ export function compactSegment(d: ProviderUsageDisplay, t: Translate = fallbackT
   const account = pillAccountOf(d)
   if (!account) return `${d.name} · ${t('quotaUnknown')}`
   const windows = account.windows
-  if (windows.length === 0) return `${d.name} · ${quotaUnavailableText(account.usage, account.loadFailed === true, t) ?? t('usageNoWindows')}`
+  if (windows.length === 0) return `${d.name} · ${quotaUnavailableText(account.usage, account.loadFailed === true, t, d.provider) ?? t('usageNoWindows')}`
   return `${d.name} · ${compactPercentages(windows, t, mode)}`
 }
 
