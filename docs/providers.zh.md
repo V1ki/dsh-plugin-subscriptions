@@ -63,6 +63,14 @@
   3. 断点绝不落在 `thinking` 或 `redacted_thinking` 块上（Anthropic 会以 HTTP 400 拒绝），遇到时自动回退到最近的可标记块。
   4. 对话中途插入的 `system` 消息原地转为 `<system-reminder>…</system-reminder>` 用户文本块，不提前提升至顶层 `system`，避免破坏已缓存前缀。
 
+### 快速模式（`speed: "fast"`）
+
+- **模型**：Claude Opus 5.5、Fable 5.2、Mythos 5.2 与 Opus 5（`CLAUDE_FAST_MODELS`，依据 [fast mode 文档](https://platform.claude.com/docs/en/build-with-claude/fast-mode#feature-availability)；`/v1/models` 不声明该能力）。这些模型与 Codex 一样提供输入框**速度**开关和 `/fast` 命令。
+- **协议**：快速请求在请求体中加入 `speed: "fast"`，并在 `anthropic-beta` 中加入 `fast-mode-2026-02-01`。标准请求不变。带 `purpose` 的辅助请求（压缩、会话标题）始终使用标准速度。
+- **计费**：Pro、Max、Ultra 套餐下，快速模式只从 usage credits 扣费，即使套餐额度仍有剩余。对话中途开启时，整段上下文会按未缓存的快速价格再计费一次。
+- **回退**：API 拒绝快速请求时（HTTP 429 或 529，或提到 fast mode、speed、usage credits 的 400/403），插件发出警告，并以标准速度重发该轮一次。
+- **持久化**：选择与 Codex 共用 `model-speeds.json`，按底层模型 ID 记录。子代理默认速度仍仅适用于 Codex。
+
 ### 延迟加载工具（`claudeDeferTools`）
 
 - **配置方式**：`claudeDeferTools` 接收非空且无首尾空白的字符串数组——每项为精确工具名或以 `*` 结尾的前缀模式（如 `mcp__*`，单个 `*` 匹配全部工具；不支持正则）。

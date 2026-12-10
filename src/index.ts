@@ -856,6 +856,7 @@ export function apply(ctx: Context, config: Config): void {
     return model === undefined ? 'standard' : modelSpeeds.get(model) ?? 'standard'
   }
   let codexAdapter: CodexAdapter | undefined
+  let claudeAdapter: ClaudeAdapter | undefined
   let grokAdapter: GrokAdapter | undefined
   // Dropped on every copilot auth transition so replay state (captured
   // reasoning) never survives an account switch in memory.
@@ -1015,7 +1016,10 @@ export function apply(ctx: Context, config: Config): void {
           promptCacheTtlOverride: () => preferences.promptCacheTtl(),
           deferToolPatterns: () => claudeDeferTools,
           pool: () => poolAdapter,
+          speedFor: (sessionId: string | undefined, model: string): boolean =>
+            sessionId !== undefined && selectedSpeed(sessionId, model) === 'fast',
         })
+        claudeAdapter = adapter
         adapters.set('claude', adapter)
         handles.set('claude', register('claude', adapter))
         break
@@ -1248,6 +1252,15 @@ export function apply(ctx: Context, config: Config): void {
         for (const model of [...fastModels]) {
           if (parseAccountModelId(model)) continue
           if (await codexAdapter?.supportsFastTier(model, key)) fastModels.push(accountModelId(key, model))
+        }
+      }
+      if (claudeAdapter !== undefined) {
+        const claudeFast = await claudeAdapter.fastCapableModels()
+        fastModels.push(...claudeFast.filter(id => !fastModels.includes(id)))
+        const claudeAccounts = preferences.get('claude').accounts
+        for (const { key } of await claudeTokens?.list() ?? []) {
+          if (!claudeAccounts || !Object.hasOwn(claudeAccounts, key) || claudeAccounts[key].independentEntry !== true) continue
+          for (const id of await claudeAdapter.fastCapableModels(key)) fastModels.push(accountModelId(key, id))
         }
       }
       return {

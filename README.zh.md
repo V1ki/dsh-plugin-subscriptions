@@ -6,7 +6,7 @@
 
 ### 核心特性
 
-- **五大订阅服务商，零 API key** —— 实时模型目录、视觉输入、原生推理强度选择器以及 Codex 快速模式（`/fast`）。
+- **五大订阅服务商，零 API key** —— 实时模型目录、视觉输入、原生推理强度选择器以及 Codex 与 Claude 快速模式（`/fast`）。
 - **多账号模型池与限流韧性** —— 同服务商自动故障转移（`quota_aware`、`quota_normalized` 或 `priority`）、Codex 已购 credits 兜底，以及配合 [`@deepseek-ai/dsh-llm-retry`](https://www.npmjs.com/package/@deepseek-ai/dsh-llm-retry) 自动等待 429 限流窗口重开。
 - **内置订阅工具** —— Codex `web_search`、Grok `x_search`、GPT/Grok `image_generate`（文生图与图生图编辑）以及 Grok `video_generate`。
 - **实时额度徽标与用量看板** —— 输入框状态栏订阅额度胶囊，以及侧边栏 **订阅 → 用量** 看板（26 周热力图、每日趋势与额度周期双轴图）。
@@ -34,7 +34,7 @@
 
 ![推理等级选择器](https://raw.githubusercontent.com/V1ki/dsh-plugin-subscriptions/main/docs/images/model-effort.png)
 
-目录声明了 fast tier 的 Codex 模型会在输入框工具行提供**速度**开关（标准 / 快速，`service_tier: priority`）和 `/fast` 斜杠命令。选择按底层模型跨切换和重启记住；子代理则遵循 **编辑模型列表** 中各自模型的**子代理默认速度**，除非在该子会话内显式覆盖：
+目录声明了 fast tier 的 Codex 模型会在输入框工具行提供**速度**开关（标准 / 快速，`service_tier: priority`）和 `/fast` 斜杠命令。Claude Opus 5.5、Fable 5.2 与 Opus 5 也提供同一开关，对应 Claude 快速模式（`speed: "fast"`），从 usage credits 扣费。选择按底层模型跨切换和重启记住；子代理则遵循 **编辑模型列表** 中各自模型的**子代理默认速度**，除非在该子会话内显式覆盖：
 
 ![速度开关及其标准/快速菜单](https://raw.githubusercontent.com/V1ki/dsh-plugin-subscriptions/main/docs/images/speed-toggle.png)
 
