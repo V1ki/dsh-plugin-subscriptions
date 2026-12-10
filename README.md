@@ -2,7 +2,7 @@
 
 English | [中文](README.zh.md)
 
-Use your **ChatGPT (Codex)**, **Claude**, **Grok (X Premium)**, **GitHub Copilot**, and **Google Antigravity** subscriptions as LLM providers in [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) — no API keys required. Codex, Grok, and Antigravity log in via browser OAuth in the DSH web UI (**Settings → Subscriptions**), Copilot uses the GitHub OAuth device flow, and Claude imports credentials automatically from an existing Claude Code session (macOS Keychain or `~/.claude/.credentials.json`) or falls back to the same browser OAuth flow — no Claude Code CLI required. Tokens are stored at `~/.dsh/plugins/subscriptions/auth.json` (mode `0600`) and refresh automatically.
+Use your **ChatGPT (Codex)**, **Claude**, **Grok (X Premium)**, **GitHub Copilot**, and **Google AI Ultra** subscriptions as LLM providers in [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) — no API keys required. Codex, Grok, and Google AI Ultra log in via browser OAuth in the DSH web UI (**Settings → Subscriptions**), Copilot uses the GitHub OAuth device flow, and Claude imports credentials automatically from an existing Claude Code session (macOS Keychain or `~/.claude/.credentials.json`) or falls back to the same browser OAuth flow — no Claude Code CLI required. Tokens are stored at `~/.dsh/plugins/subscriptions/auth.json` (mode `0600`) and refresh automatically.
 
 ### Highlights
 
@@ -30,7 +30,7 @@ Logged-in providers join the native session model picker with their live model c
 
 ![Model picker with subscription models](https://raw.githubusercontent.com/V1ki/dsh-plugin-subscriptions/main/docs/images/model-picker.png)
 
-Models advertising reasoning levels get a native **Effort** selector in the same menu — Codex, Grok, Copilot (auto-rerouting dual-endpoint models to `/responses` when combining tools with effort), and grouped Antigravity models:
+Models advertising reasoning levels get a native **Effort** selector in the same menu — Codex, Grok, Copilot (auto-rerouting dual-endpoint models to `/responses` when combining tools with effort), and Google AI Ultra:
 
 ![Reasoning effort selector](https://raw.githubusercontent.com/V1ki/dsh-plugin-subscriptions/main/docs/images/model-effort.png)
 
@@ -42,7 +42,7 @@ The composer's stats row shows a compact **subscription usage** pill for the act
 
 ![Subscription usage pill expanded to show every provider and account](https://raw.githubusercontent.com/V1ki/dsh-plugin-subscriptions/main/docs/images/usage-badge.png)
 
-Open **Subscriptions** from the DSH sidebar for the unified **Usage** (default) and **Settings** tabs (older hosts without sidebar panels, and browsers where the sidebar entry is hidden, keep **Settings → Subscriptions → Open usage dashboard**). The **Usage Dashboard** aggregates input, output (including reasoning without double-counting), cache-read, and cache-write tokens across **Codex**, **Claude**, **Grok**, and **Antigravity** (Copilot is not tracked), filterable by provider, account (including signed-out historical accounts), and time range (`7D`, `30D`, `90D`, `All`):
+Open **Subscriptions** from the DSH sidebar for the unified **Usage** (default) and **Settings** tabs (older hosts without sidebar panels, and browsers where the sidebar entry is hidden, keep **Settings → Subscriptions → Open usage dashboard**). The **Usage Dashboard** aggregates input, output (including reasoning without double-counting), cache-read, and cache-write tokens across **Codex**, **Claude**, and **Grok** (excludes Copilot and Google AI Ultra), filterable by provider, account (including signed-out historical accounts), and time range (`7D`, `30D`, `90D`, `All`):
 
 - **Overview & trends** — KPI cards, a **26-week UTC calendar heatmap** (click any day for per-model/provider details), a daily stacked token trend chart, and a ranked **By Model / By Provider** breakdown.
 - **Quota cycles** — a dual-axis combo chart comparing each 5-hour or weekly cycle's token consumption against observed quota utilization `%`, with active-cycle pills and an inline inspector.
@@ -73,9 +73,9 @@ The `video_generate` tool plays generated MP4 clips inline:
 | `claude` | Claude Pro / Max | Live catalog from `api.anthropic.com/v1/models`; Claude Code credential import or browser OAuth | 5-hour, weekly & per-model weekly windows (`api.anthropic.com/api/oauth/usage`) |
 | `grok` | X Premium (xAI) | Live chat catalog from `api.x.ai/v1/models` + Grok CLI reasoning efforts & context tiers; browser OAuth | Shared weekly pool & tier (`cli-chat-proxy.grok.com/v1/billing`) |
 | `copilot` | GitHub Copilot | Live catalog from `api.githubcopilot.com/models` (`/chat/completions` & `/responses`); GitHub OAuth device flow | Not exposed by Copilot |
-| `antigravity` | Google Antigravity | Live catalog from `v1internal:fetchAvailableModels` (`generateContent` / `streamGenerateContent`); browser OAuth | Shared Gemini / Claude+GPT / Argon quota groups (`retrieveUserQuotaSummary`) + plan/credits (`loadCodeAssist`) |
+| `google-ai-ultra` | Google AI Ultra | Fixed Gemini catalog via the Interactions API and browser OAuth | No usage endpoint |
 
-> **Note on Google Antigravity:** Google Antigravity is **disabled by default** (including after upgrading, while preserving existing local credentials and settings) due to high account-suspension (ToS) risk and upstream HTTP 429 rejections on native DSH chat requests. Even if enabled manually via the confirmation prompt in **Settings → Subscriptions**, chat models currently cannot be used — it is effectively limited to checking account usage while waiting for an official approach.
+> Google AI Ultra can sign in with the built-in Desktop OAuth client. For a custom client, the plugin checks **Settings → Subscriptions → Google AI Ultra → Edit OAuth override**, then `config.googleAiUltra`, then `GOOGLE_AI_ULTRA_CLIENT_ID` and `GOOGLE_AI_ULTRA_CLIENT_SECRET`, and finally the built-in client. Each override layer requires both fields. Clearing the Settings override uses the next configured layer or the built-in client. See [Configuration and storage](docs/configuration-and-storage.md#googleaiultra-options).
 
 Only logged-in providers appear in the model picker; catalogs refresh on login/logout, on startup (skipping snapshots newer than 5 minutes), every 60 minutes, or on demand via **Edit model list → Refresh**. Vision-capable models declare `['text', 'image']` input modalities and translate image attachments to each provider's wire format.
 
@@ -88,7 +88,7 @@ Registered automatically when the corresponding provider is enabled (configurabl
 - **`image_generate` (ChatGPT or Grok)** — `gpt-image-2` via Codex or `grok-imagine-image-2.0` via xAI. `provider` selects `gpt` (default) or `grok`, falling back if the preferred provider is logged out. Pass `referenceImages` (1–5 complete DSH attachment references from uploads, `read_image`, or previous generations; local paths are not references) to edit existing images via Codex `/backend-api/codex/images/edits` or Grok `/v1/images/edits`. Outputs save to `~/.dsh/plugins/subscriptions/images/`. Generation and editing share same-provider multi-account failover (see [Image Account Scheduling](docs/image-account-pool.md)).
 - **`video_generate` (Grok)** — `grok-imagine-video-1.5` via `api.x.ai/v1/videos` (async submit + poll), supporting duration (1–15 s), aspect ratio, resolution, and image-to-video (`image_url`). MP4s save to `~/.dsh/plugins/subscriptions/videos/` and play inline.
 
-For provider-specific wire details, Codex/Claude client-version discovery, Claude extended thinking replay & prompt-cache TTL, Copilot dual-wire routing, and Antigravity schema/endpoint handling, see [Provider Guide](docs/providers.md) and [Antigravity Output Images](docs/antigravity-output-images.md).
+See the [Provider Guide](docs/providers.md) for authentication, client-version discovery, reasoning replay, and request protocols.
 
 ## Install
 
@@ -145,7 +145,7 @@ Restart `dsh web` after updating so the new version loads.
 1. Start `dsh web` and open the printed URL.
 2. Open **Settings → Subscriptions** and click **Connect** on a provider:
    - **Claude** imports credentials immediately if you have logged into Claude Code before; otherwise it uses browser OAuth.
-   - **Codex**, **Grok**, and **Antigravity** authorize in a browser tab (expand the manual fallback to paste the callback URL or code on headless hosts).
+   - **Codex** and **Grok** authorize in a browser tab and accept a pasted callback URL or code. **Google AI Ultra** uses browser OAuth and requires the full callback URL with its state for manual completion.
    - **Copilot** displays a GitHub device code to enter at `github.com/login/device`.
 3. In any session, open the model picker (`/model`) and select a model under your connected subscription. Logged-out providers stay out of the picker and direct requests fail cleanly with `MISSING_CREDENTIAL`.
 
@@ -162,13 +162,13 @@ Open **Settings → Subscriptions → provider → Manage** to set account alias
 - **Subscription & model display names** — edit the provider display name at the top of **Manage** and per-model names in **Edit model list** (single-line, up to 80 characters, saved in `provider-settings.json`). Subscription names also update provider group headers in the native model picker. Clear a name or choose **Reset to default** to restore defaults; provider/model IDs and routing are unaffected.
 - **Edit model list** — filter visible models (automatic discovery by default, or save an explicit selection; hidden models remain usable by existing sessions), configure default reasoning effort (**Follow provider** or override, intersected across pool members), set Codex token context budgets or Grok `context_windows` tiers (local DSH compaction budget only), set Codex **Subagent default speed**, toggle provider tools (Codex `web_search` and `image_generate`; Grok `image_generate`, `video_generate`, and `x_search`), or click **Refresh** to reload the live catalog immediately. All edits share one **Save changes / Cancel** pair.
 - **Remembered Codex speed** — the composer **Speed** toggle and `/fast` remember your last successful choice per underlying model across switches and restarts (`model-speeds.json`), independently of subagent defaults.
-- **Antigravity effort grouping** — Antigravity groups `Low` / `Medium` / `High` catalog variants into one picker entry with native effort controls (preferring `High → Medium → Low` by default; concrete model IDs remain callable).
+- **Google AI Ultra reasoning effort** follows the selected Gemini model’s supported levels and default.
 
 ### Usage badge & dashboard
 
 - **Composer pill** — shows up to two percentages for a single-account provider (5-hour first, weekly second) or an account count for multi-account providers; click to inspect every provider, account, reset time, and Codex credit balance.
 - **Display preferences** — **Settings → Subscriptions → Status-bar quota display** (`Current subscription only` / `Hidden`), **Quota percentages** (`Used` / `Remaining`), and **Left sidebar entry** (`Shown` / `Hidden`) save locally in the browser and sync across tabs without affecting routing or exhaustion guards. Hiding the launcher never unregisters the dashboard page, and an open dashboard returns to the conversation instead of being stranded.
-- **Usage Dashboard** — open **Subscriptions** in the sidebar to view KPIs, the 26-week heatmap, daily token trends, and 5-hour/weekly quota cycles across Codex, Claude, Grok, and Antigravity, or clear local plugin usage history. See [Usage Tracking & Dashboard](docs/usage-tracking.md).
+- **Usage Dashboard** — open **Subscriptions** in the sidebar to view KPIs, the 26-week heatmap, daily token trends, and 5-hour/weekly quota cycles across Codex, Claude, and Grok, or clear local plugin usage history. See [Usage Tracking & Dashboard](docs/usage-tracking.md).
 
 ## Configure
 
@@ -178,7 +178,7 @@ Core plugin configuration in your DSH profile:
 - id: llm-subscriptions
   name: dsh-plugin-subscriptions
   config:
-    providers: [codex, claude]        # subset; default all five (antigravity disabled by default in UI)
+    providers: [codex, claude]        # subset; default all five
     streamIdleTimeoutMs: 300000
     claudePromptCacheTtl: 5m          # Claude prompt-cache TTL: 5m (default) or 1h (also live-toggleable in Manage)
     claudeDeferTools: []              # Claude: literal tool names or prefix* patterns sent with defer_loading
@@ -216,7 +216,7 @@ Where to find detailed configuration and tuning references:
 
 - **Full YAML schema, environment variables & `~/.dsh/plugins/subscriptions/` storage layout** → [Configuration & Storage](docs/configuration-and-storage.md)
 - **Pool strategies (`priority`, `quota_aware`, `quota_normalized`), Codex credits fallback, cooldowns, 429 waiting & Codex reset cards** → [Model Pools & Rate Limits](docs/pool-and-rate-limits.md)
-- **Provider-specific options & protocol quirks** (`claudePromptCacheTtl` — also adjustable without restart under **Settings → Subscriptions → Claude → Manage → Prompt cache lifetime**, `claudeDeferTools`, Claude extended thinking replay, Copilot `wire`, `codexClientVersion`, Antigravity OAuth & endpoint fallback) → [Provider Guide](docs/providers.md)
+- **Provider-specific options & protocol quirks** (`claudePromptCacheTtl` — also adjustable without restart under **Settings → Subscriptions → Claude → Manage → Prompt cache lifetime**, `claudeDeferTools`, Claude extended thinking replay, Copilot `wire`, `codexClientVersion`, Google AI Ultra OAuth) → [Provider Guide](docs/providers.md)
 
 ### Proxy
 
@@ -229,11 +229,10 @@ An optional per-plugin override remains available in **Settings → Subscription
 - [Documentation Index](docs/README.md) — overview of all guides
 - [Account & Model Management](docs/account-management.md) — multi-account Manage panel, aliases, pool allowlists, independent entries, display names & Claude cache TTL toggle
 - [Configuration & Storage](docs/configuration-and-storage.md) — complete YAML schema, environment variables & `~/.dsh/plugins/subscriptions/` local file layout
-- [Provider Guide](docs/providers.md) — protocol details, catalog/version discovery, quirks & advanced options for Codex, Claude, Grok, Copilot & Antigravity
+- [Provider Guide](docs/providers.md) — protocol details, catalog/version discovery, quirks & advanced options for Codex, Claude, Grok, Copilot & Google AI Ultra
 - [Model Pools & Rate Limits](docs/pool-and-rate-limits.md) — scheduling strategies (`priority`, `quota_aware`, `quota_normalized`), credits fallback, cooldowns, 429 window waiting & Codex reset cards
 - [Usage Tracking & Dashboard](docs/usage-tracking.md) — Usage Dashboard storage, quota-cycle tracking, status-bar badge caching & multi-process durability
 - [Image Account Scheduling](docs/image-account-pool.md) — multi-account failover for `image_generate` (generation & editing)
-- [Antigravity Output Images](docs/antigravity-output-images.md) — inline image attachment contract for Antigravity
 - [Development Guide](docs/development.md) — DSH compatibility policy, build/test/Playwright regression scripts, repository layout & release workflow
 
 ## Develop

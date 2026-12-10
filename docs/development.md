@@ -19,8 +19,8 @@ Build, test, compatibility policy, UI regression verification, release automatio
 
 ```sh
 pnpm install        # install dependencies (CI uses: pnpm install --frozen-lockfile)
-pnpm build          # tsc && tsdown (typecheck src/ + bundle lib/index.js & lib/client.js)
-pnpm test           # tsc -p tsconfig.test.json && node --test "lib-test/test/**/*.spec.js"
+pnpm build          # Rebuild lib/ from source
+pnpm test           # Rebuild lib-test/ and run the compiled specs
 ```
 
 Additional lifecycle scripts in `package.json`:
@@ -32,7 +32,7 @@ Type checking runs inside both `pnpm build` (`tsc`) and `pnpm test` (`tsc -p tsc
 
 ## Offline Playwright UI regression checks
 
-Eight standalone browser scripts under `test/*-browser.mjs` bundle React fixtures via the installed `rolldown` package and drive headless Chromium completely offline (no live DSH server, no real accounts or credentials).
+Seven standalone browser scripts under `test/*-browser.mjs` bundle React fixtures via the installed `rolldown` package and drive headless Chromium completely offline (no live DSH server, no real accounts or credentials).
 
 Point `PLAYWRIGHT_PATH` to a local Playwright package directory (optionally set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` to use a custom Chromium binary):
 
@@ -47,7 +47,7 @@ PLAYWRIGHT_PATH=/path/to/playwright node test/freshness-browser.mjs
 # 3. Provider model editor (visibility, context windows, tools, subagent speed, display names, efforts)
 PLAYWRIGHT_PATH=/path/to/playwright node test/model-editor-browser.mjs
 
-# 4. Provider tab bar, narrow viewport scrolling, login transitions, and Codex credit balance display
+# 4. Provider tab bar, narrow viewport scrolling, login transitions, and Codex credit balance display and Google AI Ultra OAuth controls
 PLAYWRIGHT_PATH=/path/to/playwright node test/provider-tabs-browser.mjs
 
 # 5. Quota display modes (used/remaining), stale/failure recovery, cross-tab sync, Chinese & narrow layout
@@ -59,13 +59,10 @@ PLAYWRIGHT_PATH=/path/to/playwright node test/settings-help-browser.mjs
 # 7. Status-bar usage badge visibility modes, storage error resilience, bilingual setting & narrow layout
 PLAYWRIGHT_PATH=/path/to/playwright node test/subscription-usage-browser.mjs
 
-# 8. Provider-defined quota groups (e.g. Antigravity), remaining indicators & immediate visibility updates
-PLAYWRIGHT_PATH=/path/to/playwright node test/usage-window-filter-browser.mjs
 ```
 
 ## Isolated host compatibility checks and manual probes
 
-- **Antigravity output images host check (`scripts/verify-antigravity-images-host.mjs`)**: Exercises real published `@deepseek-ai/dsh-attachment-local`, `@deepseek-ai/dsh-client-ui-attachment`, `@deepseek-ai/dsh-client-ui-chat`, and `@deepseek-ai/dsh-llm` packages (`0.2.3-alpha.2`) in an isolated temporary npm prefix and DSH home without altering project dependencies. See [Antigravity output images](./antigravity-output-images.md) for the exact commands.
 - **Copilot replay probe (`scripts/manual/real-copilot-replay-probe.mjs`)**: Manual diagnostic script for verifying Copilot Responses encrypted reasoning replay against live endpoints.
 
 ## Release workflow
@@ -94,7 +91,6 @@ Automated publishing lives in `.github/workflows/release.yml` and triggers on pu
 ├── .github/workflows/release.yml    # Tagged OIDC npm publish & GitHub release workflow
 ├── docs/                            # Documentation index, technical references, and screenshots
 ├── scripts/
-│   ├── verify-antigravity-images-host.mjs   # Isolated host attachment/gallery check
 │   └── manual/real-copilot-replay-probe.mjs # Manual Copilot Responses replay probe
 ├── src/
 │   ├── index.ts                     # Cordis plugin entry, Config schema, RPC & tool wiring
@@ -103,11 +99,10 @@ Automated publishing lives in `.github/workflows/release.yml` and triggers on pu
 │   ├── model-defaults.ts            # Per-model default reasoning efforts (model-defaults.json)
 │   ├── model-speeds.ts              # Codex composer speed persistence (model-speeds.json)
 │   ├── codex-budget-defaults.ts     # Codex fallback context window & local output reserve constants
-│   ├── antigravity-model-id.ts      # Antigravity family ID & quota scope helpers
 │   ├── compat.ts / json-text.ts     # Cross-host type/BOM helpers
 │   ├── auth/                        # auth.json store, OAuth PKCE & device flows, Claude Keychain sync, RPC
 │   ├── providers/                   # Per-provider adapters, token managers, model pools, health, usage, reset cards
-│   ├── translate/                   # Anthropic, Responses, Chat Completions, Antigravity & image translators
+│   ├── translate/                   # Anthropic, Responses, Chat Completions, Google Interactions & image translators
 │   ├── tools/                       # image_generate, video_generate, x_search, and alias registration
 │   ├── usage/                       # Local usage window tracking, pre-tracking fold, dashboard aggregation & RPC
 │   └── client/                      # Web Settings UI, quota badge, model/account editors, Usage Dashboard

@@ -18,7 +18,7 @@
  *   canonical series per `(provider, account, day, model)` (highest total
  *   tokens, preferring unscoped `weekly > 5h > monthly > pending` on ties), so
  *   overlapping 5h + weekly windows never double-count, while disjoint
- *   model-family scopes (e.g. Antigravity's Gemini vs Claude pools) each
+ *   model-family scopes each
  *   contribute their own models without loss.
  */
 import { USAGE_TRACKED_PROVIDERS, type TrackedProvider } from './constants.js'

@@ -2,7 +2,7 @@
 
 [English](README.md) | 中文
 
-把你的 **ChatGPT (Codex)**、**Claude**、**Grok (X Premium)**、**GitHub Copilot** 和 **Google Antigravity** 订阅当作 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的 LLM provider 使用 —— 无需 API key。Codex、Grok 和 Antigravity 在 DSH Web 界面（**设置 → 订阅**）通过浏览器 OAuth 登录；Copilot 使用 GitHub OAuth 设备码流程；Claude 在本机已有 Claude Code 会话时直接导入凭据（macOS Keychain 或 `~/.claude/.credentials.json`），否则回退到同样的浏览器 OAuth 流程，因此不要求安装 Claude Code CLI。Token 保存在 `~/.dsh/plugins/subscriptions/auth.json`（权限 `0600`），过期自动刷新。
+把你的 **ChatGPT (Codex)**、**Claude**、**Grok (X Premium)**、**GitHub Copilot** 和 **Google AI Ultra** 订阅当作 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的 LLM provider 使用 —— 无需 API key。Codex、Grok 和 Google AI Ultra 在 DSH Web 界面（**设置 → 订阅**）通过浏览器 OAuth 登录；Copilot 使用 GitHub OAuth 设备码流程；Claude 在本机已有 Claude Code 会话时直接导入凭据（macOS Keychain 或 `~/.claude/.credentials.json`），否则回退到同样的浏览器 OAuth 流程，因此不要求安装 Claude Code CLI。Token 保存在 `~/.dsh/plugins/subscriptions/auth.json`（权限 `0600`），过期自动刷新。
 
 ### 核心特性
 
@@ -30,7 +30,7 @@
 
 ![模型选择器中的订阅模型](https://raw.githubusercontent.com/V1ki/dsh-plugin-subscriptions/main/docs/images/model-picker.png)
 
-声明了推理等级的模型在同一菜单中提供原生**推理等级**选择器 —— 支持 Codex、Grok、Copilot（双端点模型同时携带工具与推理档时自动改走 `/responses`）以及分组后的 Antigravity 模型：
+声明了推理等级的模型在同一菜单中提供原生**推理等级**选择器 —— 支持 Codex、Grok、Copilot（双端点模型同时携带工具与推理档时自动改走 `/responses`）以及 Google AI Ultra：
 
 ![推理等级选择器](https://raw.githubusercontent.com/V1ki/dsh-plugin-subscriptions/main/docs/images/model-effort.png)
 
@@ -42,7 +42,7 @@
 
 ![订阅用量胶囊展开后显示所有服务商与账号](https://raw.githubusercontent.com/V1ki/dsh-plugin-subscriptions/main/docs/images/usage-badge.png)
 
-点击 DSH 左侧边栏的 **订阅** 进入统一的 **用量**（默认）与 **设置** 标签页（无侧边栏的旧版宿主、以及隐藏了侧边栏入口的浏览器，可用 **设置 → 订阅 → 打开用量看板** 进入）。**用量看板**跨 **Codex**、**Claude**、**Grok** 与 **Antigravity** 聚合记录输入、输出（推理 token 已包含在输出中，不重复计数）、缓存读取与缓存写入 token（暂不统计 Copilot），支持按服务商、账号（含已退出历史账号）及时间范围（`7 天`、`30 天`、`90 天`、`全部`）筛选：
+点击 DSH 左侧边栏的 **订阅** 进入统一的 **用量**（默认）与 **设置** 标签页（无侧边栏的旧版宿主、以及隐藏了侧边栏入口的浏览器，可用 **设置 → 订阅 → 打开用量看板** 进入）。**用量看板**跨 **Codex**、**Claude** 和 **Grok** 聚合记录输入、输出（推理 token 已包含在输出中，不重复计数）、缓存读取与缓存写入 token（Copilot 和 Google AI Ultra 暂不纳入统计），支持按服务商、账号（含已退出历史账号）及时间范围（`7 天`、`30 天`、`90 天`、`全部`）筛选：
 
 - **总览与趋势** —— KPI 汇总卡片、**26 周 UTC 日历热力图**（点击任意日期下钻查看模型与服务商明细）、每日 Token 堆叠柱状趋势图，以及 **按模型 / 按服务商** 分布视图。
 - **额度周期统计** —— 双轴组合图同屏对比每个 5 小时 / 每周周期的 Token 消耗与额度利用率百分比，附带进行中周期快捷胶囊与行内详情卡。
@@ -73,9 +73,9 @@
 | `claude` | Claude Pro / Max | 从 `api.anthropic.com/v1/models` 实时获取；自动导入 Claude Code 凭据或浏览器 OAuth | 5 小时、每周及按模型每周窗口（`api.anthropic.com/api/oauth/usage`） |
 | `grok` | X Premium (xAI) | 从 `api.x.ai/v1/models` 实时获取对话模型 + Grok CLI 推理档与上下文档位；浏览器 OAuth | 共享每周额度与订阅档位（`cli-chat-proxy.grok.com/v1/billing`） |
 | `copilot` | GitHub Copilot | 从 `api.githubcopilot.com/models` 实时获取（`/chat/completions` 与 `/responses` 双协议）；GitHub OAuth 设备码 | Copilot 未提供用量接口 |
-| `antigravity` | Google Antigravity | 从 `v1internal:fetchAvailableModels` 实时获取（`generateContent` / `streamGenerateContent`）；浏览器 OAuth | 共享 Gemini / Claude+GPT / Argon 额度组（`retrieveUserQuotaSummary`）与档位/积分（`loadCodeAssist`） |
+| `google-ai-ultra` | Google AI Ultra | 固定 Gemini 目录，使用 Interactions API 和浏览器 OAuth | 无用量查询接口 |
 
-> **关于 Google Antigravity 的说明**：由于直连上游私有端点存在较高的账号封禁（ToS）风控，且上游会对 DSH 原生对话请求直接返回 HTTP 429，**Google Antigravity 默认禁用**（升级后同样默认关闭，本地凭据与配置会保留）。如需使用，需在 **设置 → 订阅** 中手动弹框确认启用；即使启用，目前对话模型也无法正常使用，实际仅可用于查看账号用量，等待官方可行方案。
+> Google AI Ultra 可使用内置桌面应用 OAuth 客户端直接登录。自定义凭据按以下顺序查找：**设置 → 订阅 → Google AI Ultra → 编辑 OAuth 覆盖设置**、`config.googleAiUltra`、环境变量 `GOOGLE_AI_ULTRA_CLIENT_ID` 和 `GOOGLE_AI_ULTRA_CLIENT_SECRET`，最后使用内置客户端。每个覆盖层都必须同时提供客户端 ID 和密钥。清除界面中的覆盖设置后，会使用下一层已配置的凭据或内置客户端。详见[配置与存储](docs/configuration-and-storage.zh.md#googleaiultra-配置项)。
 
 只有已登录的服务商才会出现在模型选择器中；目录在登录/退出、插件启动（跳过 5 分钟内已更新的缓存）、每 60 分钟自动检查或点击 **编辑模型列表 → 刷新** 时更新。支持视觉的模型会声明 `['text', 'image']` 输入模态，并将图片附件转换为对应服务商的协议格式。
 
@@ -88,7 +88,7 @@
 - **`image_generate`（ChatGPT 或 Grok）** —— 经 Codex 调用 `gpt-image-2` 或经 xAI 调用 `grok-imagine-image-2.0`。`provider` 指定 `gpt`（默认）或 `grok`，首选未登录时自动回退。传入 `referenceImages`（1–5 张完整 DSH 附件引用，来自用户上传、`read_image` 或先前生图结果；本地文件路径不能作为引用）即可通过 Codex `/backend-api/codex/images/edits` 或 Grok `/v1/images/edits` 编辑图片。输出保存到 `~/.dsh/plugins/subscriptions/images/`。生图与改图共用同服务商多账号故障转移（详见 [图片账号调度](docs/image-account-pool.zh.md)）。
 - **`video_generate`（Grok）** —— 经 `api.x.ai/v1/videos` 调用 `grok-imagine-video-1.5`（异步提交 + 轮询），支持时长（1–15 秒）、宽高比、分辨率与图生视频（`image_url`）。MP4 保存至 `~/.dsh/plugins/subscriptions/videos/` 并内联播放。
 
-各服务商协议细节、Codex/Claude 客户端版本自动探测、Claude 扩展思考回放与提示缓存时长、Copilot 双协议路由及 Antigravity Schema/端点策略，详见 [服务商指南](docs/providers.zh.md) 与 [Antigravity 输出图片契约](docs/antigravity-output-images.zh.md)。
+各服务商的认证、客户端版本识别、推理回放及请求协议见[服务商指南](docs/providers.zh.md)。
 
 ## 安装
 
@@ -145,7 +145,7 @@ dsh plugin --profile web update --latest dsh-plugin-subscriptions
 1. 启动 `dsh web` 并打开终端输出的 URL。
 2. 打开 **设置 → 订阅**，点击对应服务商的**连接**：
    - **Claude**：若曾登录过 Claude Code 会立即导入凭据；否则走浏览器 OAuth。
-   - **Codex**、**Grok**、**Antigravity**：在打开的浏览器标签页授权（无浏览器环境可展开手动兜底，粘贴回调 URL 或授权码）。
+   - **Codex** 和 **Grok** 使用浏览器 OAuth，可手动粘贴回调 URL 或授权码。**Google AI Ultra** 使用浏览器 OAuth，手动完成时需粘贴带状态参数的完整回调 URL。
    - **Copilot**：按提示在 `github.com/login/device` 输入设备码。
 3. 在任意会话中打开模型选择器（`/model`）选用已连接订阅下的模型。未登录的服务商不会出现在选择器中，直接请求会清晰返回 `MISSING_CREDENTIAL`。
 
@@ -162,13 +162,13 @@ dsh plugin --profile web update --latest dsh-plugin-subscriptions
 - **订阅与模型显示名** —— 在**管理**顶部修改订阅显示名，在**编辑模型列表**中修改模型显示名（单行，最多 80 字符，存于 `provider-settings.json`）。订阅显示名同步用作原生模型选择器的服务商分组标题；留空或点击**恢复默认**后保存即可还原，不影响 provider/模型 ID 与路由。
 - **编辑模型列表** —— 筛选可见模型（默认自动展示全部发现模型，手动保存后转为显式列表，隐藏模型仍可供已有会话使用）、配置默认推理档（**跟随服务商**或按池交集指定）、设置 Codex 上下文 token 预算或 Grok `context_windows` 档位（仅调整 DSH 本地压缩预算）、设置 Codex **子代理默认速度**、开关服务商工具（Codex `web_search` 与图片生成；Grok 图片生成、视频生成与 X 搜索），或点击**刷新**立即拉取最新目录。所有修改共用一组**保存更改 / 取消**按钮。
 - **记住 Codex 对话速度** —— 输入框**速度**开关与 `/fast` 按底层模型跨切换与重启记住上次成功选择（`model-speeds.json`），独立于子代理默认速度。
-- **Antigravity 推理强度分组** —— 将目录中的 `Low` / `Medium` / `High` 变体合并为单个原生强度选择条目（默认优先 `High → Medium → Low`，旧的具体模型 ID 仍可调用）。
+- **Google AI Ultra 推理等级**由所选 Gemini 模型决定，每个模型有自己的默认等级。
 
 ### 额度徽标与用量看板
 
 - **输入框胶囊** —— 单账号服务商显示最多两个百分比（5 小时在前、每周在后），多账号显示已登录账号数；点击展开所有服务商、账号明细、重置时间与 Codex credits 余额。
 - **显示偏好** —— **设置 → 订阅 → 状态栏额度显示**（仅显示当前订阅 / 不显示）、**额度百分比**（已用 / 剩余）与 **左侧边栏入口**（显示 / 不显示）保存在浏览器本地并在标签页间同步，不影响账号路由与耗尽保护。隐藏入口不会注销看板页面；停留在看板时关闭入口会自动切回对话。
-- **用量看板** —— 点击侧边栏**订阅**查看跨 Codex、Claude、Grok、Antigravity 的 KPI、26 周热力图、每日趋势与 5 小时/每周额度周期图，或清空插件本地历史。详见 [用量追踪与看板](docs/usage-tracking.zh.md)。
+- **用量看板** —— 点击侧边栏**订阅**查看跨 Codex、Claude 和 Grok 的 KPI、26 周热力图、每日趋势与 5 小时/每周额度周期图，或清空插件本地历史。详见 [用量追踪与看板](docs/usage-tracking.zh.md)。
 
 ## 配置
 
@@ -178,7 +178,7 @@ DSH profile 中的核心插件配置示例：
 - id: llm-subscriptions
   name: dsh-plugin-subscriptions
   config:
-    providers: [codex, claude]        # 子集；默认启用全部五项（Antigravity 在界面中默认禁用）
+    providers: [codex, claude]        # 子集；默认启用全部五项
     streamIdleTimeoutMs: 300000
     claudePromptCacheTtl: 5m          # Claude 提示缓存时长：5m（默认）或 1h（亦可在管理面板免重启切换）
     claudeDeferTools: []              # Claude：发送 defer_loading 的字面工具名或 prefix* 模式列表
@@ -216,7 +216,7 @@ DSH profile 中的核心插件配置示例：
 
 - **完整 YAML Schema、环境变量与 `~/.dsh/plugins/subscriptions/` 本地存储布局** → [配置与存储参考](docs/configuration-and-storage.zh.md)
 - **模型池策略（`priority`、`quota_aware`、`quota_normalized`）、Codex credits 兜底、冷却分类、429 等待与 Codex 重置卡** → [模型池与限流机制](docs/pool-and-rate-limits.zh.md)
-- **服务商专属选项与协议细节**（`claudePromptCacheTtl` —— 亦可在 **设置 → 订阅 → Claude → 管理 → 提示缓存时长** 中免重启修改、`claudeDeferTools`、Claude 扩展思考回放、Copilot `wire`、`codexClientVersion`、Antigravity OAuth 与端点回退）→ [服务商指南](docs/providers.zh.md)
+- **服务商专属选项与协议细节**（`claudePromptCacheTtl` —— 亦可在 **设置 → 订阅 → Claude → 管理 → 提示缓存时长** 中免重启修改、`claudeDeferTools`、Claude 扩展思考回放、Copilot `wire`、`codexClientVersion`、Google AI Ultra OAuth）→ [服务商指南](docs/providers.zh.md)
 
 ### 代理
 
@@ -229,11 +229,10 @@ DSH profile 中的核心插件配置示例：
 - [文档索引](docs/README.zh.md) —— 全部技术与使用文档导览
 - [账号与模型管理](docs/account-management.zh.md) —— 多账号管理面板、别名、Pool 白名单、独立模型入口、显示名与 Claude 缓存时长切换
 - [配置与存储参考](docs/configuration-and-storage.zh.md) —— 完整 YAML 配置项、环境变量与 `~/.dsh/plugins/subscriptions/` 本地文件布局
-- [服务商指南](docs/providers.zh.md) —— Codex、Claude、Grok、Copilot 与 Antigravity 的协议细节、目录/版本发现、特性与高级选项
+- [服务商指南](docs/providers.zh.md) —— Codex、Claude、Grok、Copilot 与 Google AI Ultra 的协议细节、目录/版本发现、特性与高级选项
 - [模型池与限流机制](docs/pool-and-rate-limits.zh.md) —— 调度策略（`priority`、`quota_aware`、`quota_normalized`）、credits 兜底、冷却规则、429 等待与 Codex 重置卡
 - [用量追踪与看板](docs/usage-tracking.zh.md) —— 用量看板本地存储、额度周期追踪、状态栏缓存与多进程持久化
 - [图片账号调度](docs/image-account-pool.zh.md) —— `image_generate`（生图与改图）的多账号故障转移机制
-- [Antigravity 输出图片契约](docs/antigravity-output-images.zh.md) —— Antigravity 内联图片附件契约
 - [开发指南](docs/development.zh.md) —— DSH 兼容性策略、构建/测试/Playwright 回归脚本、目录结构与发布流程
 
 ## 开发

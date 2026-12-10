@@ -1,6 +1,4 @@
 import type { AccountPreferences, ProviderPreferences } from '../provider-settings.js'
-import type { ProviderId } from '../auth/store.js'
-import { antigravitySelectionId } from '../antigravity-model-id.js'
 
 export interface AccountCatalogRow {
   key: string
@@ -10,17 +8,17 @@ export interface AccountCatalogRow {
 }
 
 /** Missing allowlist follows discovery; explicit [] must remain empty. */
-export function accountPoolSelection(account: AccountPreferences, models: readonly { id: string }[], provider?: ProviderId): Set<string> {
+export function accountPoolSelection(account: AccountPreferences, models: readonly { id: string }[]): Set<string> {
   const selected = account.poolModels ?? models.map(model => model.id)
-  return new Set(provider === 'antigravity' ? selected.map(id => antigravitySelectionId(id, models)) : selected)
+  return new Set(selected)
 }
 
 /** Retain unavailable saved IDs so a temporary catalog failure cannot erase them. */
-export function accountModelRows(account: AccountCatalogRow, preferences: AccountPreferences, provider?: ProviderId) {
+export function accountModelRows(account: AccountCatalogRow, preferences: AccountPreferences) {
   const known = new Set(account.models.map(model => model.id))
   return [
     ...account.models.map(model => ({ ...model, unavailable: false })),
-    ...[...accountPoolSelection(preferences, account.models, provider)].filter(id => !known.has(id)).map(id => ({ id, name: id, unavailable: true })),
+    ...[...accountPoolSelection(preferences, account.models)].filter(id => !known.has(id)).map(id => ({ id, name: id, unavailable: true })),
   ]
 }
 
