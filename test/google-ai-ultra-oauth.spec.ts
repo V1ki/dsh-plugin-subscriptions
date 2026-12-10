@@ -4,8 +4,9 @@ import { test } from 'node:test'
 import { OAuthFlowManager } from '../src/auth/oauth-flow.js'
 import { generateDpopKey, GOOGLE_TOKEN_URL } from '../src/providers/google-ai-ultra-dpop.js'
 import {
-  exchangeGoogleAiUltraCode, findGoogleAiUltraCredentials, GOOGLE_AI_ULTRA_SCOPE, googleAiUltraFlow, googleIdentity,
-  isGoogleAiUltraPermanentRefreshError, refreshGoogleAiUltra, revokeGoogleAiUltraToken,
+  exchangeGoogleAiUltraCode, GOOGLE_AI_ULTRA_DEFAULT_CLIENT_SECRET, GOOGLE_AI_ULTRA_SCOPE, googleAiUltraFlow, googleIdentity,
+  isGoogleAiUltraPermanentRefreshError, redactGoogleAiUltraOAuthError, refreshGoogleAiUltra, resolveGoogleAiUltraCredentials,
+  revokeGoogleAiUltraToken,
 } from '../src/providers/google-ai-ultra-oauth.js'
 import type { GoogleAiUltraSession } from '../src/auth/store.js'
 import { mockOAuthLoopback } from './google-oauth-loopback.js'
@@ -262,17 +263,42 @@ test('Google revocation sends the refresh token only to the revoke endpoint with
     (error: Error) => /could not revoke/.test(error.message) && !error.message.includes('fixture-refresh'))
 })
 
-test('Google OAuth credentials prefer the first complete source and never combine partial layers', () => {
+test('Google OAuth credentials resolve in Settings, plugin config, environment, then built-in order', () => {
   const env = { GOOGLE_AI_ULTRA_CLIENT_ID: 'env-id', GOOGLE_AI_ULTRA_CLIENT_SECRET: 'env-secret' }
   const config = { clientId: 'config-id', clientSecret: 'config-secret' }
   const settings = { oauthClientId: '  fixture-client  ', oauthClientSecret: credentials.clientSecret }
-  assert.deepEqual(findGoogleAiUltraCredentials(settings, config, env), credentials)
-  assert.deepEqual(findGoogleAiUltraCredentials({}, config, env), { ...config, source: 'config' })
-  assert.deepEqual(findGoogleAiUltraCredentials({}, {}, env), { clientId: 'env-id', clientSecret: 'env-secret', source: 'env' })
-  assert.equal(findGoogleAiUltraCredentials({}, {}, {}), undefined)
-  assert.throws(() => findGoogleAiUltraCredentials({ oauthClientId: 'id' }, config, env), /OAuth Client Secret/)
-  assert.throws(() => findGoogleAiUltraCredentials({ oauthClientSecret: 'secret' }, config, env), /OAuth Client ID/)
-  assert.throws(() => findGoogleAiUltraCredentials({}, { clientId: 'id' }, env), /googleAiUltra.clientSecret/)
-  assert.throws(() => findGoogleAiUltraCredentials({}, {}, { GOOGLE_AI_ULTRA_CLIENT_SECRET: 'secret' }), /GOOGLE_AI_ULTRA_CLIENT_ID/)
-  assert.throws(() => findGoogleAiUltraCredentials(settings, { clientId: 'id' }, env), /googleAiUltra.clientSecret/)
+  assert.deepEqual(resolveGoogleAiUltraCredentials(settings, config, env), credentials)
+  assert.deepEqual(resolveGoogleAiUltraCredentials({}, config, env), { ...config, source: 'config' })
+  assert.deepEqual(resolveGoogleAiUltraCredentials({}, {}, env), { clientId: 'env-id', clientSecret: 'env-secret', source: 'env' })
+  const fallback = resolveGoogleAiUltraCredentials({ oauthClientId: '  ' }, { baseURL: 'https://example.test' }, {})
+  assert.equal(fallback.source, 'default')
+  assert.equal(fallback.clientId, '1023131902207-qip7ip8p3hl0hi4cptjkv2dkigkt03om.apps.googleusercontent.com')
+  assert.equal(fallback.clientSecret === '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', true, 'the built-in secret matches')
+  assert.throws(() => resolveGoogleAiUltraCredentials(settings, { clientId: 'id' }, env), /googleAiUltra\.clientSecret/)
+  assert.throws(() => resolveGoogleAiUltraCredentials(settings, config, { GOOGLE_AI_ULTRA_CLIENT_ID: 'id' }), /GOOGLE_AI_ULTRA_CLIENT_SECRET/)
+})
+
+test('Google OAuth rejects ID-only and secret-only overrides at every layer', () => {
+  const secret = 'override-secret-fixture'
+  const cases = [
+    [{ oauthClientId: 'id' }, {}, {}, 'OAuth Client Secret'],
+    [{ oauthClientSecret: secret }, {}, {}, 'OAuth Client ID'],
+    [{}, { clientId: 'id' }, {}, 'googleAiUltra.clientSecret'],
+    [{}, { clientSecret: secret }, {}, 'googleAiUltra.clientId'],
+    [{}, {}, { GOOGLE_AI_ULTRA_CLIENT_ID: 'id' }, 'GOOGLE_AI_ULTRA_CLIENT_SECRET'],
+    [{}, {}, { GOOGLE_AI_ULTRA_CLIENT_SECRET: secret }, 'GOOGLE_AI_ULTRA_CLIENT_ID'],
+  ] as const
+  for (const [settings, config, env, missingField] of cases) {
+    assert.throws(() => resolveGoogleAiUltraCredentials(settings, config, env), (error: Error) =>
+      error.message.includes(`missing ${missingField}`) && !error.message.includes(secret)
+        && !error.message.includes(GOOGLE_AI_ULTRA_DEFAULT_CLIENT_SECRET))
+  }
+})
+
+test('Google OAuth error redaction covers the built-in secret and raw or encoded override secrets', () => {
+  const secret = 'custom secret&"'
+  const form = new URLSearchParams({ secret })
+  const detail = `upstream: ${GOOGLE_AI_ULTRA_DEFAULT_CLIENT_SECRET} ${secret} ${form} ${JSON.stringify(secret)}`
+  assert.equal(redactGoogleAiUltraOAuthError(detail, secret) === 'upstream: [redacted] [redacted] secret=[redacted] "[redacted]"',
+    true, 'redacts every form of the secret')
 })

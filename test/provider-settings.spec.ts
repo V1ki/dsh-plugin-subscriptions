@@ -148,6 +148,25 @@ test('failed persistence leaves live settings unchanged and permits a later retr
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
+test('Google OAuth overrides clear atomically with the clear action or empty fields', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'google-oauth-settings-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const provider = 'google-ai-ultra'
+  const store = new ProviderSettingsStore(join(dir, 'settings.json'))
+  const settings = { displayName: 'Gemini' }
+  await store.set(provider, settings)
+
+  for (const clear of [{ clear: true }, { clientId: '  ', clientSecret: '' }]) {
+    await store.setGoogleOAuth({ clientId: 'saved-id', clientSecret: 'saved-secret' })
+    await assert.rejects(store.setGoogleOAuth({ clientId: 'other-id' }), /missing OAuth Client Secret/)
+    await assert.rejects(store.setGoogleOAuth({ clientId: '', clientSecret: 'other-secret' }), /missing OAuth Client ID/)
+    assert.deepEqual(store.get(provider), { ...settings, oauthClientId: 'saved-id', oauthClientSecret: 'saved-secret' })
+    await store.setGoogleOAuth(clear)
+    assert.deepEqual(new ProviderSettingsStore(store.path).get(provider), settings)
+    await assert.rejects(store.setGoogleOAuth({ clientId: 'saved-id' }), /missing OAuth Client Secret/)
+  }
+})
+
 test('Codex subagent speed defaults persist independently and validate model keys and tiers', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'subagent-speeds-'))
   const path = join(dir, 'settings.json')

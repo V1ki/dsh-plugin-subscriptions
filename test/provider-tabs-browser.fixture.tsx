@@ -1,5 +1,6 @@
 import { createRoot } from 'react-dom/client'
 import { SubscriptionsSection } from '../src/client/SubscriptionsSection.js'
+import { en, zh } from '../src/client/locales.js'
 
 // Synthetic RPC only: hold the first status so tests can choose a tab before it arrives.
 const state = window as any
@@ -10,7 +11,7 @@ state.providers = {
   claude: { busy: false, accounts: [account('claude')], displayName: 'Alpha' },
   grok: { busy: false, accounts: [] },
   copilot: { busy: false, accounts: [] },
-  'google-ai-ultra': { busy: false, accounts: [] },
+  'google-ai-ultra': { busy: false, accounts: [], oauthConfigured: true, oauthSource: 'default', oauthClientSecretSet: false },
 }
 let releaseStatus!: () => void
 const firstStatus = new Promise<void>(resolve => { releaseStatus = resolve })
@@ -25,11 +26,10 @@ const rpc = { call: async (_channel: string, method: string, payload: any) => {
   if (endpoint === 'setGoogleOAuth') {
     const provider = state.providers['google-ai-ultra']
     state.oauthWrite = { clientId: payload.clientId, secretSupplied: Boolean(payload.clientSecret), clear: payload.clear }
-    if (payload.clear) {
+    if (payload.clear || (!payload.clientId.trim() && !payload.clientSecret)) {
       delete provider.oauthClientId
-      delete provider.oauthClientSecretSet
-      delete provider.oauthSource
-      provider.oauthConfigured = false
+      provider.oauthClientSecretSet = false
+      provider.oauthSource = 'default'
     } else {
       provider.oauthClientId = payload.clientId
       provider.oauthClientSecretSet = true
@@ -72,4 +72,7 @@ const rpc = { call: async (_channel: string, method: string, payload: any) => {
   }
   return { ok: true, value: {} }
 } } as any
-createRoot(document.getElementById('root')!).render(<SubscriptionsSection rpc={rpc} />)
+const dictionary = document.documentElement.lang === 'zh' ? zh : en
+const t = (key: keyof typeof en, params?: Record<string, unknown>) => dictionary[key]
+  .replace(/\{(\w+)\}/g, (_, name: string) => String(params?.[name] ?? ''))
+createRoot(document.getElementById('root')!).render(<SubscriptionsSection rpc={rpc} t={t} />)

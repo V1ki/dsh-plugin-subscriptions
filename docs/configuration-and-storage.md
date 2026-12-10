@@ -74,13 +74,20 @@ Each provider (`codex`, `claude`, `grok`, `copilot`, `google-ai-ultra`) accepts 
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `googleAiUltra.clientId` | Unset | Google-approved Desktop OAuth client ID. |
-| `googleAiUltra.clientSecret` | Unset | Matching client secret, marked secret in the config schema. |
+| `googleAiUltra.clientId` | Unset | Optional Google-approved Desktop OAuth client ID. |
+| `googleAiUltra.clientSecret` | Unset | Matching override secret, marked secret in the config schema. |
 | `googleAiUltra.baseURL` | `https://generativelanguage.googleapis.com/v1beta` | Custom Interactions API base URL. The version segment is normalized to `v1beta`. Use HTTPS for remote origins. |
 
-OAuth credentials are read from **Settings → Subscriptions → Google AI Ultra** first, then plugin config, then the environment. Settings stores `oauthClientId` and `oauthClientSecret`. The environment uses `GOOGLE_AI_ULTRA_CLIENT_ID` and `GOOGLE_AI_ULTRA_CLIENT_SECRET`. Each source that supplies either field must supply both. Clearing the Settings pair restores fallback to config and the environment. The browser only receives whether a secret has been saved.
+Google AI Ultra uses the built-in Desktop OAuth client by default. The plugin checks optional overrides in this order.
 
-The plugin skips legacy `antigravity` auth entries, provider preferences, tool history, and usage files. If your plugin configuration explicitly lists the former provider, replace that ID with `google-ai-ultra` and configure an approved OAuth client.
+1. **Settings → Subscriptions → Google AI Ultra → Edit OAuth override**, saved as `oauthClientId` and `oauthClientSecret`.
+2. Plugin config, using `config.googleAiUltra.clientId` and `config.googleAiUltra.clientSecret`.
+3. Environment variables `GOOGLE_AI_ULTRA_CLIENT_ID` and `GOOGLE_AI_ULTRA_CLIENT_SECRET`.
+4. The built-in Desktop OAuth client.
+
+Each override layer that supplies either field must supply both in that layer. Clearing the Settings override selects the next configured layer or the built-in client. The browser receives the active source and, for the Settings override, the saved ID and whether a secret is saved.
+
+The plugin skips legacy `antigravity` auth entries, provider preferences, tool history, and usage files. If your plugin configuration explicitly lists the former provider, replace that ID with `google-ai-ultra`.
 
 ### `pool` Options
 

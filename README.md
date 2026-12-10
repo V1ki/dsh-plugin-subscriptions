@@ -75,7 +75,7 @@ The `video_generate` tool plays generated MP4 clips inline:
 | `copilot` | GitHub Copilot | Live catalog from `api.githubcopilot.com/models` (`/chat/completions` & `/responses`); GitHub OAuth device flow | Not exposed by Copilot |
 | `google-ai-ultra` | Google AI Ultra | Fixed Gemini catalog via the Interactions API and browser OAuth | No usage endpoint |
 
-> Google AI Ultra requires a Google-approved Desktop OAuth client. Enter its ID and secret under **Settings → Subscriptions → Google AI Ultra → Configure OAuth** before signing in. See [Configuration and storage](docs/configuration-and-storage.md#googleaiultra-options).
+> Google AI Ultra can sign in with the built-in Desktop OAuth client. For a custom client, the plugin checks **Settings → Subscriptions → Google AI Ultra → Edit OAuth override**, then `config.googleAiUltra`, then `GOOGLE_AI_ULTRA_CLIENT_ID` and `GOOGLE_AI_ULTRA_CLIENT_SECRET`, and finally the built-in client. Each override layer requires both fields. Clearing the Settings override uses the next configured layer or the built-in client. See [Configuration and storage](docs/configuration-and-storage.md#googleaiultra-options).
 
 Only logged-in providers appear in the model picker; catalogs refresh on login/logout, on startup (skipping snapshots newer than 5 minutes), every 60 minutes, or on demand via **Edit model list → Refresh**. Vision-capable models declare `['text', 'image']` input modalities and translate image attachments to each provider's wire format.
 

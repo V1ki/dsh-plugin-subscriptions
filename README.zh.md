@@ -75,7 +75,7 @@
 | `copilot` | GitHub Copilot | 从 `api.githubcopilot.com/models` 实时获取（`/chat/completions` 与 `/responses` 双协议）；GitHub OAuth 设备码 | Copilot 未提供用量接口 |
 | `google-ai-ultra` | Google AI Ultra | 固定 Gemini 目录，使用 Interactions API 和浏览器 OAuth | 无用量查询接口 |
 
-> Google AI Ultra 需要经 Google 批准的桌面应用 OAuth 客户端。请先在 **设置 → 订阅 → Google AI Ultra → 配置 OAuth** 中填写客户端 ID 和密钥。详情见[配置与存储](docs/configuration-and-storage.zh.md#googleaiultra-配置项)。
+> Google AI Ultra 可使用内置桌面应用 OAuth 客户端直接登录。自定义凭据按以下顺序查找：**设置 → 订阅 → Google AI Ultra → 编辑 OAuth 覆盖设置**、`config.googleAiUltra`、环境变量 `GOOGLE_AI_ULTRA_CLIENT_ID` 和 `GOOGLE_AI_ULTRA_CLIENT_SECRET`，最后使用内置客户端。每个覆盖层都必须同时提供客户端 ID 和密钥。清除界面中的覆盖设置后，会使用下一层已配置的凭据或内置客户端。详见[配置与存储](docs/configuration-and-storage.zh.md#googleaiultra-配置项)。
 
 只有已登录的服务商才会出现在模型选择器中；目录在登录/退出、插件启动（跳过 5 分钟内已更新的缓存）、每 60 分钟自动检查或点击 **编辑模型列表 → 刷新** 时更新。支持视觉的模型会声明 `['text', 'image']` 输入模态，并将图片附件转换为对应服务商的协议格式。
 

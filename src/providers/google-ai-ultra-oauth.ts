@@ -8,8 +8,9 @@ import { generateDpopKey, GOOGLE_TOKEN_URL, importDpopKey, signDpopProof } from 
 
 export const GOOGLE_AI_ULTRA_SCOPE = 'https://www.googleapis.com/auth/generative-language.peruserquota'
 export const GOOGLE_AI_ULTRA_PREEMPT_MS = 5 * 60_000
+export const GOOGLE_AI_ULTRA_DEFAULT_CLIENT_ID = '1023131902207-qip7ip8p3hl0hi4cptjkv2dkigkt03om.apps.googleusercontent.com'
+export const GOOGLE_AI_ULTRA_DEFAULT_CLIENT_SECRET = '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'
 const REVOKE_URL = 'https://oauth2.googleapis.com/revoke'
-const CONFIG_REQUIRED = 'Configure a Google-approved Desktop OAuth client in Settings → Subscriptions → Google AI Ultra, or set GOOGLE_AI_ULTRA_CLIENT_ID and GOOGLE_AI_ULTRA_CLIENT_SECRET.'
 export const GOOGLE_SIGN_IN_AGAIN = 'Your Google AI Ultra sign-in expired or was revoked. Sign in again in Settings → Subscriptions. Google AI Ultra grants have a 7-day sign-in window.'
 
 export interface GoogleAiUltraConfig {
@@ -26,34 +27,46 @@ interface SettingsCredentials {
 export interface GoogleAiUltraCredentials {
   clientId: string
   clientSecret: string
-  source: 'settings' | 'config' | 'env'
+  source: 'settings' | 'config' | 'env' | 'default'
 }
 
-export function findGoogleAiUltraCredentials(
+export function resolveGoogleAiUltraCredentials(
   settings?: SettingsCredentials, config?: GoogleAiUltraConfig, env = process.env,
-): GoogleAiUltraCredentials | undefined {
+): GoogleAiUltraCredentials {
   const layers = [
     ['settings', settings?.oauthClientId, settings?.oauthClientSecret, 'OAuth Client ID', 'OAuth Client Secret'],
     ['config', config?.clientId, config?.clientSecret, 'googleAiUltra.clientId', 'googleAiUltra.clientSecret'],
     ['env', env.GOOGLE_AI_ULTRA_CLIENT_ID, env.GOOGLE_AI_ULTRA_CLIENT_SECRET, 'GOOGLE_AI_ULTRA_CLIENT_ID', 'GOOGLE_AI_ULTRA_CLIENT_SECRET'],
   ] as const
   let selected: GoogleAiUltraCredentials | undefined
+  // Validate every explicit layer, even if a higher-priority pair is selected.
   for (const [source, id, secret, idName, secretName] of layers) {
     const clientId = id?.trim()
     const clientSecret = secret?.trim()
     if (!clientId && !clientSecret) continue
     if (!clientId || !clientSecret) {
-      throw new Error(`Google AI Ultra OAuth ${source} is missing ${clientId ? secretName : idName}. ${CONFIG_REQUIRED}`)
+      throw new Error(`Google AI Ultra OAuth ${source} override is missing ${clientId ? secretName : idName}. Supply both fields in this layer or clear the override.`)
     }
     selected ??= { clientId, clientSecret, source }
   }
-  return selected
+  return selected ?? {
+    clientId: GOOGLE_AI_ULTRA_DEFAULT_CLIENT_ID,
+    clientSecret: GOOGLE_AI_ULTRA_DEFAULT_CLIENT_SECRET,
+    source: 'default',
+  }
 }
 
-export function resolveGoogleAiUltraCredentials(settings?: SettingsCredentials, config?: GoogleAiUltraConfig) {
-  const credentials = findGoogleAiUltraCredentials(settings, config)
-  if (!credentials) throw new Error(CONFIG_REQUIRED)
-  return credentials
+export function redactGoogleAiUltraOAuthError(message: string, ...overrideSecrets: (string | undefined)[]): string {
+  for (const value of [GOOGLE_AI_ULTRA_DEFAULT_CLIENT_SECRET, ...overrideSecrets]) {
+    const secret = value?.trim()
+    if (!secret) continue
+    const formEncoded = new URLSearchParams({ s: secret }).toString().slice(2)
+    const jsonEncoded = JSON.stringify(secret).slice(1, -1)
+    for (const variant of new Set([formEncoded, jsonEncoded, secret])) {
+      message = message.replaceAll(variant, '[redacted]')
+    }
+  }
+  return message
 }
 
 export function googleAiUltraFlow(credentials: GoogleAiUltraCredentials): FlowSpec {

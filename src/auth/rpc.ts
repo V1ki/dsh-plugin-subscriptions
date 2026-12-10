@@ -14,6 +14,7 @@ import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { PROVIDER_IDS, type ProviderId } from './store.js'
 import type { ProviderUsage } from '../providers/common.js'
+import type { GoogleAiUltraCredentials } from '../providers/google-ai-ultra-oauth.js'
 import type { ProxyConfigView, ProxyDraft, ProxyInput, ProxyTestResult } from '../http.js'
 import type { CliVersion } from '../providers/npm-cli-version.js'
 import type { TrackedProvider } from '../usage/constants.js'
@@ -113,10 +114,11 @@ export interface ProviderStatus {
   /** Saved picker visibility, attached by the status RPC from local preferences. */
   visibleModels?: string[]
   displayName?: string
+  /** Saved Settings override fields. The secret itself is write-only. */
   oauthClientId?: string
   oauthClientSecretSet?: boolean
   oauthConfigured?: boolean
-  oauthSource?: 'settings' | 'config' | 'env'
+  oauthSource?: GoogleAiUltraCredentials['source']
   oauthError?: string
   /** Whether a login attempt is currently waiting for its code. */
   busy: boolean

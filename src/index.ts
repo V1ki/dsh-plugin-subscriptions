@@ -140,10 +140,10 @@ import { GOOGLE_AI_ULTRA_MODELS } from './providers/google-ai-ultra-models.js'
 import { GoogleAllowanceCooldowns } from './providers/google-ai-ultra-errors.js'
 import {
   exchangeGoogleAiUltraCode,
-  findGoogleAiUltraCredentials,
   GOOGLE_AI_ULTRA_PREEMPT_MS,
   googleAiUltraFlow,
   isGoogleAiUltraPermanentRefreshError,
+  redactGoogleAiUltraOAuthError,
   refreshGoogleAiUltra,
   resolveGoogleAiUltraCredentials,
   revokeGoogleAiUltraToken,
@@ -541,7 +541,7 @@ export class SubscriptionsAuthController implements AuthController {
     let googleCredentials: GoogleAiUltraCredentials | undefined
     if (provider === 'google-ai-ultra') {
       try { googleCredentials = this.googleCredentials() } catch (error) {
-        throw new BadRequest(error instanceof Error ? error.message : String(error))
+        throw new BadRequest(redactGoogleAiUltraOAuthError(error instanceof Error ? error.message : String(error)))
       }
     }
     const spec = provider === 'grok' ? await grokFlow()
@@ -597,7 +597,8 @@ export class SubscriptionsAuthController implements AuthController {
       // this; the check stands on its own so the invariant does not depend on
       // callers ordering the two.
       if (!(error instanceof Error && error.message === 'login cancelled')) {
-        this.lastError.set(provider, errorChain(error))
+        const detail = errorChain(error)
+        this.lastError.set(provider, googleCredentials ? redactGoogleAiUltraOAuthError(detail, googleCredentials.clientSecret) : detail)
       }
     } finally {
       this.endFinalizing(provider)
@@ -900,13 +901,14 @@ export function apply(ctx: Context, config: Config): void {
     return settings
   }
   const googleOAuth = () => {
-    const { oauthClientId, oauthClientSecret } = preferences.get('google-ai-ultra')
+    const settings = preferences.get('google-ai-ultra')
+    const { oauthClientId, oauthClientSecret } = settings
     const view = { ...(oauthClientId ? { oauthClientId } : {}), oauthClientSecretSet: Boolean(oauthClientSecret) }
     try {
-      const credentials = findGoogleAiUltraCredentials(preferences.get('google-ai-ultra'), config.googleAiUltra)
-      return { ...view, oauthConfigured: Boolean(credentials), ...(credentials ? { oauthSource: credentials.source } : {}) }
+      const { source } = resolveGoogleAiUltraCredentials(settings, config.googleAiUltra)
+      return { ...view, oauthConfigured: true, oauthSource: source }
     } catch (error) {
-      return { ...view, oauthConfigured: false, oauthError: error instanceof Error ? error.message : String(error) }
+      return { ...view, oauthConfigured: false, oauthError: redactGoogleAiUltraOAuthError(error instanceof Error ? error.message : String(error)) }
     }
   }
 
@@ -1387,7 +1389,8 @@ export function apply(ctx: Context, config: Config): void {
     async setGoogleOAuth(input) {
       if (!adapters.has('google-ai-ultra')) throw new BadRequest('Google AI Ultra is not configured')
       try { await preferences.setGoogleOAuth(input) } catch (error) {
-        throw new BadRequest(error instanceof Error ? error.message : String(error))
+        throw new BadRequest(redactGoogleAiUltraOAuthError(error instanceof Error ? error.message : String(error),
+          input.clientSecret, preferences.get('google-ai-ultra').oauthClientSecret))
       }
     },
     async get(provider, force) {

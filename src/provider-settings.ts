@@ -253,12 +253,13 @@ export class ProviderSettingsStore {
     const run = this.writes.then(async () => {
       const next = structuredClone(this.current)
       const current = next.providers['google-ai-ultra'] ?? {}
-      if (input.clear) {
+      const clientId = input.clientId?.trim()
+      const clientSecret = input.clientSecret?.trim()
+      if (input.clear || (clientId === '' && !clientSecret)) {
         delete current.oauthClientId
         delete current.oauthClientSecret
       } else {
-        const clientId = input.clientId?.trim()
-        const secret = input.clientSecret?.trim()
+        const secret = clientSecret
           || (clientId === current.oauthClientId ? current.oauthClientSecret : undefined)
         if (!clientId) throw new Error('Google AI Ultra OAuth settings are missing OAuth Client ID')
         if (!secret) throw new Error('Google AI Ultra OAuth settings are missing OAuth Client Secret')

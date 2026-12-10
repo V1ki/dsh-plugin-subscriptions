@@ -136,7 +136,9 @@
 
 ## Google AI Ultra
 
-在 **设置 → 订阅 → Google AI Ultra** 配置经 Google 批准的桌面应用 OAuth 客户端并登录。需要符合条件的 Google AI Ultra 套餐。请求适用 Gemini API 免费服务条款，Google 要求 API 使用者年满 18 岁。[套餐](https://ai.dev/ultra) · [Gemini API 免费服务条款](https://ai.google.dev/gemini-api/terms#unpaid-services)
+在 **设置 → 订阅 → Google AI Ultra** 登录拥有符合条件套餐的账号。内置桌面应用 OAuth 客户端无需配置。请求适用 Gemini API 免费服务条款，Google 要求 API 使用者年满 18 岁。[套餐](https://ai.dev/ultra) · [Gemini API 免费服务条款](https://ai.google.dev/gemini-api/terms#unpaid-services)
+
+如需使用自定义客户端，请在同一层同时提供 ID 和密钥。插件依次检查界面设置、插件配置（`config.googleAiUltra`）、环境变量 `GOOGLE_AI_ULTRA_CLIENT_ID` 和 `GOOGLE_AI_ULTRA_CLIENT_SECRET`，最后使用内置客户端。清除界面中的覆盖设置后，按此顺序使用下一层已配置的凭据或内置客户端。详见[配置与存储](./configuration-and-storage.zh.md#googleaiultra-配置项)。
 
 - **登录与刷新**使用 PKCE、OIDC nonce 和每账号独立的 ES256 DPoP 密钥。回调侦听 `127.0.0.1` 的随机端口，路径为 `/oauth2callback`，最多等待 10 分钟。手动完成时粘贴完整回调 URL。访问令牌会提前 5 分钟刷新。Google 授权的默认有效期为 7 天，过期后需重新登录。
 - **推理**使用 `POST /v1beta/interactions:createPerUserQuota`。每次请求发送完整的类型化对话步骤，始终设置 `store: false`。支持用户和工具结果中的图片、函数工具，以及同账号同模型的思考签名回放。请求最多生成 65,536 个输出 token。
@@ -150,4 +152,4 @@
 | Gemini 3.5 Flash-Lite | minimal、low、medium、high | low |
 | Gemini Flash-Lite (Latest) | minimal、low、medium、high | low |
 
-内置目录固定，可通过 `models.google-ai-ultra` 覆盖。凭据优先级见[配置与存储](./configuration-and-storage.zh.md#googleaiultra-配置项)。
+内置目录固定，可通过 `models.google-ai-ultra` 覆盖。

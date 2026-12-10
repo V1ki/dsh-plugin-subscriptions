@@ -136,7 +136,9 @@ Per-provider authentication, upstream endpoints, wire quirks, and advanced optio
 
 ## Google AI Ultra
 
-Under **Settings → Subscriptions → Google AI Ultra**, configure a Google-approved Desktop OAuth client and sign in with an eligible plan. Requests are subject to the Gemini API Unpaid Services Terms, which require API users to be at least 18. [Google AI Ultra plans](https://ai.dev/ultra) · [Gemini API Unpaid Services Terms](https://ai.google.dev/gemini-api/terms#unpaid-services)
+Sign in with an eligible plan under **Settings → Subscriptions → Google AI Ultra**. The built-in Desktop OAuth client works without configuration. Requests are subject to the Gemini API Unpaid Services Terms, which require API users to be at least 18. [Google AI Ultra plans](https://ai.dev/ultra) · [Gemini API Unpaid Services Terms](https://ai.google.dev/gemini-api/terms#unpaid-services)
+
+To use a custom client, supply the ID and secret in the same layer. The plugin checks the Settings override first, then plugin config (`config.googleAiUltra`), then `GOOGLE_AI_ULTRA_CLIENT_ID` and `GOOGLE_AI_ULTRA_CLIENT_SECRET`, and finally the built-in client. Clearing the Settings override restores this fallback. [Configuration and storage](./configuration-and-storage.md#googleaiultra-options)
 
 - **Sign-in and refresh** use PKCE, an OIDC nonce, and a per-account ES256 DPoP key. The callback listens on an ephemeral `127.0.0.1` port at `/oauth2callback` for up to ten minutes. Paste the full callback URL if completing sign-in manually. Access tokens refresh five minutes early. The Google grant defaults to a seven-day sign-in window.
 - **Inference** uses `POST /v1beta/interactions:createPerUserQuota`. Each request sends typed conversation steps with `store: false`. User and tool-result images, function tools, and thought signatures from the same account and model are supported. Output is capped at 65,536 tokens per request.
@@ -150,4 +152,4 @@ Under **Settings → Subscriptions → Google AI Ultra**, configure a Google-app
 | Gemini 3.5 Flash-Lite | minimal, low, medium, high | low |
 | Gemini Flash-Lite (Latest) | minimal, low, medium, high | low |
 
-The built-in catalog is fixed. Override it with `models.google-ai-ultra`. See [Configuration and storage](./configuration-and-storage.md#googleaiultra-options) for credential precedence.
+The built-in catalog is fixed. Override it with `models.google-ai-ultra`.

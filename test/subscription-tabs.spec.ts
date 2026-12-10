@@ -37,13 +37,13 @@ test('tab list has localized accessible labels', () => {
 test('Google OAuth settings and terms are accessible before sign-in in English and Chinese', () => {
   for (const dictionary of [en, zh]) {
     const html = renderToStaticMarkup(createElement(GoogleOAuthSettings, {
-      status: { busy: false, accounts: [], oauthConfigured: false },
+      status: { busy: false, accounts: [], oauthConfigured: true, oauthSource: 'default' },
       rpc: { call: async () => { throw new Error('render should not call RPC') } },
-      t: key => dictionary[key],
+      t: (key, params) => dictionary[key].replace('{source}', String(params?.source ?? '')),
       refresh: async () => {},
     }))
     assert.ok(html.includes(dictionary.googleOAuthEdit))
-    assert.ok(html.includes(dictionary.googleOAuthUnconfigured))
+    assert.ok(html.includes(dictionary.googleOAuthSourceDefault))
     assert.ok(html.includes(dictionary.googleTerms))
     assert.match(html, /href="https:\/\/ai\.dev\/ultra"/)
   }

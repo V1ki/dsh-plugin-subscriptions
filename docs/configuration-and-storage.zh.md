@@ -74,13 +74,20 @@
 
 | 键 | 默认值 | 说明 |
 | --- | --- | --- |
-| `googleAiUltra.clientId` | 无 | 经 Google 批准的桌面应用 OAuth 客户端 ID。 |
-| `googleAiUltra.clientSecret` | 无 | 同一客户端的密钥，在配置架构中标记为 secret。 |
+| `googleAiUltra.clientId` | 无 | 可选。经 Google 批准的桌面应用 OAuth 客户端 ID。 |
+| `googleAiUltra.clientSecret` | 无 | 自定义客户端的配对密钥，在配置架构中标记为 secret。 |
 | `googleAiUltra.baseURL` | `https://generativelanguage.googleapis.com/v1beta` | 自定义 Interactions API 基址，路径版本统一为 `v1beta`。远程地址使用 HTTPS。 |
 
-OAuth 按 **设置 → 订阅 → Google AI Ultra**、插件配置、环境变量的顺序查找凭据。设置层保存 `oauthClientId` 和 `oauthClientSecret`，环境变量为 `GOOGLE_AI_ULTRA_CLIENT_ID` 和 `GOOGLE_AI_ULTRA_CLIENT_SECRET`。每个填写了凭据的层都必须同时有 ID 和密钥，缺少任一字段都会提示补齐。清除界面凭据后会继续查找插件配置和环境变量。网页只能查看密钥是否已设置。
+Google AI Ultra 默认使用内置桌面应用 OAuth 客户端。插件按以下顺序选择凭据。
 
-旧版 `antigravity` 的认证、界面偏好、工具历史和用量记录读取时会跳过。升级现有显式配置时，请把服务商列表中的旧标识改为 `google-ai-ultra`，并配置经批准的 OAuth 客户端。
+1. **设置 → 订阅 → Google AI Ultra → 编辑 OAuth 覆盖设置**，保存为 `oauthClientId` 和 `oauthClientSecret`。
+2. 插件配置中的 `config.googleAiUltra.clientId` 和 `config.googleAiUltra.clientSecret`。
+3. 环境变量 `GOOGLE_AI_ULTRA_CLIENT_ID` 和 `GOOGLE_AI_ULTRA_CLIENT_SECRET`。
+4. 内置桌面应用 OAuth 客户端。
+
+每个覆盖层只要填写了其中一项，就必须在同一层同时提供客户端 ID 和密钥。清除界面中的覆盖设置后，会使用下一层已配置的凭据或内置客户端。网页显示当前凭据来源，以及界面中保存的客户端 ID 和密钥是否已设置。
+
+读取时会跳过旧版 `antigravity` 的认证、界面偏好、工具历史和用量记录。如果服务商列表显式配置了旧标识，请将它改为 `google-ai-ultra`。
 
 ### `pool` 配置项
 

@@ -17,6 +17,7 @@ import { readUsageCache, subscribeUsage } from './usage-cache.js'
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-api-remotes/client'
+import type { GoogleOAuthView } from '../auth/rpc.js'
 import { en } from './locales.js'
 import { resetActionBlock } from './reset-action.js'
 import { ProviderAccountManager } from './ProviderAccountManager.js'
@@ -54,15 +55,10 @@ export interface AccountStatus {
 }
 
 /** One provider's login state as answered by the `status` endpoint. */
-export interface ProviderStatus {
+export interface ProviderStatus extends GoogleOAuthView {
   /** Picker selection; absent follows discovery, [] hides all model quotas. */
   visibleModels?: string[]
   displayName?: string
-  oauthClientId?: string
-  oauthClientSecretSet?: boolean
-  oauthConfigured?: boolean
-  oauthSource?: 'settings' | 'config' | 'env'
-  oauthError?: string
   busy: boolean
   accounts: AccountStatus[]
   detail?: string
@@ -389,8 +385,12 @@ export function GoogleOAuthSettings({ status, rpc, t, refresh }: {
       setBusy(false)
     }
   }
-  const source = status?.oauthSource === 'settings' ? t('googleOAuthSourceSettings')
-    : status?.oauthSource === 'config' ? t('googleOAuthSourceConfig') : t('googleOAuthSourceEnv')
+  const sourceLabels = {
+    settings: 'googleOAuthSourceSettings', config: 'googleOAuthSourceConfig',
+    env: 'googleOAuthSourceEnv', default: 'googleOAuthSourceDefault',
+  } as const
+  const source = status?.oauthSource
+  const canKeepSecret = status?.oauthClientSecretSet && clientId.trim() === status.oauthClientId
   return <>
     <div role="note" style={styles.warnBanner}>
       <strong style={styles.warnBannerTitle}>{t('googleOAuthTitle')}</strong>
@@ -400,26 +400,29 @@ export function GoogleOAuthSettings({ status, rpc, t, refresh }: {
         <a href="https://ai.google.dev/gemini-api/terms#unpaid-services" target="_blank" rel="noreferrer">{t('googleTerms')}</a>
       </div>
       <div style={styles.actions}>
-        <span style={styles.statusLine}>{status?.oauthConfigured ? t('googleOAuthConfigured', { source }) : t('googleOAuthUnconfigured')}</span>
+        {status?.oauthConfigured && source && <span style={styles.statusLine}>
+          {t('googleOAuthConfigured', { source: t(sourceLabels[source]) })}
+        </span>}
         <button type="button" aria-haspopup="dialog" disabled={status?.busy === true} onClick={() => {
           setClientId(status?.oauthClientId ?? ''); setClientSecret(''); setError(''); setOpen(true)
         }}>{t('googleOAuthEdit')}</button>
       </div>
-      {status?.oauthError && <p style={styles.errorLine}>{status.oauthError}</p>}
+      {status?.oauthError && <p role="alert" style={styles.errorLine}>{status.oauthError}</p>}
     </div>
     <dialog ref={dialog} className="subscriptions-reset-dialog" aria-labelledby={title}
       onCancel={event => { event.preventDefault(); if (!busy) close() }} onClose={close}
       style={{ ...styles.modal, display: open ? 'flex' : 'none', margin: 'auto', color: 'var(--dsw-alias-label-primary)' }}>
       {open && <form style={{ display: 'grid', gap: 12, width: '100%' }} onSubmit={event => { event.preventDefault(); void save() }}>
         <h3 id={title} style={styles.modalTitle}>{t('googleOAuthTitle')}</h3>
+        <p style={styles.statusLine}>{t('googleOAuthOverrideHelp')}</p>
         <label style={{ ...styles.statusLine, display: 'grid', gap: 4 }}>{t('googleOAuthClientId')}
           <input type="text" value={clientId} onChange={event => setClientId(event.target.value)}
-            style={styles.manualInput} autoComplete="off" spellCheck={false} required disabled={busy} />
+            style={styles.manualInput} autoComplete="off" spellCheck={false} disabled={busy} />
         </label>
         <label style={{ ...styles.statusLine, display: 'grid', gap: 4 }}>{t('googleOAuthClientSecret')}
           <input type="password" value={clientSecret} onChange={event => setClientSecret(event.target.value)}
             style={styles.manualInput} autoComplete="new-password" disabled={busy}
-            placeholder={status?.oauthClientSecretSet ? t('googleOAuthKeepSecret') : undefined} />
+            placeholder={canKeepSecret ? t('googleOAuthKeepSecret') : undefined} />
         </label>
         {error && <p role="alert" style={styles.errorLine}>{error}</p>}
         <div className="dsh-subscription-dialog-actions" style={styles.actions}>
