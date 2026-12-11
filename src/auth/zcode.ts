@@ -17,6 +17,7 @@
  */
 import { randomBytes } from 'node:crypto'
 import { proxiedFetch } from '../http.js'
+import { requireHttpsAuthorizeUrl } from './authorize-url.js'
 import type { GlmSession } from './store.js'
 
 /** Which ZCode station (identity provider) the user signs in with. */
@@ -82,12 +83,17 @@ export interface GlmLoginAttempt {
 export interface ZcodeOptions {
   fetchFn?: typeof fetch
   now?: () => number
+  signal?: AbortSignal
   /** Test seam: poll cadence floor (defaults to the server-friendly 2s). */
   minPollMs?: number
 }
 
 function failure(message: string): Error {
   return new Error(message)
+}
+
+function isAuthCode(code: string): boolean {
+  return code === '1000' || code === '1001' || code === '401'
 }
 
 /** Parse one envelope and require `code` 0/200. */
@@ -97,9 +103,9 @@ function okEnvelope(raw: unknown, what: string): unknown {
   const code = envelope.code === undefined ? undefined : String(envelope.code)
   if (code !== undefined && code !== '0' && code !== '200') {
     const detail = envelope.msg ?? envelope.message
-    // 1001 is "no Authorization parameter": the minting token is gone, which
-    // a retry cannot fix.
-    if (code === '1001') throw new ZcodeError(`ZCode ${what} was not authorized`, 401)
+    if (isAuthCode(code)) {
+      throw new ZcodeError(`ZCode ${what} was not authorized`, 401)
+    }
     throw failure(`ZCode ${what} failed${detail === undefined || detail.length === 0 ? '' : `: ${detail}`}`)
   }
   if (envelope.success === false) throw failure(`ZCode ${what} failed`)
@@ -156,17 +162,21 @@ async function requestJson(
   if (response.redirected || (response.status >= 300 && response.status < 400)) {
     throw failure('ZCode redirected the login request; refusing to follow')
   }
+  if (response.status === 204) return undefined
   let parsed: unknown
   try {
     parsed = await response.json()
   } catch {
+    init.signal.throwIfAborted()
+    if (!response.ok) throw new ZcodeError(`ZCode ${what} failed (HTTP ${String(response.status)})`, response.status)
     throw failure(`ZCode ${what} returned a non-JSON response (HTTP ${String(response.status)})`)
   }
   if (!response.ok) {
     // A 400 with code 3004 means the flow expired or was never created.
-    const envelope = parsed as Envelope
-    if (String(envelope.code) === '3004') throw new ZcodeError('the ZCode login flow expired; start again')
-    throw new ZcodeError(`ZCode ${what} failed (HTTP ${String(response.status)})`, response.status)
+    const code = String(record(parsed)?.code)
+    if (response.status === 400 && code === '3004') throw new ZcodeError('the ZCode login flow expired; start again')
+    const status = response.status === 403 || !isAuthCode(code) ? response.status : 401
+    throw new ZcodeError(`ZCode ${what} failed (HTTP ${String(response.status)})`, status)
   }
   return parsed
 }
@@ -185,14 +195,16 @@ export async function startGlmLogin(
     method: 'POST',
     headers: { authorization: `Bearer ${pollToken}` },
     body: { provider: station },
-    signal: controller.signal,
+    signal: options.signal ?? controller.signal,
   }, 'login start')
+  options.signal?.throwIfAborted()
   const data = record(okEnvelope(init, 'login start'))
   const flowId = text(data?.flow_id)
-  const authorizeUrl = text(data?.authorize_url)
-  if (flowId === undefined || authorizeUrl === undefined) {
+  const rawAuthorizeUrl = text(data?.authorize_url)
+  if (flowId === undefined || rawAuthorizeUrl === undefined) {
     throw failure('ZCode login start returned no flow id or authorization URL')
   }
+  const authorizeUrl = requireHttpsAuthorizeUrl(rawAuthorizeUrl)
   // The server may issue its own poll token; adopt it when present.
   pollToken = text(data?.poll_token) ?? pollToken
   const intervalMs = Math.max(
@@ -234,7 +246,7 @@ export async function startGlmLogin(
       }
       let polled: unknown
       try {
-        polled = await requestJson(fetchFn, `${ZCODE_HOST}/api/v1/oauth/cli/poll/${flowId}`, {
+        polled = await requestJson(fetchFn, `${ZCODE_HOST}/api/v1/oauth/cli/poll/${encodeURIComponent(flowId)}`, {
           headers: { authorization: `Bearer ${pollToken}` },
           signal: controller.signal,
         }, 'login poll')
@@ -342,6 +354,7 @@ export async function mintKey(
     return await provisionKey(spec.bizHost, spec.secretRequired, spec.scheme === 'bearer'
       ? `Bearer ${businessToken}` : businessToken, fetchFn, signal)
   } catch (error) {
+    signal.throwIfAborted()
     if (station !== 'bigmodel' || !(error instanceof ZcodeError) || error.status !== 401) throw error
     return provisionKey(spec.bizHost, spec.secretRequired, `Bearer ${businessToken}`, fetchFn, signal)
   }
@@ -397,17 +410,9 @@ async function provisionKey(
   const keyId = text(apiKey)
   if (keyId === undefined) throw failure('ZCode did not return a coding-plan API key')
 
-  let secret: string | undefined
-  try {
-    const copied = record(okEnvelope(
-      await biz(`${keysPath}/copy/${encodeURIComponent(keyId)}`),
-      'key copy',
-    ))
-    secret = text(copied?.secretKey)
-  } catch (error) {
-    // bigmodel tolerates a missing secret; zai needs it for signing.
-    if (secretRequired) throw error
-  }
+  const copied = await biz(`${keysPath}/copy/${encodeURIComponent(keyId)}`)
+  signal.throwIfAborted()
+  const secret = copied === undefined ? undefined : text(record(okEnvelope(copied, 'key copy'))?.secretKey)
   if (secretRequired && secret === undefined) {
     throw failure('ZCode did not return the key secret required by the z.ai station')
   }

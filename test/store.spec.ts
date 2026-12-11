@@ -99,6 +99,15 @@ test('updateAccountSession only writes while the account still matches', async (
   assert.equal(await getAccountSession('codex', CODEX.accountId, path), undefined)
 })
 
+test('updateAccountSession ignores inherited properties and preserves real account rows', async () => {
+  const path = storePath()
+  await saveAccountSession('codex', CODEX.accountId, CODEX, path)
+  assert.equal(await updateAccountSession('codex', 'toString', () => {
+    assert.fail('an inherited property is not an account')
+  }, path), false)
+  assert.deepEqual(await getAccountSession('codex', CODEX.accountId, path), CODEX)
+})
+
 test('Codex legacy migration preserves default, references, refresh and workspace siblings', async () => {
   const path = storePath()
   const alice = codexUser('alice')

@@ -383,23 +383,26 @@ function readUsageProvider(payload: unknown): TrackedProvider {
   return provider
 }
 
-/** Validate the `accountUsage` payload's shape; the kind and scope are checked against the account's report later. */
+/** Validate the `accountUsage` payload before checking it against the account's windows. */
 function readAccountUsage(payload: unknown): AccountUsagePayload {
   const provider = readUsageProvider(payload)
   const record = payload as Record<string, unknown>
-  const { account, kind, scope, at } = record
+  const { account, kind, scope, label, at } = record
   if (account !== undefined && (typeof account !== 'string' || account.length === 0)) throw new BadRequest('payload.account must be a non-empty string when present')
   if (kind !== undefined && (typeof kind !== 'string' || !USAGE_QUERY_KINDS.includes(kind))) {
     throw new BadRequest(`payload.kind must be one of ${USAGE_QUERY_KINDS.join(', ')} when present`)
   }
   if (scope !== undefined && (typeof scope !== 'string' || scope.length === 0)) throw new BadRequest('payload.scope must be a non-empty string when present')
   if (scope !== undefined && kind === undefined) throw new BadRequest('payload.scope needs payload.kind')
+  if (label !== undefined && (typeof label !== 'string' || label.length === 0)) throw new BadRequest('payload.label must be a non-empty string when present')
+  if (label !== undefined && kind === undefined) throw new BadRequest('payload.label needs payload.kind')
   if (at !== undefined && (typeof at !== 'number' || !Number.isFinite(at))) throw new BadRequest('payload.at must be a finite number when present')
   return {
     provider,
     ...account === undefined ? {} : { account: account as string },
     ...kind === undefined ? {} : { kind: kind as NonNullable<AccountUsagePayload['kind']> },
     ...scope === undefined ? {} : { scope: scope as string },
+    ...label === undefined ? {} : { label: label as string },
     ...at === undefined ? {} : { at: at as number },
   }
 }

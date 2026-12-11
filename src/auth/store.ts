@@ -103,7 +103,7 @@ export interface KimiSession {
   refreshToken: string
   /** Epoch milliseconds at which the access token expires. */
   expiresAt: number
-  /** Kimi account identity, when the token response carried a claim. */
+  /** Kimi account identity from the token or account profile. */
   account?: string
 }
 
@@ -669,9 +669,8 @@ export async function updateAccountSession<K extends ProviderId>(
     const entry = store[provider] as ProviderAccounts<SessionOf<K>> | undefined
     if (entry === undefined) return false
     const key = resolveAccount(entry as ProviderAccounts<StoredSession>, account)
-    const current = entry.accounts[key]
-    if (current === undefined) return false
-    const next = mutate(current)
+    if (!Object.hasOwn(entry.accounts, key)) return false
+    const next = mutate(entry.accounts[key])
     if (next === undefined) return false
     assertSessionShape(provider, key, next as StoredSession)
     ;(store as Record<string, unknown>)[provider] = {

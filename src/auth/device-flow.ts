@@ -4,9 +4,8 @@
  * The user opens a verification URL and types a short code while the plugin
  * polls the token endpoint until the provider releases the tokens.
  *
- * The request shape is configurable per provider: GitHub speaks form-encoded
- * fields with no extra headers, while Kimi/Qwen send JSON bodies with device
- * headers. The management model (one attempt per provider,
+ * GitHub and Kimi use form-encoded requests. Kimi also sends device headers
+ * and omits the scope. The management model (one attempt per provider,
  * `isBusy`/`pending`/`cancel`) mirrors {@link OAuthFlowManager} so the auth
  * controller can treat both engines uniformly.
  *
@@ -15,6 +14,7 @@
  * the user's current authorization window.
  */
 import { proxiedFetch } from '../http.js'
+import { requireHttpsAuthorizeUrl } from './authorize-url.js'
 
 /** Default poll interval when the device-code response omits one. */
 const DEFAULT_INTERVAL_SEC = 5
@@ -52,7 +52,7 @@ export interface DeviceFlowSpec {
 /** The tokens a successful device grant released. */
 export interface DeviceTokenSet {
   accessToken: string
-  /** Present when the grant issued a refresh token (Kimi, Qwen). */
+  /** Present when the grant issued a refresh token (Kimi). */
   refreshToken?: string
   /** Access-token lifetime in seconds, when reported. */
   expiresIn?: number
@@ -216,6 +216,10 @@ export class DeviceFlowManager {
       || typeof wire.verification_uri !== 'string' || wire.verification_uri.length === 0) {
       throw new Error(`${provider} device-code response is missing device_code/user_code/verification_uri`)
     }
+    const verificationUri = requireHttpsAuthorizeUrl(wire.verification_uri)
+    const completeUri = typeof wire.verification_uri_complete === 'string' && wire.verification_uri_complete.length > 0
+      ? requireHttpsAuthorizeUrl(wire.verification_uri_complete)
+      : undefined
     const intervalSec = typeof wire.interval === 'number' && wire.interval > 0
       ? wire.interval
       : DEFAULT_INTERVAL_SEC
@@ -313,10 +317,7 @@ export class DeviceFlowManager {
     }
 
     const attempt: DeviceAttempt = {
-      verificationUrl: spec.preferCompleteUri === true && typeof wire.verification_uri_complete === 'string'
-        && wire.verification_uri_complete.length > 0
-        ? wire.verification_uri_complete
-        : wire.verification_uri,
+      verificationUrl: spec.preferCompleteUri === true ? completeUri ?? verificationUri : verificationUri,
       userCode: wire.user_code,
       waitToken: async () => (await tokensPromise).accessToken,
       waitTokens: () => tokensPromise,

@@ -101,8 +101,19 @@ export async function kimiDeviceFlow(): Promise<DeviceFlowSpec> {
 /** Display identity from the access token, when it is a JWT. */
 function accountOf(accessToken: string): string | undefined {
   const payload = decodeJwtPayload(accessToken)
-  const claim = payload?.email ?? payload?.preferred_username ?? payload?.name ?? payload?.sub
-  return typeof claim === 'string' && claim.length > 0 ? claim : undefined
+  return identityField(payload?.email) ?? identityField(payload?.sub) ?? identityField(payload?.preferred_username)
+}
+
+function identityField(value: unknown): string | undefined {
+  if (typeof value === 'number' && Number.isSafeInteger(value)) return String(value)
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined
+}
+
+function profileIdentity(value: unknown): string | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const profile = value as Record<string, unknown>
+  return identityField(profile.email) ?? identityField(profile.account_id) ?? identityField(profile.user_id)
+    ?? identityField(profile.accountId) ?? identityField(profile.userId) ?? identityField(profile.id)
 }
 
 /**
@@ -123,6 +134,31 @@ export function completeKimiLogin(tokens: DeviceTokenSet): KimiSession {
   }
 }
 
+/** Best-effort stable identity lookup for an access token without an identity claim. */
+export async function fetchKimiIdentity(
+  session: KimiSession,
+  fetchFn: typeof fetch = proxiedFetch,
+  signal: AbortSignal = AbortSignal.timeout(5000),
+): Promise<string | undefined> {
+  const headers = { accept: 'application/json', authorization: `Bearer ${session.accessToken}` }
+  for (const endpoint of ['me', 'usages']) {
+    if (signal.aborted) break
+    try {
+      const response = await fetchFn(`${KIMI_API_BASE}/${endpoint}`, { headers, redirect: 'error', signal })
+      if (!response.ok) {
+        void response.body?.cancel().catch(() => undefined)
+        continue
+      }
+      const body = await response.json() as { user?: unknown } | null
+      const account = profileIdentity(body?.user) ?? profileIdentity(body)
+      if (account !== undefined) return account
+    } catch {
+      // A missing profile is compatible with an opaque-token session.
+    }
+  }
+  return undefined
+}
+
 /** Token response of a refresh grant (same shape as the device grant). */
 interface KimiTokenWire {
   access_token?: string
@@ -140,6 +176,7 @@ export async function refreshKimi(
 ): Promise<KimiSession> {
   const response = await fetchFn(`${KIMI_OAUTH_HOST}/api/oauth/token`, {
     method: 'POST',
+    redirect: 'error',
     headers: {
       'accept': 'application/json',
       'content-type': 'application/x-www-form-urlencoded',
@@ -212,6 +249,7 @@ export async function fetchKimiModels(
   signal?: AbortSignal,
 ): Promise<KimiModel[]> {
   const response = await fetchFn(`${KIMI_API_BASE}/models`, {
+    redirect: 'error',
     headers: { accept: 'application/json', authorization: `Bearer ${session.accessToken}`, ...await kimiHeaders() },
     ...signal === undefined ? {} : { signal },
   })

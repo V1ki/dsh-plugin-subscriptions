@@ -6,6 +6,9 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { MessageId, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import { ToolCallId } from '../src/compat.js'
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
@@ -14,11 +17,14 @@ import { ChatSubscriptionAdapter, withAssistantReasoning } from '../src/provider
 import type {
   ChatSubscriptionDefinition,
   ChatSubscriptionDiscovered,
+  ChatSubscriptionAdapterOptions,
   ChatSubscriptionSession,
 } from '../src/providers/chat-subscription.js'
 import { AccountTokenManager } from '../src/providers/accounts.js'
 import type { AccountEntry } from '../src/auth/store.js'
 import type { TranslatableMessage } from '../src/translate/resolved.js'
+import { accountCatalogStore, catalogStore } from '../src/providers/catalog-store.js'
+import type { CatalogPersistence } from '../src/providers/common.js'
 
 const ENDPOINT = 'https://api.kimi.com/coding/v1/chat/completions'
 
@@ -72,11 +78,7 @@ function sse(...events: unknown[]): Response {
 
 function adapterFor(
   tokens: AccountTokenManager<ChatSubscriptionSession>,
-  overrides: {
-    definition?: ChatSubscriptionDefinition
-    fetchFn?: typeof fetch
-    onWarn?: (message: string) => void
-  } = {},
+  overrides: Partial<ChatSubscriptionAdapterOptions> = {},
 ): ChatSubscriptionAdapter {
   return new ChatSubscriptionAdapter({
     definition: overrides.definition ?? definition(),
@@ -87,8 +89,7 @@ function adapterFor(
     ],
     streamIdleTimeoutMs: 30_000,
     resolveAttachments: () => undefined,
-    ...overrides.fetchFn === undefined ? {} : { fetchFn: overrides.fetchFn },
-    ...overrides.onWarn === undefined ? {} : { onWarn: overrides.onWarn },
+    ...overrides,
   })
 }
 
@@ -163,6 +164,72 @@ test('chat subscription: discovery replaces the static catalog, failure falls ba
   })
   assert.deepEqual((await failing.listModels('kimi')).map(model => model.id), ['kimi-for-coding', 'k3'])
   assert.equal(warnings.length, 1)
+})
+
+test('chat subscription: restart restores both account catalogs and uses the discovered effort on the wire', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'chat-subscription-catalog-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, 'models.json')
+  const accountStores = { primary: catalogStore('kimi', path), secondary: accountCatalogStore('kimi', 'secondary', path) }
+  const saves: Promise<void>[] = []
+  function capture(store: CatalogPersistence): CatalogPersistence {
+    return { ...store, save: snapshot => {
+      const saved = store.save(snapshot)
+      saves.push(saved)
+      return saved
+    } }
+  }
+  const { tokens } = harness({ accounts: { primary: session('primary-token'), secondary: session('secondary-token') } })
+  let catalogChanges = 0
+  const first = adapterFor(tokens, {
+    definition: definition({ discover: async (_session, _fetch, _signal, account) => [{
+      id: `kimi-preview-${account}`, name: account, contextWindow: 1024, maxTokens: 512, inputModalities: ['text', 'image'],
+      efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }], defaultEffort: 'high',
+    }] }),
+    catalogStore: capture(accountStores.primary),
+    accountCatalogStore: () => capture(accountStores.secondary),
+    onCatalogChanged: () => { catalogChanges += 1 },
+  })
+  assert.deepEqual((await first.listOwnModels('kimi')).map(model => model.id), ['kimi-preview-primary', 'kimi-preview-secondary'])
+  assert.equal(catalogChanges, 2)
+  assert.equal(saves.length, 2)
+  await Promise.all(saves)
+
+  for (const store of Object.values(accountStores)) {
+    const saved = await store.load()
+    assert.ok(saved)
+    await store.save({ ...saved, at: 0 })
+  }
+  let discoveryCalls = 0
+  const bodies: Record<string, unknown>[] = []
+  const restarted = adapterFor(tokens, {
+    definition: definition({
+      discover: async () => { discoveryCalls += 1; throw new Error('discovery offline') },
+      discoveredReasoningBody: effort => ({ reasoning_effort: effort }),
+    }),
+    catalogStore: accountStores.primary,
+    accountCatalogStore: () => accountStores.secondary,
+    defaultEffortOf: model => model.endsWith('secondary') ? 'low' : undefined,
+    fetchFn: async (_input, init) => {
+      assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer secondary-token')
+      bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
+      return sse({ choices: [{ delta: { content: 'ok' } }] })
+    },
+  })
+  const resolved = await restarted.resolveModel('kimi', 'kimi-preview-secondary')
+  assert.equal(resolved.reasoning?.defaultEffort, 'low')
+  assert.deepEqual(resolved.reasoning?.efforts.map(effort => effort.id), ['low', 'high'])
+  assert.deepEqual(resolved.inputModalities, ['text', 'image'])
+  assert.equal(resolved.context?.contextWindow, 1024)
+  assert.equal(resolved.defaultMaxTokens, 512)
+  assert.equal((await restarted.resolveModel('kimi', 'kimi-preview-primary')).reasoning?.defaultEffort, 'high')
+  assert.equal(discoveryCalls, 0)
+  assert.deepEqual((await restarted.listOwnModels('kimi')).map(model => model.id), ['kimi-preview-primary', 'kimi-preview-secondary'])
+  assert.equal(discoveryCalls, 2)
+  for await (const _chunk of restarted.streamAccount({ ...STREAM_OPTIONS, model: 'kimi-preview-secondary' }, 'secondary')) {
+    // Drain the response so the request body can be checked below.
+  }
+  assert.equal(bodies[0]?.reasoning_effort, 'low')
 })
 
 test('chat subscription: stream posts the subscription endpoint with Bearer', async () => {

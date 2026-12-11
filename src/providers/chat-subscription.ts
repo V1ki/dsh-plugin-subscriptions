@@ -26,8 +26,8 @@ import { resolveImages } from '../translate/resolved.js'
 import type { TranslatableMessage } from '../translate/resolved.js'
 import { AccountTokenManager, DISCOVERY_TIMEOUT_MS, unionAccountCatalogs } from './accounts.js'
 import type { AccountAwareAdapter } from './accounts.js'
-import { idleWatchdog, httpLlmError, mapFetchFailure, mergeReasoning } from './common.js'
-import type { ModelEntry } from './common.js'
+import { discoverAcrossAccounts, idleWatchdog, httpLlmError, mapFetchFailure, mergeReasoning, ModelCatalogCache } from './common.js'
+import type { CatalogPersistence, DiscoveredModel, ModelEntry } from './common.js'
 import type { ProviderId } from '../auth/store.js'
 import {
   DEFAULT_RATE_LIMIT_WAIT,
@@ -52,6 +52,8 @@ export interface ChatSubscriptionDiscovered {
   contextWindow?: number
   maxTokens?: number
   inputModalities?: ('text' | 'image')[]
+  efforts?: readonly { id: string; name: string }[]
+  defaultEffort?: string
 }
 
 /** Selectable reasoning depth of one model and the request fields it maps to. */
@@ -77,6 +79,7 @@ export interface ChatSubscriptionDefinition {
     session: ChatSubscriptionSession,
     fetchFn: typeof fetch,
     signal: AbortSignal,
+    account: string,
   ) => Promise<ChatSubscriptionDiscovered[]>
   /**
    * Re-send an assistant turn's `reasoning_content` on tool rounds. GLM and
@@ -86,17 +89,21 @@ export interface ChatSubscriptionDefinition {
   /** Extra request headers (device identity), per session. */
   headers?: (session: ChatSubscriptionSession) => Promise<Record<string, string>> | Record<string, string>
   /**
-   * Selectable reasoning depth per model. A model absent from this hook has no
-   * adjustable thinking, and a request carrying an effort for it fails before
-   * the network call instead of silently ignoring the choice.
+   * Built-in reasoning metadata and wire fields for a known model.
    */
   reasoning?: (model: string) => ChatSubscriptionReasoning | undefined
+  /** Wire fields for an effort advertised by a model beyond the built-in catalog. */
+  discoveredReasoningBody?: ChatSubscriptionReasoning['body']
 }
 
 export interface ChatSubscriptionAdapterOptions {
   definition: ChatSubscriptionDefinition
   tokens: AccountTokenManager<ChatSubscriptionSession>
   models: readonly ModelEntry[]
+  discovery?: boolean
+  catalogStore?: CatalogPersistence
+  accountCatalogStore?: (account: string) => CatalogPersistence
+  onCatalogChanged?: () => void
   streamIdleTimeoutMs: number
   rateLimit?: RateLimitWait
   onWarn?: (message: string) => void
@@ -140,11 +147,8 @@ export function withAssistantReasoning(
   return result
 }
 
-/** A discovered catalog is reused for this long before a scheduled refresh replaces it. */
-const CATALOG_FRESH_MS = 5 * 60_000
-
 /** Map a discovered entry onto the harness model info. */
-function toModelInfo(provider: string, entry: ChatSubscriptionDiscovered): LlmModelInfo {
+function toModelInfo(provider: string, entry: DiscoveredModel): LlmModelInfo {
   return {
     provider,
     id: entry.id,
@@ -153,14 +157,28 @@ function toModelInfo(provider: string, entry: ChatSubscriptionDiscovered): LlmMo
   }
 }
 
+function reasoningMetadata(efforts: ChatSubscriptionReasoning['efforts'], defaultEffort?: string): DiscoveredModel['reasoning'] {
+  if (efforts.length === 0) return undefined
+  return {
+    efforts: efforts.map(effort => ({ id: ReasoningEffortId(effort.id), name: effort.name })),
+    ...defaultEffort !== undefined && efforts.some(effort => effort.id === defaultEffort)
+      ? { defaultEffort: ReasoningEffortId(defaultEffort) } : {},
+  }
+}
+
 export class ChatSubscriptionAdapter extends LlmAdapter implements AccountAwareAdapter {
-  /** Per-account discovery cache; stale entries are refetched by the hourly job. */
-  private readonly catalog = new Map<string, { models: ChatSubscriptionDiscovered[]; at: number }>()
+  private readonly catalog: ModelCatalogCache
+  private catalogOwner: string | undefined
+  private readonly accountCatalogs = new Map<string, ModelCatalogCache>()
+  private readonly invalidatedAccounts = new Set<string>()
+  private readonly discover: ChatSubscriptionDefinition['discover']
   private readonly fetchFn: typeof fetch
 
   constructor(private readonly options: ChatSubscriptionAdapterOptions) {
     super()
     this.fetchFn = options.fetchFn ?? proxiedFetch
+    this.discover = options.discovery === false ? undefined : options.definition.discover
+    this.catalog = new ModelCatalogCache(options.catalogStore, undefined, options.onCatalogChanged)
   }
 
   override providerInfo(provider: string): LlmProviderInfo {
@@ -191,7 +209,40 @@ export class ChatSubscriptionAdapter extends LlmAdapter implements AccountAwareA
     }))
   }
 
-  /** One account's catalog, live discovery first, static entries as fallback. */
+  private async catalogFor(account: string): Promise<ModelCatalogCache> {
+    const defaultAccount = await this.options.tokens.defaultAccount()
+    if (account === defaultAccount) {
+      const invalidated = this.invalidatedAccounts.delete(account)
+      if ((this.catalogOwner !== undefined && this.catalogOwner !== account) || invalidated) {
+        this.catalog.invalidate()
+      }
+      this.catalogOwner = account
+      return this.catalog
+    }
+    let cache = this.accountCatalogs.get(account)
+    if (cache === undefined) {
+      cache = new ModelCatalogCache(this.options.accountCatalogStore?.(account), undefined, this.options.onCatalogChanged)
+      if (this.invalidatedAccounts.delete(account)) cache.invalidate()
+      this.accountCatalogs.set(account, cache)
+    }
+    return cache
+  }
+
+  private async fetchCatalog(account: string, signal = AbortSignal.timeout(DISCOVERY_TIMEOUT_MS)): Promise<DiscoveredModel[]> {
+    const session = await this.options.tokens.session(account)
+    const entries = await this.discover!(session, this.fetchFn, signal, account)
+    if (entries.length === 0) throw new Error('No models reported for this account')
+    return entries.map(({ maxTokens, efforts, defaultEffort, ...entry }) => {
+      const reasoning = efforts === undefined ? undefined : reasoningMetadata(efforts, defaultEffort)
+      return {
+        ...entry,
+        ...maxTokens === undefined ? {} : { maxOutputTokens: maxTokens },
+        ...reasoning === undefined ? {} : { reasoning },
+      }
+    })
+  }
+
+  /** One account's live catalog, with last-known and built-in fallbacks. */
   private async ownCatalog(
     provider: string,
     account: string,
@@ -199,30 +250,18 @@ export class ChatSubscriptionAdapter extends LlmAdapter implements AccountAwareA
     preferCached = false,
   ): Promise<LlmModelInfo[]> {
     if (!await this.options.tokens.hasSession(account)) return []
-    const discover = this.options.definition.discover
-    if (discover === undefined) return this.staticModels(provider)
-    const cached = this.catalog.get(account)
-    if (cached !== undefined) {
-      const fresh = Date.now() - cached.at < CATALOG_FRESH_MS
-      // Menu reads never increase network frequency; the startup/hourly job
-      // calls without preferCached and gets fresh data once the TTL lapses.
-      if (fresh || preferCached) return cached.models.map(entry => toModelInfo(provider, entry))
-    }
+    if (this.discover === undefined) return this.staticModels(provider)
+    const catalog = await this.catalogFor(account)
     try {
-      const session = await this.options.tokens.session(account)
-      const discovered = await discover(
-        session,
-        this.fetchFn,
-        signal ?? AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
-      )
-      if (discovered.length > 0) {
-        this.catalog.set(account, { models: discovered, at: Date.now() })
-        return discovered.map(entry => toModelInfo(provider, entry))
-      }
+      const models = await catalog.get(() => this.fetchCatalog(account, signal), preferCached)
+      return models.map(entry => toModelInfo(provider, entry))
     } catch (error) {
+      signal?.throwIfAborted()
+      const known = catalog.lastKnown()
+      if (known !== undefined) return known.map(entry => toModelInfo(provider, entry))
       this.options.onWarn?.(`${this.options.definition.name} model discovery failed; using the built-in catalog (${String(error)})`)
+      return this.staticModels(provider)
     }
-    return this.staticModels(provider)
   }
 
   override async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
@@ -241,7 +280,7 @@ export class ChatSubscriptionAdapter extends LlmAdapter implements AccountAwareA
     preferCached = false,
   ): Promise<readonly LlmModelInfo[]> {
     this.checkRoute(provider)
-    if (account !== undefined) return this.ownCatalog(provider, account, signal, preferCached)
+    if (account !== undefined) return this.ownCatalog(provider, await this.options.tokens.resolveAccount(account), signal, preferCached)
     const accounts = (await this.options.tokens.list()).map(entry => entry.key)
     if (accounts.length === 0) return []
     return unionAccountCatalogs(
@@ -251,57 +290,72 @@ export class ChatSubscriptionAdapter extends LlmAdapter implements AccountAwareA
     )
   }
 
-  lastKnownOwnModels(provider: string, account: string): Promise<readonly LlmModelInfo[] | undefined> {
-    const cached = this.catalog.get(account)
-    return Promise.resolve(cached?.models.map(entry => toModelInfo(provider, entry)))
+  async lastKnownOwnModels(provider: string, account: string): Promise<readonly LlmModelInfo[] | undefined> {
+    if (this.discover === undefined || !await this.options.tokens.hasSession(account)) return undefined
+    const catalog = await this.catalogFor(account)
+    return (await catalog.restoreLastKnown())?.map(entry => toModelInfo(provider, entry))
   }
 
   clearAccountCatalog(account?: string): void {
-    if (account === undefined) this.catalog.clear()
-    else this.catalog.delete(account)
+    if (this.discover === undefined) return
+    if (account === undefined) {
+      this.catalog.invalidate()
+      this.catalogOwner = undefined
+      for (const cache of this.accountCatalogs.values()) cache.invalidate()
+      this.accountCatalogs.clear()
+    } else {
+      this.invalidatedAccounts.add(account)
+      if (this.catalogOwner === account) this.catalog.invalidate()
+      this.accountCatalogs.get(account)?.invalidate()
+      this.accountCatalogs.delete(account)
+    }
   }
 
-  private staticEntry(model: string): ChatSubscriptionDiscovered | undefined {
+  private staticEntry(model: string): DiscoveredModel | undefined {
     const entry = this.options.models.find(candidate => candidate.id === model)
     return entry === undefined ? undefined : {
       id: entry.id,
       name: entry.name ?? entry.id,
       ...entry.contextWindow === undefined ? {} : { contextWindow: entry.contextWindow },
-      ...entry.maxTokens === undefined ? {} : { maxTokens: entry.maxTokens },
+      ...entry.maxTokens === undefined ? {} : { maxOutputTokens: entry.maxTokens },
       ...entry.inputModalities === undefined ? {} : { inputModalities: entry.inputModalities },
     }
   }
 
   async resolveOwnModel(provider: string, model: string, account?: string): Promise<LlmResolvedModelInfo> {
     this.checkRoute(provider)
-    const cached = account === undefined
-      ? [...this.catalog.values()].flatMap(entry => entry.models).find(entry => entry.id === model)
-      : this.catalog.get(account)?.models.find(entry => entry.id === model)
-    const found: ChatSubscriptionDiscovered | undefined = cached ?? this.staticEntry(model)
+    const accounts = this.discover === undefined ? [] : account !== undefined
+      ? [await this.options.tokens.resolveAccount(account)]
+      : (await this.options.tokens.list()).map(entry => entry.key)
+    const knownModel = await discoverAcrossAccounts(accounts, async key => {
+      if (!await this.options.tokens.hasSession(key)) return undefined
+      const catalog = await this.catalogFor(key)
+      return (await catalog.restoreLastKnown())?.find(entry => entry.id === model)
+    })
+    const found = knownModel ?? this.staticEntry(model) ?? await discoverAcrossAccounts(accounts, async key => {
+      const catalog = await this.catalogFor(key)
+      const models = await catalog.resolve(() => this.fetchCatalog(key))
+      return models?.find(entry => entry.id === model)
+    })
     if (found === undefined) {
       throw failure(`${this.options.definition.name} has no model "${model}"; configure a supported model in this route catalog`, 'MODEL_UNSUPPORTED')
     }
-    const reasoning = this.reasoningOf(model)
+    const reasoning = this.reasoningOf(model, found.reasoning)
     return {
       provider,
       id: model,
       name: found.name ?? model,
       inputModalities: found.inputModalities ?? ['text'],
       ...found.contextWindow === undefined ? {} : { context: { contextWindow: found.contextWindow } },
-      ...found.maxTokens === undefined ? {} : { defaultMaxTokens: found.maxTokens },
+      ...found.maxOutputTokens === undefined ? {} : { defaultMaxTokens: found.maxOutputTokens },
       ...reasoning === undefined ? {} : { reasoning },
     }
   }
 
   /** Advertised efforts plus the user's configured default, when either exists. */
-  private reasoningOf(model: string): LlmResolvedModelInfo['reasoning'] | undefined {
+  private reasoningOf(model: string, discovered?: DiscoveredModel['reasoning']): LlmResolvedModelInfo['reasoning'] | undefined {
     const config = this.options.definition.reasoning?.(model)
-    if (config === undefined) return undefined
-    const base = {
-      efforts: config.efforts.map(effort => ({ id: ReasoningEffortId(effort.id), name: effort.name })),
-      ...config.defaultEffort === undefined
-        ? {} : { defaultEffort: ReasoningEffortId(config.defaultEffort) },
-    }
+    const base = discovered ?? (config === undefined ? undefined : reasoningMetadata(config.efforts, config.defaultEffort))
     return mergeReasoning(this.options.defaultEffortOf?.(model), base) as LlmResolvedModelInfo['reasoning']
   }
 
@@ -320,6 +374,7 @@ export class ChatSubscriptionAdapter extends LlmAdapter implements AccountAwareA
   private async *streamCore(options: GenerateOptions, account?: string): AsyncIterable<StreamChunk> {
     this.checkRoute(options.provider)
     const definition = this.options.definition
+    account ??= await this.options.tokens.defaultAccount()
     const resolved = await this.resolveOwnModel(options.provider, options.model, account)
     const signal = options.signal
     const watchdog = idleWatchdog(signal, this.options.streamIdleTimeoutMs)
@@ -330,17 +385,17 @@ export class ChatSubscriptionAdapter extends LlmAdapter implements AccountAwareA
       // The harness normally passes the selected effort; when it does not,
       // the model's advertised default (including a user-configured default
       // from the model editor) is applied here so the choice is not lost.
-      const selectedEffort = options.reasoningEffort ?? this.reasoningOf(options.model)?.defaultEffort
+      const selectedEffort = options.reasoningEffort ?? resolved.reasoning?.defaultEffort
       let effortBody: Record<string, unknown> = {}
       if (selectedEffort !== undefined) {
-        const config = definition.reasoning?.(options.model)
-        if (config === undefined || !config.efforts.some(entry => entry.id === selectedEffort)) {
+        const effortFields = definition.reasoning?.(options.model)?.body ?? definition.discoveredReasoningBody
+        if (effortFields === undefined || !resolved.reasoning?.efforts.some(entry => entry.id === selectedEffort)) {
           throw failure(
             `${definition.label} model ${options.model} does not support reasoning effort ${String(selectedEffort)}`,
             'UNSUPPORTED_REASONING_EFFORT',
           )
         }
-        effortBody = config.body(selectedEffort)
+        effortBody = effortFields(selectedEffort)
       }
       const body: Record<string, unknown> = {
         model: options.model,

@@ -90,12 +90,12 @@ function ratioWindow(
   pool: KimiRatioPool | undefined,
   kind: UsageWindow['kind'],
   durationMs: number,
-  scope?: string,
+  label?: string,
 ): UsageWindow[] {
   const usedPercent = ratioPercent(pool?.used_ratio)
   if (usedPercent === undefined) return []
   const resetsAt = instant(pool?.reset_time)
-  return [{ kind, usedPercent, durationMs, ...scope === undefined ? {} : { scope }, ...resetsAt === undefined ? {} : { resetsAt } }]
+  return [{ kind, usedPercent, durationMs, ...label === undefined ? {} : { label }, ...resetsAt === undefined ? {} : { resetsAt } }]
 }
 
 /** Extra Usage wallet → a currency balance, when the wallet is active. */
@@ -107,11 +107,10 @@ function walletBalance(wallet: KimiUsagesWire['boosterWallet']): ProviderUsage['
   // The wallet reports fixed point ×1e6; below one cent rounds up, matching
   // the official client.
   const amount = fixed / 1_000_000
-  const cents = Math.round(amount * 100)
   return {
     hasCredits: true,
     unlimited: false,
-    balance: (cents > 0 && cents < 1 ? 0.01 : amount).toFixed(2),
+    balance: (amount > 0 && amount < 0.01 ? 0.01 : amount).toFixed(2),
     unit: 'currency',
     ...wallet.monthlyChargeLimit?.currency === undefined
       ? {} : { currency: wallet.monthlyChargeLimit.currency },
@@ -132,7 +131,7 @@ export async function fetchKimiUsage(
 ): Promise<ProviderUsage> {
   const headers = { 'authorization': `Bearer ${session.accessToken}`, 'accept': 'application/json' }
   const response = await fetchFn(`${KIMI_API_BASE}/usages`, {
-    headers, ...signal === undefined ? {} : { signal },
+    headers, redirect: 'error', ...signal === undefined ? {} : { signal },
   })
   if (!response.ok) throw new Error(`Kimi Code usage query failed (HTTP ${String(response.status)})`)
   const wire = await response.json() as KimiUsagesWire
@@ -141,8 +140,8 @@ export async function fetchKimiUsage(
   const fiveHour = ratioWindow(wire.usages?.limit_5h, 'session', 5 * 60 * 60_000)
   windows.push(...fiveHour)
   windows.push(...ratioWindow(wire.usages?.limit_7d, 'weekly', 7 * 24 * 60 * 60_000))
-  windows.push(...ratioWindow(wire.usages?.limit_month_total, 'other', 30 * 24 * 60 * 60_000, 'Monthly'))
-  // The code share is a breakdown of the shared monthly pool, not another cap.
+  windows.push(...ratioWindow(wire.usages?.limit_month_total, 'other', 30 * 24 * 60 * 60_000))
+  // The code share is reported separately and applies to the same models.
   windows.push(...ratioWindow(wire.usages?.limit_month_code, 'other', 30 * 24 * 60 * 60_000, 'Code'))
   if (windows.length === 0) {
     // Legacy plans report absolute counts instead of ratio pools.
@@ -178,7 +177,7 @@ export async function fetchKimiUsage(
     ? wire.user.membership.level : undefined
   try {
     const meResponse = await fetchFn(`${KIMI_API_BASE}/me`, {
-      headers, ...signal === undefined ? {} : { signal },
+      headers, redirect: 'error', ...signal === undefined ? {} : { signal },
     })
     if (meResponse.ok) {
       const me = await meResponse.json() as KimiMeWire

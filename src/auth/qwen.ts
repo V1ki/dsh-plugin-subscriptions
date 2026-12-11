@@ -10,9 +10,8 @@
  * - `sk-sp-` Token Plan → `token-plan.maas.qianwenaiapi.com`
  * - `sk-ws-` / `sk-` pay-as-you-go → `maas.qianwenaiapi.com`
  *
- * The OpenAI-compatible endpoint has no `GET /models`; the catalog is static.
- * Quota is not readable with an inference key (the platform exposes it only to
- * a logged-in console session), so usage stays unsupported here.
+ * The inference endpoint has no `GET /models`. A linked console login can read
+ * the platform catalog and quota, and the built-in catalog covers key-only accounts.
  */
 import { createHash } from 'node:crypto'
 import { arch, platform } from 'node:os'

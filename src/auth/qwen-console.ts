@@ -13,6 +13,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { platform, arch } from 'node:os'
 import { proxiedFetch } from '../http.js'
+import { requireHttpsAuthorizeUrl } from './authorize-url.js'
 
 const DEVICE_HOST = 'https://t.qianwenai.com'
 const CLI_GATEWAY = 'https://cli.qianwenai.com/data/v2/api.json'
@@ -29,6 +30,7 @@ const CORNERSTONE = {
 const USER_AGENT = `qianwen-cli/1.10.0 (${platform()}; ${arch()})`
 const REQUEST_TIMEOUT_MS = 30_000
 const MIN_POLL_MS = 2000
+const POLL_TRANSPORT_ATTEMPTS = 5
 
 /** Stored console credentials (quota reads only). */
 export interface QwenConsoleCredentials {
@@ -53,8 +55,20 @@ export interface QwenConsoleAttempt {
 /** Injectable transport for tests. */
 export interface QwenConsoleOptions {
   fetchFn?: typeof fetch
+  signal?: AbortSignal
   /** Test seam: poll cadence floor. */
   minPollMs?: number
+}
+
+export class QwenConsoleError extends Error {
+  constructor(message: string, readonly status?: number) {
+    super(message)
+    this.name = 'QwenConsoleError'
+  }
+
+  get unauthorized(): boolean {
+    return this.status === 401 || this.status === 403
+  }
 }
 
 interface ConsoleEnvelope {
@@ -106,6 +120,14 @@ function text(value: unknown): string | undefined {
   return undefined
 }
 
+function authStatus(value: unknown): 401 | 403 | undefined {
+  const code = text(value)
+  if (code === '403' || (code !== undefined && /forbidden/i.test(code))) return 403
+  if (code === '401' || (code !== undefined
+    && /unauthori[sz]ed|login[_. -]?required|token[_. -]?(?:expired|invalid)|(?:expired|invalid)[_. -]?(?:access[_. -]?)?token/i.test(code))) return 401
+  return undefined
+}
+
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) {
@@ -145,13 +167,13 @@ async function postJson(
     ...init.body === undefined ? {} : { body: JSON.stringify(init.body) },
   })
   if (response.redirected || (response.status >= 300 && response.status < 400)) {
-    throw new Error('Qwen console login redirects are not followed')
+    throw new QwenConsoleError('Qwen console login redirects are not followed', response.status)
   }
-  const body = await response.json().catch(() => undefined) as unknown
   if (!response.ok) {
-    throw new Error(`Qwen ${what} failed (HTTP ${String(response.status)})`)
+    void response.body?.cancel().catch(() => undefined)
+    throw new QwenConsoleError(`Qwen ${what} failed (HTTP ${String(response.status)})`, response.status)
   }
-  return record(body) ?? {}
+  return record(await response.json()) ?? {}
 }
 
 /** Start the PKCE device login the official CLI performs. */
@@ -166,13 +188,15 @@ export async function startQwenConsoleLogin(options: QwenConsoleOptions = {}): P
   authorize.searchParams.set('client_id', clientId)
   authorize.searchParams.set('code_challenge', challenge)
   authorize.searchParams.set('code_challenge_method', 'S256')
-  const start = await postJson(fetchFn, authorize.toString(), { signal: controller.signal }, 'console login start')
+  const start = await postJson(fetchFn, authorize.toString(), { signal: options.signal ?? controller.signal }, 'console login start')
+  options.signal?.throwIfAborted()
   const device = (start.Data ?? {}) as ConsoleEnvelope['Data']
   const token = text(device?.Token)
-  const authorizeUrl = text(device?.VerificationUrl)
-  if (token === undefined || authorizeUrl === undefined) {
+  const rawAuthorizeUrl = text(device?.VerificationUrl)
+  if (token === undefined || rawAuthorizeUrl === undefined) {
     throw new Error('Qwen console login start returned no device token or verification URL')
   }
+  const authorizeUrl = requireHttpsAuthorizeUrl(rawAuthorizeUrl)
   const intervalMs = Math.max(options.minPollMs ?? MIN_POLL_MS, (numeric(device?.Interval) ?? 2) * 1000)
   const expiresAt = Date.now() + Math.max(30, numeric(device?.ExpiresIn) ?? 300) * 1000
 
@@ -198,13 +222,23 @@ export async function startQwenConsoleLogin(options: QwenConsoleOptions = {}): P
 
   const poll = async (): Promise<void> => {
     let interval = intervalMs
+    let transportFailures = 0
     while (true) {
       await sleep(interval, controller.signal)
       if (Date.now() >= expiresAt) {
         settle(new Error('Qwen console login timed out before authorization completed'))
         return
       }
-      const result = await postJson(fetchFn, pollUrl.toString(), { signal: controller.signal }, 'console login poll')
+      let result: Record<string, unknown>
+      try {
+        result = await postJson(fetchFn, pollUrl.toString(), { signal: controller.signal }, 'console login poll')
+      } catch (error) {
+        if (controller.signal.aborted || error instanceof QwenConsoleError) throw error
+        transportFailures += 1
+        if (transportFailures >= POLL_TRANSPORT_ATTEMPTS) throw error
+        continue
+      }
+      transportFailures = 0
       const data = (result.Data ?? {}) as ConsoleEnvelope['Data']
       const status = text(data?.Status)
       if (status === 'authorization_pending') continue
@@ -314,39 +348,53 @@ export async function listQwenConsoleModels(
   credentials: QwenConsoleCredentials,
   fetchFn: typeof fetch = proxiedFetch,
   signal: AbortSignal = new AbortController().signal,
+  onTokenRefreshed?: (token: string) => Promise<void>,
 ): Promise<string[]> {
-  const token = credentials.cliAccessToken
-    ?? await exchangeQwenCliToken(credentials.accessToken, fetchFn, signal)
-  const body = await postJson(fetchFn, CLI_GATEWAY, {
-    headers: { authorization: `Bearer ${token}` },
-    body: {
-      product: 'AliyunDeliveryService',
-      action: 'ListModelSeries',
-      version: '2026-02-10',
-      region: REGION,
-      params: { Language: 'zh' },
-    },
-    signal,
-  }, 'console model list')
-  if (text(body.code) !== '200') {
-    throw new Error('Qwen console model list was rejected; log in again')
+  const list = async (token: string): Promise<string[]> => {
+    const body = await postJson(fetchFn, CLI_GATEWAY, {
+      headers: { authorization: `Bearer ${token}` },
+      body: {
+        product: 'AliyunDeliveryService',
+        action: 'ListModelSeries',
+        version: '2026-02-10',
+        region: REGION,
+        params: { Language: 'zh' },
+      },
+      signal,
+    }, 'console model list')
+    if (text(body.code) !== '200') {
+      throw new QwenConsoleError('Qwen console model list was rejected; log in again')
+    }
+    const found = new Set<string>()
+    collectModelIds(body.data, found)
+    return [...found]
   }
-  const found = new Set<string>()
-  collectModelIds(body.data, found)
-  return [...found]
+  if (credentials.cliAccessToken !== undefined) {
+    try {
+      return await list(credentials.cliAccessToken)
+    } catch {
+      signal.throwIfAborted()
+    }
+  }
+  const token = await exchangeQwenCliToken(credentials.accessToken, fetchFn, signal)
+  if (token !== credentials.cliAccessToken) await onTokenRefreshed?.(token)
+  return list(token)
 }
 
 /** Unwrap the console gateway's nested envelope to the business payload. */
 function unwrapGateway(body: Record<string, unknown>): Record<string, unknown> {
   const layer1 = record(body.data)
-  if (text(layer1?.errorCode) !== undefined) {
-    throw new Error(`Qwen console login is required (${String(layer1?.errorCode)})`)
-  }
   const layer2 = record(layer1?.DataV2)
   const layer3 = record(layer2?.data)
   const layer4 = record(layer3?.data)
   const payload = layer4 ?? layer3 ?? layer2 ?? layer1 ?? {}
-  if (payload.success === false) throw new Error(text(payload.errorCode) ?? 'Qwen console request failed')
+  for (const layer of [layer1, layer2, layer3, layer4]) {
+    const code = text(layer?.errorCode)
+    if (layer?.success === false || code !== undefined) {
+      const status = authStatus(layer?.httpStatus) ?? authStatus(code) ?? authStatus(layer?.code)
+      throw new QwenConsoleError(code ?? 'Qwen console request failed', status)
+    }
+  }
   return payload
 }
 
@@ -383,11 +431,15 @@ export async function qwenConsoleApi(
     },
     body: new URLSearchParams({ params, region: REGION }).toString(),
   })
-  if (!response.ok) throw new Error(`Qwen console request failed (HTTP ${String(response.status)})`)
-  const body = await response.json().catch(() => undefined) as unknown
-  const envelope = record(body)
-  if (envelope === undefined || text(envelope.code) !== '200') {
-    throw new Error('Qwen console request was rejected; log in again')
+  if (!response.ok) {
+    void response.body?.cancel().catch(() => undefined)
+    throw new QwenConsoleError(`Qwen console request failed (HTTP ${String(response.status)})`, response.status)
+  }
+  const envelope = record(await response.json())
+  if (envelope === undefined) throw new Error('Qwen console returned an invalid response')
+  const code = text(envelope.code)
+  if (code !== '200') {
+    throw new QwenConsoleError('Qwen console request was rejected', authStatus(code))
   }
   return unwrapGateway(envelope)
 }

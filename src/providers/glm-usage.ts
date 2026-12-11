@@ -73,6 +73,7 @@ async function glmJson(
 ): Promise<Record<string, unknown>> {
   const attempt = async (authorization: string): Promise<{ response: Response; body: Envelope | undefined }> => {
     const response = await fetchFn(url, {
+      redirect: 'error',
       headers: { 'authorization': authorization, 'accept': 'application/json' },
       ...signal === undefined ? {} : { signal },
     })

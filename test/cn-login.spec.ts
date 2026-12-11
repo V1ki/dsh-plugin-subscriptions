@@ -5,7 +5,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -13,9 +13,11 @@ import { LlmRuntime } from '@deepseek-ai/dsh-llm'
 import * as plugin from '../src/index.js'
 import { glmReasoning, kimiReasoning, qwenReasoning } from '../src/index.js'
 import './keep-alive.js'
-import { DeviceFlowManager } from '../src/auth/device-flow.js'
+import { DeviceFlowManager, type DeviceAttempt } from '../src/auth/device-flow.js'
+import { OAuthFlowManager } from '../src/auth/oauth-flow.js'
 import {
   completeKimiLogin,
+  fetchKimiModels,
   isKimiPermanentRefreshError,
   KIMI_API_BASE,
   kimiDeviceFlow,
@@ -30,7 +32,7 @@ import {
   refreshQwen,
 } from '../src/auth/qwen.js'
 import { isGlmPermanentRefreshError, mintKey, refreshGlm, startGlmLogin } from '../src/auth/zcode.js'
-import { accountKeyOf } from '../src/auth/store.js'
+import { accountKeyOf, listAccounts, saveAccountSession } from '../src/auth/store.js'
 import type { GlmSession, KimiSession, QwenSession } from '../src/auth/store.js'
 
 /** A fetch stub replaying one response queue per URL and recording calls. */
@@ -48,6 +50,7 @@ function stubFetch(script: Record<string, unknown[]>): {
       return Promise.reject(new Error(`unexpected fetch to ${url}`))
     }
     const payload = queue.shift()
+    if (payload instanceof Error) return Promise.reject(payload)
     if (payload instanceof Response) return Promise.resolve(payload)
     const record = payload as { status?: number; body?: unknown }
     return Promise.resolve(new Response(JSON.stringify(record.body ?? {}), { status: record.status ?? 200 }))
@@ -121,6 +124,7 @@ test('kimi: refresh posts the rotating grant and keeps the account', async () =>
   })
   const next = await refreshKimi({ accessToken: 'at-1', refreshToken: 'rt-1', expiresAt: 1, account: 'a@b.c' }, fetchFn)
   assert.deepEqual({ at: next.accessToken, rt: next.refreshToken, account: next.account }, { at: 'at-2', rt: 'rt-2', account: 'a@b.c' })
+  assert.equal(calls[0]?.init?.redirect, 'error')
   const body = new URLSearchParams(String(calls[0]?.init?.body))
   assert.equal(body.get('grant_type'), 'refresh_token')
   assert.equal(body.get('refresh_token'), 'rt-1')
@@ -365,6 +369,191 @@ test('glm: refresh re-mints the plan key from the stored business token', async 
 
 test('kimi: the inference base stays the subscription endpoint', () => {
   assert.equal(KIMI_API_BASE, 'https://api.kimi.com/coding/v1')
+})
+
+test('kimi: catalog reads forbid redirects and preserve advertised efforts', async () => {
+  const { fetchFn, calls } = stubFetch({
+    [`${KIMI_API_BASE}/models`]: [{ body: { data: [{
+      id: 'future-model', reasoning: { effort: { valid: ['low', 'high'], default: 'high' } },
+    }] } }],
+  })
+  const [model] = await fetchKimiModels({ accessToken: 'at', refreshToken: 'rt', expiresAt: 1 }, fetchFn)
+  assert.equal(calls[0]?.init?.redirect, 'error')
+  assert.deepEqual(model?.efforts?.map(effort => effort.id), ['low', 'high'])
+  assert.equal(model?.defaultEffort, 'high')
+})
+
+test('kimi: opaque grants reuse a proven legacy identity and keep distinct unknown accounts', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'kimi-identity-'))
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  t.after(async () => {
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    await rm(home, { recursive: true, force: true })
+  })
+  const expiresAt = Date.now() + 3600_000
+  await saveAccountSession('kimi', 'legacy-key', {
+    accessToken: 'legacy-token', refreshToken: 'legacy-refresh', expiresAt, account: 'alice@example.com',
+  })
+  let loginToken = 'alice-token'
+  class KimiDevice extends DeviceFlowManager {
+    override async start(): Promise<DeviceAttempt> {
+      const accessToken = loginToken
+      return {
+        verificationUrl: 'https://kimi.com/device', userCode: 'test-code',
+        waitToken: async () => accessToken,
+        waitTokens: async () => ({ accessToken, refreshToken: `${accessToken}-refresh` }),
+        cancel() {},
+      }
+    }
+  }
+  const calls: string[] = []
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.equal(init.redirect, 'error')
+    calls.push(url)
+    const auth = new Headers(init.headers).get('authorization')
+    return Response.json(auth === 'Bearer alice-token' && url.endsWith('/usages')
+      ? { user: { email: 'alice@example.com' } } : {})
+  })
+  const authChanges: (string | undefined)[] = []
+  const controller = new plugin.SubscriptionsAuthController(
+    new OAuthFlowManager(), new KimiDevice(), (_provider, key) => authChanges.push(key), () => undefined,
+  )
+  await controller.login('kimi')
+  await controller.settled('kimi')
+  assert.deepEqual(authChanges, ['legacy-key'])
+  assert.deepEqual(calls, [`${KIMI_API_BASE}/me`, `${KIMI_API_BASE}/usages`])
+  for (const token of ['unknown-one', 'unknown-two', 'unknown-two']) {
+    loginToken = token
+    await controller.login('kimi')
+    await controller.settled('kimi')
+  }
+  const accounts = await listAccounts('kimi')
+  assert.equal(accounts.length, 3)
+  assert.deepEqual(accounts.map(entry => entry.session.accessToken).sort(), ['alice-token', 'unknown-one', 'unknown-two'])
+  assert.equal(authChanges[2], authChanges[3])
+  assert.notEqual(authChanges[1], authChanges[2])
+})
+
+test('GLM account status distinguishes stations for the same email', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'glm-stations-'))
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  t.after(async () => {
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    await rm(home, { recursive: true, force: true })
+  })
+  for (const station of ['bigmodel', 'zai'] as const) {
+    const session: GlmSession = {
+      station, account: 'me@example.com', accessToken: 'key', refreshToken: 'biz', expiresAt: Date.now() + 3600_000,
+    }
+    await saveAccountSession('glm', accountKeyOf('glm', session), session)
+  }
+  const controller = new plugin.SubscriptionsAuthController(
+    new OAuthFlowManager(), new DeviceFlowManager(), () => {}, () => undefined,
+  )
+  const status = await controller.status('glm')
+  assert.deepEqual(status.accounts.map(({ account, plan }) => [account, plan]), [
+    ['me@example.com', 'bigmodel'], ['me@example.com', 'zai'],
+  ])
+})
+
+test('GLM startup cancelled before init returns never starts polling', async t => {
+  const initialized = Promise.withResolvers<Response>()
+  const requested = Promise.withResolvers<AbortSignal>()
+  let calls = 0
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    calls += 1
+    assert.equal(url, ZCODE_INIT)
+    requested.resolve(init.signal!)
+    return initialized.promise
+  })
+  const controller = new plugin.SubscriptionsAuthController(
+    new OAuthFlowManager(), new DeviceFlowManager(), () => assert.fail('cancelled login changed auth'), () => undefined,
+  )
+  const login = controller.login('glm')
+  const signal = await requested.promise
+  await assert.rejects(controller.login('glm'), /already in progress/)
+  await controller.cancel('glm')
+  assert.equal(signal.aborted, true)
+  initialized.resolve(Response.json(initEnvelope('bigmodel').body))
+  await assert.rejects(login, /login cancelled/)
+  assert.equal((await controller.status('glm')).busy, false)
+  assert.equal(calls, 1)
+})
+
+test('GLM accepts HTTPS authorization URLs and encodes each poll flow ID as one segment', async () => {
+  const init = initEnvelope('bigmodel').body
+  const invalid = stubFetch({
+    [ZCODE_INIT]: [{ body: { ...init, data: { ...init.data, authorize_url: 'http://example.invalid/verify' } } }],
+  })
+  await assert.rejects(startGlmLogin('bigmodel', { fetchFn: invalid.fetchFn }), /HTTPS URL/)
+  assert.equal(invalid.calls.length, 1)
+
+  const flowId = 'flow/with space'
+  const pollUrl = `https://zcode.z.ai/api/v1/oauth/cli/poll/${encodeURIComponent(flowId)}`
+  const valid = stubFetch({
+    [ZCODE_INIT]: [{ body: { ...init, data: { ...init.data, flow_id: flowId } } }],
+    [pollUrl]: [{ body: { code: 0, data: { status: 'failed' } } }],
+  })
+  const attempt = await startGlmLogin('bigmodel', { fetchFn: valid.fetchFn, minPollMs: 1 })
+  await assert.rejects(attempt.wait(), /declined/)
+  assert.equal(valid.calls[1]?.url, pollUrl)
+})
+
+test('GLM key copy tolerates an empty secret only for bigmodel and propagates other failures', async () => {
+  const host = 'https://bigmodel.cn'
+  const copy = `${host}/api/biz/v1/organization/org-1/projects/proj-1/api_keys/copy/kid`
+  const keys = [{ name: 'zcode-api-key', apiKey: 'kid' }]
+  const script = () => businessScript(host, { keys })
+  const empty = stubFetch({ ...script(), [copy]: [{ body: { code: 0, data: {} } }] })
+  assert.equal(await mintKey('bigmodel', 'business', empty.fetchFn), 'kid')
+  const noContent = stubFetch({ ...script(), [copy]: [new Response(null, { status: 204 })] })
+  assert.equal(await mintKey('bigmodel', 'business', noContent.fetchFn), 'kid')
+  for (const [reply, message] of [
+    [{ status: 403, body: {} }, /HTTP 403/],
+    [new Error('offline'), /offline/],
+  ] as const) {
+    const { fetchFn } = stubFetch({ ...script(), [copy]: [reply] })
+    await assert.rejects(mintKey('bigmodel', 'business', fetchFn), message)
+  }
+  const start = stubFetch(script())
+  const controller = new AbortController()
+  const fetchFn: typeof fetch = async (input, init) => {
+    if (String(input) === copy) {
+      controller.abort(new Error('cancelled during copy'))
+      return Response.json({ code: 0, data: {} })
+    }
+    return start.fetchFn(input, init)
+  }
+  await assert.rejects(mintKey('bigmodel', 'business', fetchFn, controller.signal), /cancelled during copy/)
+
+  const zaiHost = 'https://api.z.ai'
+  const zaiCopy = copy.replace(host, zaiHost)
+  const zai = stubFetch({ ...businessScript(zaiHost, { keys }), [zaiCopy]: [{ body: { code: 0, data: {} } }] })
+  await assert.rejects(mintKey('zai', 'business', zai.fetchFn), /key secret required/)
+})
+
+test('GLM key-copy auth envelopes trigger Bearer retry and permanent failure when rejected again', async () => {
+  const host = 'https://bigmodel.cn'
+  const copy = `${host}/api/biz/v1/organization/org-1/projects/proj-1/api_keys/copy/kid`
+  const keys = [{ name: 'zcode-api-key', apiKey: 'kid' }]
+  for (const code of [1000, '1001', 401]) {
+    const script = Object.fromEntries(Object.entries(businessScript(host, { keys }))
+      .map(([url, responses]) => [url, [responses[0], responses[0]]]))
+    const unauthorized = { body: { code, success: false } }
+    const recovered = stubFetch({
+      ...script, [copy]: [unauthorized, { body: { code: 0, data: { secretKey: 'secret' } } }],
+    })
+    assert.equal(await mintKey('bigmodel', 'business', recovered.fetchFn), 'kid.secret')
+    assert.deepEqual(recovered.calls.filter(call => call.url === copy)
+      .map(call => new Headers(call.init?.headers).get('authorization')), ['business', 'Bearer business'])
+
+    const permanent = stubFetch({ ...script, [copy]: [unauthorized, unauthorized] })
+    await assert.rejects(mintKey('bigmodel', 'business', permanent.fetchFn), isGlmPermanentRefreshError)
+  }
 })
 
 test('host integration: the three routes register and stay catalog-empty until login', async () => {

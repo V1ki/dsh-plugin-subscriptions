@@ -27,6 +27,7 @@ import { OAuthFlowManager, type OAuthAttempt } from './auth/oauth-flow.js'
 import { DeviceFlowManager, type DeviceAttempt } from './auth/device-flow.js'
 import {
   completeKimiLogin,
+  fetchKimiIdentity,
   fetchKimiModels,
   isKimiPermanentRefreshError,
   KIMI_API_BASE,
@@ -51,7 +52,7 @@ import type { QwenConsoleAttempt } from './auth/qwen-console.js'
 import { fetchQwenUsage } from './providers/qwen-usage.js'
 import type { GlmLoginAttempt } from './auth/zcode.js'
 import { ChatSubscriptionAdapter } from './providers/chat-subscription.js'
-import type { ChatSubscriptionDiscovered, ChatSubscriptionReasoning, ChatSubscriptionSession } from './providers/chat-subscription.js'
+import type { ChatSubscriptionReasoning, ChatSubscriptionSession } from './providers/chat-subscription.js'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { readClaudeCodeCredentials, refreshClaudeSynced } from './auth/claude-code-creds.js'
@@ -488,9 +489,21 @@ function planOf(provider: ProviderId, session: StoredSession): string | undefine
     case 'grok': return undefined
     case 'copilot': return undefined
     case 'kimi': return undefined
-    case 'glm': return undefined
+    case 'glm': return (session as GlmSession).station
     case 'qwen': return (session as QwenSession).plan
   }
+}
+
+/** Keep a late gateway exchange from replacing a newer console login or token. */
+async function persistQwenCliToken(account: string, session: QwenSession, cliAccessToken: string): Promise<void> {
+  const previous = session.console
+  await updateAccountSession('qwen', account, current => {
+    const console = current.console
+    if (console === undefined || previous === undefined || current.accessToken !== session.accessToken
+      || console.accessToken !== previous.accessToken || console.expiresAt !== previous.expiresAt
+      || console.cliAccessToken !== previous.cliAccessToken) return undefined
+    return { ...current, console: { ...console, cliAccessToken } }
+  })
 }
 
 /**
@@ -535,11 +548,10 @@ export class SubscriptionsAuthController implements AuthController {
    * user completes the browser step.
    */
   private zcodeLogins = new Map<ProviderId, GlmLoginAttempt>()
-  /** Reserving the ZCode flow before its first network call closes the double-click window. */
-  private glmStarting = false
   /** In-flight Qwen console login (quota reads only; inference stays key-based). */
   private qwenConsoleLogins = new Map<ProviderId, QwenConsoleAttempt>()
-  private qwenConsoleStarting = false
+  /** Reserve the login slot before reading accounts or contacting the provider. */
+  private loginStarts = new Map<ProviderId, AbortController>()
 
   /**
    * Per-provider claim counter. Everything that takes ownership of a
@@ -647,8 +659,7 @@ export class SubscriptionsAuthController implements AuthController {
       busy: this.flows.isBusy(provider) || this.deviceFlows.isBusy(provider)
         || this.zcodeLogins.has(provider) || this.qwenConsoleLogins.has(provider)
         || this.finalizing.has(provider)
-        || (provider === 'glm' && this.glmStarting)
-        || (provider === 'qwen' && this.qwenConsoleStarting),
+        || this.loginStarts.has(provider),
       accounts: entries.map(({ key, session }, index) => {
         const account = accountOf(provider, session)
         const plan = planOf(provider, session)
@@ -710,58 +721,65 @@ export class SubscriptionsAuthController implements AuthController {
       // polls the provider's OAuth host for the token pair.
       const attempt = await this.deviceFlows.start(provider, await kimiDeviceFlow())
       this.beginFinalizing(provider)
-      void this.completeKimiDevice(attempt)
+      this.completions.set(provider, this.completeKimiDevice(attempt))
       return { authorizeUrl: attempt.verificationUrl, userCode: attempt.userCode }
     }
     if (provider === 'qwen') {
       // Inference is key-based; this browser flow only connects the console
       // session that can read quota.
-      if (this.qwenConsoleLogins.has('qwen') || this.qwenConsoleStarting) {
+      if (this.qwenConsoleLogins.has(provider) || this.loginStarts.has(provider)) {
         throw new Error('a qwen console login attempt is already in progress')
       }
-      const accounts = await listAccounts('qwen')
-      if (accounts.length === 0) {
-        throw new BadRequest('Save the Qwen API key first, then log in to read quota')
-      }
-      // Link the console to the account the user clicked, never to whichever
-      // account happens to be the default.
-      const selected = account === undefined
-        ? (accounts.length === 1 ? accounts[0] : undefined)
-        : accounts.find(entry => entry.key === account)
-      if (selected === undefined) {
-        throw new BadRequest('Choose which Qwen account this quota login belongs to')
-      }
-      this.qwenConsoleStarting = true
-      let attempt: QwenConsoleAttempt
+      const start = new AbortController()
+      this.loginStarts.set(provider, start)
+      const claim = this.claim(provider)
       try {
-        attempt = await startQwenConsoleLogin()
+        const accounts = await listAccounts(provider)
+        start.signal.throwIfAborted()
+        if (accounts.length === 0) {
+          throw new BadRequest('Save the Qwen API key first, then log in to read quota')
+        }
+        const selected = account === undefined
+          ? (accounts.length === 1 ? accounts[0] : undefined)
+          : accounts.find(entry => entry.key === account)
+        if (selected === undefined) {
+          throw new BadRequest('Choose which Qwen account this quota login belongs to')
+        }
+        const attempt = await startQwenConsoleLogin({ signal: start.signal })
+        if (this.claims.get(provider) !== claim) {
+          attempt.cancel()
+          throw new Error('login cancelled')
+        }
+        this.qwenConsoleLogins.set(provider, attempt)
+        this.beginFinalizing(provider)
+        this.completions.set(provider, this.completeQwenConsole(attempt, selected.key, claim))
+        return { authorizeUrl: attempt.authorizeUrl }
       } finally {
-        this.qwenConsoleStarting = false
+        if (this.loginStarts.get(provider) === start) this.loginStarts.delete(provider)
       }
-      this.qwenConsoleLogins.set('qwen', attempt)
-      this.beginFinalizing('qwen')
-      void this.completeQwenConsole(attempt, selected.key)
-      return { authorizeUrl: attempt.authorizeUrl }
     }
     if (provider === 'glm') {
       // ZCode server-mediated flow: the browser completes against the station's
       // own callback; the plugin polls the flow and then mints the plan key.
-      if (this.zcodeLogins.has('glm') || this.glmStarting) {
+      if (this.zcodeLogins.has(provider) || this.loginStarts.has(provider)) {
         throw new Error('a glm login attempt is already in progress')
       }
-      // `startGlmLogin` awaits its init call, so reserve the slot first: two
-      // clicks in that window must not open two browser flows.
-      this.glmStarting = true
-      let attempt: GlmLoginAttempt
+      const start = new AbortController()
+      this.loginStarts.set(provider, start)
+      const claim = this.claim(provider)
       try {
-        attempt = await startGlmLogin(this.glmStation())
+        const attempt = await startGlmLogin(this.glmStation(), { signal: start.signal })
+        if (this.claims.get(provider) !== claim) {
+          attempt.cancel()
+          throw new Error('login cancelled')
+        }
+        this.zcodeLogins.set(provider, attempt)
+        this.beginFinalizing(provider)
+        this.completions.set(provider, this.completeGlm(attempt, claim))
+        return { authorizeUrl: attempt.authorizeUrl }
       } finally {
-        this.glmStarting = false
+        if (this.loginStarts.get(provider) === start) this.loginStarts.delete(provider)
       }
-      this.zcodeLogins.set('glm', attempt)
-      this.beginFinalizing('glm')
-      void this.completeGlm(attempt)
-      return { authorizeUrl: attempt.authorizeUrl }
     }
     if (provider === 'copilot') {
       // Device flow: no redirect URI — the UI shows the user code while the
@@ -864,9 +882,14 @@ export class SubscriptionsAuthController implements AuthController {
       const tokens = await attempt.waitTokens()
       const session = completeKimiLogin(tokens)
       if (this.claims.get(provider) !== claim) return
-      await this.persist(provider, session)
+      if (session.account === undefined) {
+        const identity = await fetchKimiIdentity(session)
+        if (identity !== undefined) session.account = identity
+      }
+      if (this.claims.get(provider) !== claim) return
+      const account = await this.persist(provider, session)
       this.lastError.delete(provider)
-      this.onAuthChanged(provider, accountKeyOf(provider, session))
+      this.onAuthChanged(provider, account)
     } catch (error) {
       if (this.claims.get(provider) !== claim) return
       if (!(error instanceof Error && error.message === 'login cancelled')) {
@@ -878,8 +901,7 @@ export class SubscriptionsAuthController implements AuthController {
   }
 
   /** Merge a finished console login into the Qwen key session (quota only). */
-  private async completeQwenConsole(attempt: QwenConsoleAttempt, account: string): Promise<void> {
-    const claim = this.claim('qwen')
+  private async completeQwenConsole(attempt: QwenConsoleAttempt, account: string, claim: number): Promise<void> {
     try {
       const credentials = await attempt.wait()
       if (this.claims.get('qwen') !== claim) return
@@ -942,8 +964,7 @@ export class SubscriptionsAuthController implements AuthController {
   }
 
   /** Drive one ZCode login through provisioning to a stored GLM session. */
-  private async completeGlm(attempt: GlmLoginAttempt): Promise<void> {
-    const claim = this.claim('glm')
+  private async completeGlm(attempt: GlmLoginAttempt, claim: number): Promise<void> {
     try {
       const session = await attempt.wait()
       if (this.claims.get('glm') !== claim) return
@@ -989,12 +1010,15 @@ export class SubscriptionsAuthController implements AuthController {
     // Keyed by the account's stable identity: re-logging the same account
     // updates in place, a different account appends.
     let account = accountKeyOf(provider, session)
-    if (provider === 'kimi' && (session as KimiSession).account === undefined) {
-      // An opaque Kimi access token carries no identity, and its rotating
-      // refresh token cannot serve as one — logging the same single account
-      // in again would otherwise append a duplicate on every login.
-      const existing = await listAccounts('kimi')
-      if (existing.length === 1) account = existing[0].key
+    if (provider === 'kimi') {
+      const kimi = session as KimiSession
+      const existing = (await listAccounts('kimi')).find(({ session: stored }) =>
+        (kimi.account !== undefined && stored.account === kimi.account)
+        || stored.accessToken === kimi.accessToken || stored.refreshToken === kimi.refreshToken)
+      if (existing !== undefined) {
+        account = existing.key
+        if (kimi.account === undefined && existing.session.account !== undefined) kimi.account = existing.session.account
+      }
     }
     if (provider === 'glm') {
       // Account keys now include the station (the same email can exist on
@@ -1035,6 +1059,8 @@ export class SubscriptionsAuthController implements AuthController {
     // Claiming covers the attempt whose code already arrived: it is no longer
     // pending, but its token exchange may still be on its way to a store write.
     this.claim(provider)
+    this.loginStarts.get(provider)?.abort(new Error('login cancelled'))
+    this.loginStarts.delete(provider)
     this.flows.pending(provider)?.cancel()
     this.deviceFlows.pending(provider)?.cancel()
     this.zcodeLogins.get(provider)?.cancel()
@@ -1045,13 +1071,7 @@ export class SubscriptionsAuthController implements AuthController {
   }
 
   async logout(provider: ProviderId, account: string, revoke = false): Promise<void | string> {
-    this.claim(provider)
-    this.flows.pending(provider)?.cancel()
-    this.deviceFlows.pending(provider)?.cancel()
-    this.zcodeLogins.get(provider)?.cancel()
-    this.zcodeLogins.delete(provider)
-    this.qwenConsoleLogins.get(provider)?.cancel()
-    this.qwenConsoleLogins.delete(provider)
+    void this.cancel(provider)
     let warning: string | undefined
     if (provider === 'google-ai-ultra') {
       account = await resolveAccountKey(provider, account)
@@ -1509,18 +1529,18 @@ export function apply(ctx: Context, config: Config): void {
             replayReasoning: true,
             headers: () => kimiHeaders(),
             reasoning: kimiReasoning,
-            discover: async (session, fetchFn, signal) => (await fetchKimiModels(
+            discoveredReasoningBody: effort => ({ reasoning_effort: effort }),
+            discover: (session, fetchFn, signal) => fetchKimiModels(
               session as KimiSession, fetchFn, signal,
-            )).map(model => ({
-              id: model.id,
-              name: model.name,
-              ...model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow },
-              ...model.maxTokens === undefined ? {} : { maxTokens: model.maxTokens },
-              inputModalities: model.inputModalities,
-            }) satisfies ChatSubscriptionDiscovered),
+            ),
           },
           tokens: tokens as unknown as AccountTokenManager<ChatSubscriptionSession>,
           models: catalog.kimi,
+          discovery: !overridden.has('kimi'),
+          catalogStore: catalogStore('kimi'),
+          accountCatalogStore: account => accountCatalogStore('kimi', account),
+          onCatalogChanged: catalogChanged,
+          defaultEffortOf: model => defaultEffortOf('kimi', model),
           streamIdleTimeoutMs,
           rateLimit,
           onWarn,
@@ -1576,6 +1596,11 @@ export function apply(ctx: Context, config: Config): void {
           },
           tokens: tokens as unknown as AccountTokenManager<ChatSubscriptionSession>,
           models: catalog.glm,
+          discovery: !overridden.has('glm'),
+          catalogStore: catalogStore('glm'),
+          accountCatalogStore: account => accountCatalogStore('glm', account),
+          onCatalogChanged: catalogChanged,
+          defaultEffortOf: model => defaultEffortOf('glm', model),
           streamIdleTimeoutMs,
           rateLimit,
           onWarn,
@@ -1609,13 +1634,15 @@ export function apply(ctx: Context, config: Config): void {
             endpoint: session => `${(session as QwenSession).baseURL ?? QWEN_STANDARD_BASE}/chat/completions`,
             headers: () => ({ 'user-agent': QWEN_USER_AGENT }),
             reasoning: qwenReasoning,
-            discover: async (session, fetchFn, signal) => {
+            discover: async (session, fetchFn, signal, account) => {
               // The console catalog reflects the account's real (including
               // preview) list; without a console login the static fallback wins.
-              const console = (session as QwenSession).console
+              const qwen = session as QwenSession
+              const console = qwen.console
               if (console === undefined || console.expiresAt <= Date.now()) return []
               const known = new Map(catalog.qwen.map(entry => [entry.id, entry]))
-              return (await listQwenConsoleModels(console, fetchFn, signal)).map(id => {
+              return (await listQwenConsoleModels(console, fetchFn, signal,
+                token => persistQwenCliToken(account, qwen, token))).map(id => {
                 const entry = known.get(id)
                 return {
                   id,
@@ -1631,6 +1658,10 @@ export function apply(ctx: Context, config: Config): void {
           },
           tokens: tokens as unknown as AccountTokenManager<ChatSubscriptionSession>,
           models: catalog.qwen,
+          discovery: !overridden.has('qwen'),
+          catalogStore: catalogStore('qwen'),
+          accountCatalogStore: account => accountCatalogStore('qwen', account),
+          onCatalogChanged: catalogChanged,
           streamIdleTimeoutMs,
           rateLimit,
           onWarn,
@@ -1641,15 +1672,8 @@ export function apply(ctx: Context, config: Config): void {
         usageFetchers.qwen = async (account, signal) => {
           const session = await tokens.session(account)
           const result = await fetchQwenUsage(session, proxiedFetch, signal)
-          const consoleUpdate = result.updated?.console
-          if (consoleUpdate !== undefined) {
-            // A quota read holds a snapshot across an await. Apply the console
-            // fields only, and only while the account still exists with the
-            // same inference key; a late read must not undo logout/replacement.
-            await updateAccountSession('qwen', account, current => current.accessToken === session.accessToken
-              ? { ...current, console: consoleUpdate }
-              : undefined)
-          }
+          const cliAccessToken = result.updated?.console?.cliAccessToken
+          if (cliAccessToken !== undefined) await persistQwenCliToken(account, session, cliAccessToken)
           return result.usage
         }
         adapters.set('qwen', adapter)
@@ -1679,10 +1703,13 @@ export function apply(ctx: Context, config: Config): void {
     // score zero urgency — the natural last resort.
     const rawFetcherFor = (provider: ProviderId, account: string): (() => Promise<ProviderUsage>) | undefined => {
       switch (provider) {
+        case 'kimi':
+        case 'glm':
+        case 'qwen':
         case 'codex': {
           // Settings reads the pool cache too: use the complete usage fetcher
           // so reset credits (and optional lookup errors) survive this path.
-          const fetcher = usageFetchers.codex
+          const fetcher = usageFetchers[provider]
           return fetcher === undefined ? undefined : () =>
             fetcher(account, AbortSignal.timeout(POOL_USAGE_TIMEOUT_MS))
         }
@@ -1701,26 +1728,15 @@ export function apply(ctx: Context, config: Config): void {
           return tokens === undefined ? undefined : async () =>
             fetchGrokUsage(await tokens.session(account), proxiedFetch, AbortSignal.timeout(POOL_USAGE_TIMEOUT_MS))
         }
-        case 'kimi':
-        case 'glm':
-        case 'qwen': {
-          // These routes register their usage fetcher in the provider loop;
-          // the pool's own fetcher table must forward to it or Settings would
-          // report the route as "no usage" even though the endpoint exists.
-          const fetcher = usageFetchers[provider]
-          return fetcher === undefined ? undefined : () =>
-            fetcher(account, AbortSignal.timeout(POOL_USAGE_TIMEOUT_MS))
-        }
         case 'google-ai-ultra':
         case 'copilot':
           return undefined
       }
     }
-    // Codex already goes through the observed fetcher table. The other pool
-    // fetchers keep their existing timeout/lookup behavior and report here.
+    // Only these two pool fetchers bypass the already-observed fetcher table.
     const fetcherFor = (provider: ProviderId, account: string): (() => Promise<ProviderUsage>) | undefined => {
       const fetch = rawFetcherFor(provider, account)
-      if (fetch === undefined || provider === 'codex') return fetch
+      if (fetch === undefined || (provider !== 'claude' && provider !== 'grok')) return fetch
       return async () => {
         const snapshot = await fetch()
         trackUsage(provider, account, snapshot, Date.now())

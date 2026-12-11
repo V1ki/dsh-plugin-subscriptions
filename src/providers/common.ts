@@ -540,6 +540,8 @@ export interface UsageWindow {
   kind: 'session' | 'weekly' | 'other'
   /** Model scope for model-specific windows (e.g. `Opus`), when the provider names one. */
   scope?: string
+  /** Display name for a distinct quota window of the same kind and model scope. */
+  label?: string
   /** Percent of the window already consumed (0–100). */
   usedPercent: number
   /** Total window length when known from provider telemetry (not time left until reset). */
@@ -790,6 +792,12 @@ export class ModelCatalogCache {
    */
   lastKnown(): readonly DiscoveredModel[] | undefined {
     return this.entry?.models
+  }
+
+  /** Restore the saved catalog without contacting the provider. */
+  async restoreLastKnown(): Promise<readonly DiscoveredModel[] | undefined> {
+    await this.ensureSeeded()
+    return this.lastKnown()
   }
 
   /** Load the persisted snapshot once; a fetch or invalidate that landed first wins. */

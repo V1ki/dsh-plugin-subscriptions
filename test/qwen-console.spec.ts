@@ -14,11 +14,15 @@ import { LlmRuntime } from '@deepseek-ai/dsh-llm'
 import './keep-alive.js'
 import * as plugin from '../src/index.js'
 import { createFakeConnection } from './fake-connection.js'
+import { DeviceFlowManager } from '../src/auth/device-flow.js'
+import { OAuthFlowManager } from '../src/auth/oauth-flow.js'
 import { listQwenConsoleModels, startQwenConsoleLogin } from '../src/auth/qwen-console.js'
 import { fetchQwenUsage } from '../src/providers/qwen-usage.js'
 import { qwenSessionFromKey } from '../src/auth/qwen.js'
-import { accountKeyOf } from '../src/auth/store.js'
+import { accountKeyOf, saveAccountSession } from '../src/auth/store.js'
 import type { QwenSession } from '../src/auth/store.js'
+import { classifyWindow } from '../src/usage/window-tracker.js'
+import { windowApplies } from '../src/providers/pool-usage.js'
 
 /** JSON response for the host-level fetch stubs. */
 function json(body: unknown): Response {
@@ -139,6 +143,72 @@ test('qwen console: cancel rejects the pending login', async () => {
   await assert.rejects(attempt.wait(), /login cancelled/)
 })
 
+test('qwen console: unsafe verification URLs fail before polling', async () => {
+  const { fetchFn, calls } = routedFetch([{
+    match: url => url.pathname === '/cli/device/code',
+    respond: () => ({ body: { Data: { Token: 't', VerificationUrl: 'http://example.invalid/verify' } } }),
+  }])
+  await assert.rejects(startQwenConsoleLogin({ fetchFn }), /HTTPS URL/)
+  assert.equal(calls.length, 1)
+})
+
+test('qwen console: transport retries reset on an answered poll and stop after five consecutive failures', async () => {
+  const start = { Data: { Token: 't', VerificationUrl: 'https://example.invalid/verify', Interval: 0.001 } }
+  const pending = { Data: { Status: 'authorization_pending' } }
+  const complete = { Data: { Status: 'complete', Credentials: { AccessToken: 'console' } } }
+  for (const [recover, allowedPolls] of [[true, 10], [false, 5]] as const) {
+    let polls = 0
+    const { fetchFn } = routedFetch([
+      { match: url => url.pathname === '/cli/device/code', respond: () => ({ body: start }) },
+      { match: url => url.pathname === '/cli/device/token', respond: () => {
+        polls += 1
+        if (recover && polls === 5) return { body: pending }
+        if (recover && polls === 10) return { body: complete }
+        throw new Error('dropped connection')
+      } },
+    ])
+    const attempt = await startQwenConsoleLogin({ fetchFn, minPollMs: 1 })
+    if (recover) assert.equal((await attempt.wait()).accessToken, 'console')
+    else await assert.rejects(attempt.wait(), /dropped connection/)
+    assert.equal(polls, allowedPolls)
+  }
+})
+
+test('qwen startup reserves the slot before reading accounts and cancel aborts its device request', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'qwen-startup-'))
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  t.after(async () => {
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    await rm(home, { recursive: true, force: true })
+  })
+  const session = qwenSessionFromKey('sk-sp-key')
+  const key = accountKeyOf('qwen', session)
+  await saveAccountSession('qwen', key, session)
+  const initialized = Promise.withResolvers<Response>()
+  const requested = Promise.withResolvers<AbortSignal>()
+  let calls = 0
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    calls += 1
+    assert.equal(new URL(url).pathname, '/cli/device/code')
+    requested.resolve(init.signal!)
+    return initialized.promise
+  })
+  const controller = new plugin.SubscriptionsAuthController(
+    new OAuthFlowManager(), new DeviceFlowManager(), () => assert.fail('cancelled login changed auth'), () => undefined,
+  )
+  const login = controller.login('qwen', undefined, key)
+  await assert.rejects(controller.login('qwen', undefined, key), /already in progress/)
+  const signal = await requested.promise
+  await controller.cancel('qwen')
+  assert.equal(signal.aborted, true)
+  initialized.resolve(json({ Data: { Token: 't', VerificationUrl: 'https://example.invalid/verify' } }))
+  await assert.rejects(login, /login cancelled/)
+  assert.equal((await controller.status('qwen')).busy, false)
+  assert.equal(calls, 1)
+})
+
 const qwenSession: QwenSession = {
   accessToken: 'sk-sp-key',
   refreshToken: 'sk-sp-key',
@@ -175,7 +245,12 @@ test('qwen usage: monthly ratio, reset instant, plan and remaining credits', asy
   const { usage } = await fetchQwenUsage(qwenSession, fetchFn)
   assert.equal(usage.supported, true)
   assert.equal(usage.plan, 'pro')
-  assert.equal(usage.windows?.[0]?.scope, 'Monthly')
+  const window = usage.windows?.[0]
+  assert.ok(window)
+  assert.equal(window.scope, undefined)
+  assert.equal(window.durationMs, 30 * 24 * 60 * 60_000)
+  assert.equal(classifyWindow(window), 'monthly')
+  assert.equal(windowApplies(window, 'qwen3.8-max', 'qwen'), true)
   assert.equal(usage.windows?.[0]?.usedPercent, 28.34)
   assert.equal(usage.windows?.[0]?.resetsAt, Date.parse('2026-12-01T00:00:00Z'))
   // 200,000 credits × (1 − 0.2834) = 143,320 remaining.
@@ -184,29 +259,29 @@ test('qwen usage: monthly ratio, reset instant, plan and remaining credits', asy
   assert.equal((usageCall?.init?.headers as Record<string, string>).authorization, 'Bearer cli-token')
 })
 
-test('qwen usage: a pay-as-you-go account reports its cash balance', async () => {
+test('qwen usage: PAYG falls back to cash balance after Token Plan business errors', async () => {
   const { fetchFn } = routedFetch([
     {
       match: url => url.hostname === 'cs-data.qianwenai.com'
         && url.searchParams.get('api')?.endsWith('/usage') === true,
-      respond: () => ({ body: gatewayEnvelope({}) }),
+      respond: () => ({ body: gatewayEnvelope({ success: false, errorCode: 'NO_TOKEN_PLAN' }) }),
     },
     {
       match: url => url.hostname === 'cs-data.qianwenai.com'
         && url.searchParams.get('api')?.endsWith('/subscription') === true,
-      respond: () => ({ body: gatewayEnvelope({}) }),
+      respond: () => ({ body: { code: 200, data: { success: false, errorCode: 'NO_SUBSCRIPTION' } } }),
     },
     {
       match: url => url.hostname === 'cs-data.qianwenai.com'
         && url.searchParams.get('api')?.endsWith('/quota-config') === true,
-      respond: () => ({ body: gatewayEnvelope({}) }),
+      respond: () => ({ status: 503 }),
     },
     {
       match: url => url.hostname === 'cli.qianwenai.com',
       respond: () => ({ body: { code: '200', data: { AvailableAmount: '123.45', Currency: 'CNY' } } }),
     },
   ])
-  const { usage } = await fetchQwenUsage(qwenSession, fetchFn)
+  const { usage } = await fetchQwenUsage({ ...qwenSessionFromKey('sk-ws-payg'), console: qwenSession.console! }, fetchFn)
   assert.equal(usage.windows, undefined)
   assert.deepEqual(usage.credits, {
     hasCredits: true,
@@ -215,6 +290,50 @@ test('qwen usage: a pay-as-you-go account reports its cash balance', async () =>
     unit: 'currency',
     currency: 'CNY',
   })
+})
+
+test('qwen usage: legacy weekly plans prefer weekly credits and clamp exhausted balances', async () => {
+  for (const [ratio, credits] of [[0.25, '750'], [1.25, '0']] as const) {
+    const { fetchFn } = routedFetch([
+      { match: url => url.searchParams.get('api')?.endsWith('/usage') === true,
+        respond: () => ({ body: gatewayEnvelope({ per1WeekPercentage: ratio }) }) },
+      { match: url => url.searchParams.get('api')?.endsWith('/subscription') === true,
+        respond: () => ({ body: gatewayEnvelope({ specCode: 'legacy' }) }) },
+      { match: url => url.searchParams.get('api')?.endsWith('/quota-config') === true,
+        respond: () => ({ body: gatewayEnvelope({ legacy: { monthly: 4000, weekly: 1000 } }) }) },
+    ])
+    const { usage } = await fetchQwenUsage(qwenSession, fetchFn)
+    assert.deepEqual(usage.windows, [{ kind: 'weekly', durationMs: 7 * 24 * 60 * 60_000, usedPercent: Math.min(100, ratio * 100) }])
+    assert.equal(windowApplies(usage.windows![0]!, 'qwen3.8-max', 'qwen'), true)
+    assert.equal(classifyWindow(usage.windows![0]!), 'weekly')
+    assert.equal(usage.credits?.balance, credits)
+  }
+})
+
+test('qwen usage: subscription or quota-config failures keep valid monthly windows', async () => {
+  for (const failing of ['/subscription', '/quota-config']) {
+    const { fetchFn, calls } = routedFetch([
+      { match: url => url.searchParams.get('api')?.endsWith(failing) === true, respond: () => ({ status: 503 }) },
+      { match: url => url.searchParams.get('api')?.endsWith('/usage') === true,
+        respond: () => ({ body: gatewayEnvelope({ per1MonthPercentage: 0.5 }) }) },
+      { match: url => url.searchParams.get('api')?.endsWith('/subscription') === true,
+        respond: () => ({ body: gatewayEnvelope({ specCode: 'basic' }) }) },
+    ])
+    const { usage } = await fetchQwenUsage(qwenSession, fetchFn)
+    assert.equal(usage.windows?.[0]?.usedPercent, 50)
+    assert.equal(usage.credits, undefined)
+    assert.ok(calls.some(call => new URL(call.url).searchParams.get('api')?.endsWith(failing)))
+  }
+})
+
+test('qwen usage: PAYG auth rejection refreshes once without masking the failure as cash balance', async () => {
+  const { fetchFn, calls } = routedFetch([
+    { match: url => url.hostname === 'cs-data.qianwenai.com', respond: () => ({ status: 403 }) },
+    { match: url => url.hostname === 'cli.qianwenai.com', respond: () => ({ body: { code: 200, data: { cliAccessToken: 'fresh' } } }) },
+  ])
+  await assert.rejects(fetchQwenUsage({ ...qwenSessionFromKey('sk-ws-payg'), console: qwenSession.console! }, fetchFn), /HTTP 403/)
+  assert.equal(calls.length, 3)
+  assert.equal(JSON.parse(String(calls[1]?.init?.body)).action, 'GenerateCLIAccessToken')
 })
 
 test('qwen usage: without a console session the route reports unsupported', async () => {
@@ -255,6 +374,34 @@ test('qwen console: the platform catalog is read and media models are filtered o
     expiresAt: Date.now() + 86_400_000,
   }, fetchFn)
   assert.deepEqual(ids, ['qwen4-max-preview', 'qwen3.8-max'])
+})
+
+test('qwen console: a stale catalog token is exchanged once and the replacement is returned for persistence', async () => {
+  for (const succeeds of [true, false]) {
+    let listCalls = 0
+    const { fetchFn, calls } = routedFetch([
+      {
+        match: (_, init) => JSON.parse(String(init?.body)).action === 'GenerateCLIAccessToken',
+        respond: () => ({ body: { code: 200, data: { cliAccessToken: 'fresh-cli' } } }),
+      },
+      {
+        match: (_, init) => JSON.parse(String(init?.body)).action === 'ListModelSeries',
+        respond: () => {
+          listCalls += 1
+          if (listCalls === 1 || !succeeds) return { status: 401 }
+          return { body: { code: 200, data: [{ Model: 'qwen-preview' }] } }
+        },
+      },
+    ])
+    const updates: string[] = []
+    const result = listQwenConsoleModels(qwenSession.console!, fetchFn, new AbortController().signal,
+      async token => { updates.push(token) })
+    if (succeeds) assert.deepEqual(await result, ['qwen-preview'])
+    else await assert.rejects(result, /HTTP 401/)
+    assert.deepEqual(updates, ['fresh-cli'])
+    assert.deepEqual(calls.map(({ init }) => new Headers(init?.headers).get('authorization')),
+      ['Bearer cli-token', 'Bearer console-at', 'Bearer fresh-cli'])
+  }
 })
 
 test('host: logout during the console exchange is not resurrected', async () => {

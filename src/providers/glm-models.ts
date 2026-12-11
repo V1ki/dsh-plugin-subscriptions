@@ -30,6 +30,7 @@ export async function fetchGlmModels(
   signal?: AbortSignal,
 ): Promise<string[]> {
   const response = await fetchFn(`${rootOf(session.station)}/api/paas/v4/models`, {
+    redirect: 'error',
     headers: { 'authorization': `Bearer ${session.accessToken}`, 'accept': 'application/json' },
     ...signal === undefined ? {} : { signal },
   })

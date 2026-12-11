@@ -28,6 +28,9 @@ import { SubscriptionTabs } from './SubscriptionTabs.js'
 import { providerSettingsCss } from './provider-settings-styles.js'
 import { UsageBadgeDisplaySetting } from './UsageBadgeDisplaySetting.js'
 import type { SubscriptionsKey } from './locales.js'
+import type { UsageWindow } from '../providers/common.js'
+import { usageWindowLabel } from './usage-format.js'
+export type { UsageWindow } from '../providers/common.js'
 
 import { callSubscriptionsAuth, SubscriptionsAuthError } from './subscriptions-rpc.js'
 export { callSubscriptionsAuth } from './subscriptions-rpc.js'
@@ -93,14 +96,6 @@ export interface CreditBalance {
   /** 'currency' renders a money balance (Kimi Extra Usage); absent means credits. */
   unit?: 'credit' | 'currency'
   currency?: string
-}
-
-/** One rate-limit window as answered by the `usage` endpoint. */
-export interface UsageWindow {
-  kind: 'session' | 'weekly' | 'other'
-  scope?: string
-  usedPercent: number
-  resetsAt?: number
 }
 
 /** `usage` endpoint value: the node half owns this shape. */
@@ -481,19 +476,6 @@ function statusText(t: SubscriptionsSectionInjected['t'], status: ProviderStatus
   return t('notLoggedIn')
 }
 
-/**
- * Localized label of one usage window (kind, plus the model scope when named).
- * @param t - section translate.
- * @param window - the reported window.
- * @returns e.g. "5-hour window" or "Weekly · Opus".
- */
-function usageWindowLabel(t: SubscriptionsSectionInjected['t'], window: UsageWindow): string {
-  const base = window.kind === 'session'
-    ? t('usageSession')
-    : window.kind === 'weekly' ? t('usageWeekly') : t('usageWindow')
-  return window.scope !== undefined && window.scope !== '' ? `${base} · ${window.scope}` : base
-}
-
 /** Bar fill color: success normally, warn from 80%, error from 95%. Shared with the composer badge. */
 export function usageBarColor(usedPercent: number): string {
   if (!Number.isFinite(usedPercent)) return 'var(--dsw-alias-label-dimmed)'
@@ -614,6 +596,41 @@ export function modelDefaultsSignature(
     .join('|')
 }
 
+/** Allow one forced read of a previously unsupported account per linked period. */
+export function takeLinkedUsageRetry(
+  retried: Set<string>, key: string, account: AccountStatus, usage: ProviderUsage | undefined, inflight: boolean,
+): boolean {
+  if (account.quotaLinked !== true || usage?.supported === true) {
+    retried.delete(key)
+    return false
+  }
+  if (usage?.supported !== false || inflight || retried.has(key)) return false
+  retried.add(key)
+  return true
+}
+
+export function AccountAuthActions({ provider, account, busy, t, onQuotaLogin, onLogout }: {
+  provider: SubscriptionProvider
+  account: AccountStatus
+  busy: boolean
+  t: SubscriptionsSectionInjected['t']
+  onQuotaLogin: () => void
+  onLogout: (revoke?: boolean) => void
+}) {
+  const showQuotaLogin = provider === 'qwen' && !busy
+  return <>
+    {showQuotaLogin && <button type="button" style={{ marginLeft: 'auto', flexShrink: 0 }} onClick={onQuotaLogin}>
+      {t(account.quotaLinked === true ? 'qwenQuotaRelogin' : 'qwenQuotaLogin')}
+    </button>}
+    <button type="button" style={{ marginLeft: showQuotaLogin ? 8 : 'auto', flexShrink: 0 }} onClick={() => onLogout()}>
+      {t('logout')}
+    </button>
+    {provider === 'google-ai-ultra' && <button type="button" onClick={() => onLogout(true)}>
+      {t('googleDisconnect')}
+    </button>}
+  </>
+}
+
 /**
  * The Subscriptions settings page component.
  * @param props - the slot inject face ({@link SubscriptionsSectionInjected}).
@@ -676,6 +693,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
   const pollersRef = useRef(new Map<SubscriptionProvider, ReturnType<typeof setInterval>>())
   /** Accounts with a `usage` call in flight; guards the auto-fetch effect against re-entry. */
   const usageInflightRef = useRef(new Set<string>())
+  const linkedUsageRetries = useRef(new Set<string>())
   /** Proxy config as last answered by `proxyGet`/`proxySet`. */
   const [proxy, setProxy] = useState<ProxyConfigView | undefined>(undefined)
   const [proxyLoadError, setProxyLoadError] = useState<string | undefined>(undefined)
@@ -853,22 +871,26 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
   // that vanished so a re-login refetches. A failed lookup does not auto-retry
   // — the per-account Refresh button is the retry path.
   useEffect(() => {
+    if (rpc === undefined) return
     const live = new Set<string>()
+    const retried = linkedUsageRetries.current
     for (const { id } of PROVIDERS) {
       if (id === 'google-ai-ultra') continue
       for (const account of statuses[id]?.accounts ?? []) {
         const key = `${id}:${account.key}`
         live.add(key)
-        const stale = usages[key]
-        if (stale === undefined && usageErrors[key] === undefined) void loadUsage(id, account.key)
-        // A Qwen snapshot taken before the console login says "unsupported";
-        // reconnect the usage read once that login appears.
-        else if (stale?.supported === false && statuses[id]?.quotaLinked === true) void loadUsage(id, account.key)
+        const usage = usages[key]
+        if (takeLinkedUsageRetry(retried, key, account, usage, usageInflightRef.current.has(key))) {
+          void loadUsage(id, account.key, true)
+        } else if (usage === undefined && usageErrors[key] === undefined) {
+          void loadUsage(id, account.key)
+        }
       }
     }
+    for (const key of retried) if (!live.has(key)) retried.delete(key)
     setUsages(prev => dropStale(prev, live))
     setUsageErrors(prev => dropStale(prev, live))
-  }, [statuses, usages, usageErrors, loadUsage])
+  }, [rpc, statuses, usages, usageErrors, loadUsage])
 
   const login = useCallback(async (provider: SubscriptionProvider, method?: 'oauth' | 'keychain', account?: string): Promise<void> => {
     if (rpc === undefined) return
@@ -1183,26 +1205,10 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
                         {t('accountExpires', { date: new Date(account.expiresAt).toLocaleString() })}
                       </span>
                     )}
-                    {id === 'qwen' && !busy && (
-                      <button
-                        type="button"
-                        style={{ marginLeft: 'auto', flexShrink: 0 }}
-                        onClick={() => { void login('qwen', undefined, account.key) }}
-                      >
-                        {account.quotaLinked === true ? t('qwenQuotaRelogin') : t('qwenQuotaLogin')}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      style={{ marginLeft: id === 'qwen' ? 8 : 'auto', flexShrink: 0 }}
-                      onClick={() => { void logout(id, account.key, display, name) }}
-                    >
-                      {t('logout')}
-                    </button>
-                    {id === 'google-ai-ultra' && <button type="button"
-                      onClick={() => { void logout(id, account.key, display, name, true) }}>
-                      {t('googleDisconnect')}
-                    </button>}
+                    <AccountAuthActions provider={id} account={account} busy={busy} t={t}
+                      onQuotaLogin={() => { void login('qwen', undefined, account.key) }}
+                      onLogout={revoke => { void logout(id, account.key, display, name, revoke) }}
+                    />
                   </div>
                   {showUsage && (
                     <div style={styles.usage}>

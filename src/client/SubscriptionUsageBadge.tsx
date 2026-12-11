@@ -25,6 +25,7 @@
  */
 import { creditBalanceText, quotaPercent, quotaText, quotaUnavailableText, UsageFreshness, useQuotaClock } from './quota-display.js'
 import { readUsageCache, subscribeUsage, failUsage } from './usage-cache.js'
+import { usageWindowLabel } from './usage-format.js'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ComponentType, CSSProperties } from 'react'
 import { subscriptionChromeCss } from './provider-settings-styles.js'
@@ -296,14 +297,6 @@ function fallbackTranslate(key: SubscriptionsKey, params?: Record<string, unknow
 }
 
 type Translate = (key: SubscriptionsKey, params?: Record<string, unknown>) => string
-
-/** Localized label of one usage window (kind, plus the model scope when named). */
-function usageWindowLabel(t: Translate, window: UsageWindow): string {
-  const base = window.kind === 'session'
-    ? t('usageSession')
-    : window.kind === 'weekly' ? t('usageWeekly') : t('usageWindow')
-  return window.scope !== undefined && window.scope !== '' ? `${base} · ${window.scope}` : base
-}
 
 /**
  * The composer subscription-usage badge: a pill reading e.g. `Codex · 13% used / 25% used`
@@ -609,10 +602,7 @@ export function SubscriptionUsageBadge({ rpc, currentModel, t }: SubscriptionUsa
                       <AccountMeta account={account} translate={translate} />
                     </div>
                   )}
-                  <UsageFreshness usage={account.usage} failed={account.loadFailed === true} t={translate} />
-                  {d.provider === 'codex' && creditBalanceText(account.usage?.credits, translate) !== undefined && (
-                    <p style={styles.providerMeta}>{creditBalanceText(account.usage?.credits, translate)}</p>
-                  )}
+                  <AccountUsageDetails provider={d.provider} usage={account.usage} failed={account.loadFailed === true} translate={translate} />
                   {!!account.usage?.windows?.length && <AccountWindows
                     key={`${d.provider}:${badgeSelection?.model ?? ''}`}
                     windows={account.windows}
@@ -666,6 +656,17 @@ function AccountMeta({ account, translate }: { account: AccountUsageDisplay; tra
       {parts.join(' · ')}
     </span>
   )
+}
+
+/** Details shown for each account in the expanded badge. */
+export function AccountUsageDetails({ provider, usage, failed, translate }: {
+  provider: SubscriptionProvider; usage: ProviderUsage | undefined; failed: boolean; translate: Translate
+}) {
+  const balance = creditBalanceText(usage?.credits, translate)
+  return <>
+    <UsageFreshness usage={usage} failed={failed} provider={provider} t={translate} />
+    {balance !== undefined && <p style={styles.providerMeta}>{balance}</p>}
+  </>
 }
 
 /** Preview each account independently; remaining visible quotas stay accessible. */

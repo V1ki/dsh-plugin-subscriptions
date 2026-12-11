@@ -23,7 +23,7 @@ export function formatCreditBalance(value: string): string {
   return negative ? `-${text}` : text
 }
 
-/** Display line for a disclosed positive Codex credit balance; undefined when absent or non-positive. */
+/** Display line for a disclosed credit or cash balance. */
 export function creditBalanceText(credits: CreditBalance | undefined, t: Translate): string | undefined {
   if (credits === undefined) return undefined
   if (credits.overageLimitReached === true) return t('creditsOverage')
@@ -78,8 +78,8 @@ function validTimestamp(value: unknown): value is number {
 }
 
 /** Receipt time is diagnostic only: a successful RPC can still return an old cache. */
-export function usageFreshnessText(usage: ProviderUsage | undefined, failed: boolean, t: Translate, now = Date.now()): string {
-  const unavailable = quotaUnavailableText(usage, failed, t)
+export function usageFreshnessText(usage: ProviderUsage | undefined, failed: boolean, t: Translate, now = Date.now(), provider?: string): string {
+  const unavailable = quotaUnavailableText(usage, failed, t, provider)
   if (unavailable !== undefined) return unavailable
   const snapshot = usage!
   const time = validTimestamp(snapshot.fetchedAt)
@@ -94,7 +94,9 @@ export function usageFreshnessText(usage: ProviderUsage | undefined, failed: boo
   ].filter(Boolean).join(' · ')
 }
 
-export function UsageFreshness({ usage, failed = false, t }: { usage: ProviderUsage | undefined; failed?: boolean; t: Translate }) {
+export function UsageFreshness({ usage, failed = false, t, provider }: {
+  usage: ProviderUsage | undefined; failed?: boolean; t: Translate; provider?: string
+}) {
   const now = useQuotaClock()
-  return <p style={{ margin: '4px 0', fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }}>{usageFreshnessText(usage, failed, t, now)}</p>
+  return <p style={{ margin: '4px 0', fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }}>{usageFreshnessText(usage, failed, t, now, provider)}</p>
 }

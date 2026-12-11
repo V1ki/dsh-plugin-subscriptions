@@ -145,6 +145,7 @@ export function sanitizeEntry(provider: TrackedProvider, value: unknown): Window
   const optional: [string, (field: unknown) => boolean][] = [
     ['window0', field => oneOf(field, WINDOW0_REASONS)],
     ['scope', field => typeof field === 'string'],
+    ['label', field => typeof field === 'string'],
     ['startsAt', isInstant],
     ['resetsAt', isInstant],
     ['resetRange', isResetRange],
@@ -179,6 +180,7 @@ function sanitizeSeries(provider: TrackedProvider, value: unknown): SeriesState 
   }
   const optional: [string, (field: unknown) => boolean][] = [
     ['scope', field => typeof field === 'string'],
+    ['label', field => typeof field === 'string'],
     ['lengthMs', field => isInstant(field) && field > 0],
     ['lastReset', isInstant],
     ['pendingR1', isInstant],

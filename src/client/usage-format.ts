@@ -2,14 +2,19 @@ import type { TrackedProvider } from '../usage/usage-schema.js'
 import type { DashboardDailyBucket } from '../usage/usage-dashboard.js'
 import type { KindOption, ViewMarker } from '../usage/window-view.js'
 import type { SubscriptionsKey } from './locales.js'
+import { WINDOW_LENGTH_MS } from '../usage/window-length.js'
+import type { UsageWindow } from '../providers/common.js'
 
 export type Translate = (key: SubscriptionsKey, params?: Record<string, unknown>) => string
 
-/** Display metadata for the four usage-tracked subscription providers. */
+/** Display metadata for each usage-tracked subscription provider. */
 export const TRACKED_PROVIDERS: readonly { id: TrackedProvider; name: string; colorVar: string }[] = [
   { id: 'codex', name: 'Codex', colorVar: 'var(--dsh-provider-codex, #10a37f)' },
   { id: 'claude', name: 'Claude', colorVar: 'var(--dsh-provider-claude, #d97757)' },
   { id: 'grok', name: 'Grok', colorVar: 'var(--dsh-provider-grok, #7c6cff)' },
+  { id: 'kimi', name: 'Kimi', colorVar: 'var(--dsh-provider-kimi, #2563eb)' },
+  { id: 'glm', name: 'GLM', colorVar: 'var(--dsh-provider-glm, #b45309)' },
+  { id: 'qwen', name: 'Qwen', colorVar: 'var(--dsh-provider-qwen, #be185d)' },
 ]
 
 export function providerDisplayName(provider: TrackedProvider): string {
@@ -39,6 +44,15 @@ const KIND_KEYS: Readonly<Record<KindOption['kind'], SubscriptionsKey>> = {
   weekly: 'usageWeekly',
   monthly: 'usageMonthly',
   pending: 'usageNotObservedYet',
+}
+
+/** Localized quota label, with the name of a model family or quota sub-window when present. */
+export function usageWindowLabel(t: Translate, window: UsageWindow): string {
+  const { kind, durationMs, scope, label } = window
+  const key = kind === 'session' ? 'usageSession' : kind === 'weekly' ? 'usageWeekly'
+    : durationMs !== undefined && durationMs >= WINDOW_LENGTH_MS.monthlyMin && durationMs <= WINDOW_LENGTH_MS.monthlyMax
+      ? 'usageMonthly' : 'usageWindow'
+  return [t(key), scope, label].filter(Boolean).join(' · ')
 }
 
 /** A token count in the browser locale. */
@@ -90,18 +104,18 @@ export function formatShortUtcDate(isoDate: string): string {
 
 /** "5-hour window", "Weekly · Opus", "Not observed yet". */
 export function kindLabel(t: Translate, option: KindOption): string {
-  const base = t(KIND_KEYS[option.kind])
-  return option.scope === undefined ? base : `${base} · ${option.scope}`
+  return [t(KIND_KEYS[option.kind]), option.scope, option.label].filter(Boolean).join(' · ')
 }
 
 /** A stable `<select>` value for a kind option. */
 export function kindValue(option: KindOption): string {
+  if (option.label !== undefined) return `${option.kind}\u0000${option.scope ?? ''}\u0000${option.label}`
   return option.scope === undefined ? option.kind : `${option.kind}\u0000${option.scope}`
 }
 
 export function parseKindValue(value: string): KindOption {
-  const [kind, scope] = value.split('\u0000') as [KindOption['kind'], string | undefined]
-  return scope === undefined ? { kind } : { kind, scope }
+  const [kind, scope, label] = value.split('\u0000') as [KindOption['kind'], string | undefined, string | undefined]
+  return { kind, ...scope ? { scope } : {}, ...label === undefined ? {} : { label } }
 }
 
 /** The window's start and end, or "from" when its end is not known yet. */

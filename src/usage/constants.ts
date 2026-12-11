@@ -6,8 +6,10 @@
  */
 import { PROVIDER_IDS, type ProviderId } from '../auth/store.js'
 import type { UsageWindow } from '../providers/common.js'
+import { WINDOW_LENGTH_MS } from './window-length.js'
+export { WINDOW_LENGTH_MS } from './window-length.js'
 
-/** Subscription routes with usage statistics: Codex, Claude, and Grok. */
+/** Subscription routes with usage statistics. */
 export type TrackedProvider = Exclude<ProviderId, 'copilot' | 'google-ai-ultra'>
 
 /** Providers whose usage is tracked; the one list every provider check uses. */
@@ -17,18 +19,6 @@ export const USAGE_TRACKED_PROVIDERS: readonly TrackedProvider[] = PROVIDER_IDS.
 
 /** Window kinds the view can show; `unclassified` stays hidden until its observed length classifies it. */
 export type WindowKind = '5h' | 'weekly' | 'monthly' | 'unclassified'
-
-const HOUR_MS = 60 * 60_000
-const DAY_MS = 24 * HOUR_MS
-
-/** Window lengths used for classification and the nominal start rule, in milliseconds. */
-export const WINDOW_LENGTH_MS = {
-  fiveHour: 5 * HOUR_MS,
-  weekly: 7 * DAY_MS,
-  /** The monthly range is closed on both ends. */
-  monthlyMin: 28 * DAY_MS,
-  monthlyMax: 31 * DAY_MS,
-} as const
 
 /** Start rule 3: the nominal length of each kind that has one. Monthly has none. */
 export const NOMINAL_LENGTH_MS: Readonly<Partial<Record<WindowKind, number>>> = {

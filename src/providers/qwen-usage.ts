@@ -13,7 +13,9 @@
  *   `GetFundAccountAvailableAmount`.
  */
 import type { QwenSession } from '../auth/store.js'
+import { QWEN_TOKEN_PLAN_BASE } from '../auth/qwen.js'
 import {
+  QwenConsoleError,
   exchangeQwenCliToken,
   qwenConsoleApi,
 } from '../auth/qwen-console.js'
@@ -152,13 +154,14 @@ export async function fetchQwenUsage(
     updated = { ...session, console: { ...credentials, cliAccessToken } }
   }
 
-  /** Run one console call, exchanging a fresh gateway token once on failure. */
+  /** Exchange an expired gateway token at most once per usage read. */
   const call = async (api: string, data: Record<string, unknown>): Promise<Record<string, unknown>> => {
     try {
       return await qwenConsoleApi(api, data, cliAccessToken as string, fetchFn, controller)
     } catch (first) {
       // A cached CLI token may have expired; the device token can mint another.
-      if (freshlyExchanged) throw first
+      controller.throwIfAborted()
+      if (freshlyExchanged || !(first instanceof QwenConsoleError) || !first.unauthorized) throw first
       cliAccessToken = await exchangeQwenCliToken(credentials.accessToken, fetchFn, controller)
       freshlyExchanged = true
       updated = { ...session, console: { ...credentials, cliAccessToken } }
@@ -166,11 +169,24 @@ export async function fetchQwenUsage(
     }
   }
 
-  const usageWire = await call(TOKEN_PLAN_USAGE, {}) as QwenUsageWire
-  const subscription = await call(TOKEN_PLAN_SUBSCRIPTION, {
+  const tokenPlan = session.baseURL === QWEN_TOKEN_PLAN_BASE || session.accessToken.startsWith('sk-sp-')
+  const usageWire: QwenUsageWire = await call(TOKEN_PLAN_USAGE, {}).catch(error => {
+    controller.throwIfAborted()
+    if (!tokenPlan && error instanceof QwenConsoleError && !error.unauthorized
+      && (error.status === undefined || (error.status >= 400 && error.status < 500 && error.status !== 429))) return {}
+    throw error
+  })
+  const optional = async (api: string, data: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    try {
+      return await call(api, data)
+    } catch {
+      controller.throwIfAborted()
+      return {}
+    }
+  }
+  const subscription = await optional(TOKEN_PLAN_SUBSCRIPTION, {
     commodityCode: 'sfm_tokenplansolo_public_cn',
   }) as QwenSubscriptionWire
-  const quotaWire = await call(TOKEN_PLAN_QUOTA, {})
   const plan = text(subscription.specCode) ?? text(subscription.status)
 
   // Usage reports a 0–1 USED ratio, never a percentage. The account cycle is
@@ -205,8 +221,8 @@ export async function fetchQwenUsage(
     ? usageWire.per1MonthResetTime
     : usageWire.per1WeekResetTime)
   const window: UsageWindow = {
-    kind: 'other',
-    scope: monthly !== undefined ? 'Monthly' : 'Weekly',
+    kind: monthly !== undefined ? 'other' : 'weekly',
+    durationMs: (monthly !== undefined ? 30 : 7) * 24 * 60 * 60_000,
     usedPercent: percent,
     ...resetAt === undefined ? {} : { resetsAt: resetAt },
   }
@@ -215,13 +231,16 @@ export async function fetchQwenUsage(
   // credits so the card can show a real balance rather than only a percentage.
   let credits: ProviderUsage['credits']
   if (plan !== undefined) {
+    const quotaWire = await optional(TOKEN_PLAN_QUOTA, {})
     const tier = record(quotaWire[plan])
-    const total = numeric(tier?.monthly) ?? numeric(tier?.weekly)
+    const total = monthly === undefined
+      ? numeric(tier?.weekly) ?? numeric(tier?.monthly)
+      : numeric(tier?.monthly) ?? numeric(tier?.weekly)
     if (total !== undefined && total > 0) {
       credits = {
         hasCredits: true,
         unlimited: false,
-        balance: (total * (1 - usedRatio)).toFixed(0),
+        balance: (total * Math.max(0, 1 - usedRatio)).toFixed(0),
         unit: 'credit',
       }
     }
