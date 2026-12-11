@@ -28,6 +28,9 @@ import { SubscriptionTabs } from './SubscriptionTabs.js'
 import { providerSettingsCss } from './provider-settings-styles.js'
 import { UsageBadgeDisplaySetting } from './UsageBadgeDisplaySetting.js'
 import type { SubscriptionsKey } from './locales.js'
+import type { UsageWindow } from '../providers/common.js'
+import { usageWindowLabel } from './usage-format.js'
+export type { UsageWindow } from '../providers/common.js'
 
 import { callSubscriptionsAuth, SubscriptionsAuthError } from './subscriptions-rpc.js'
 export { callSubscriptionsAuth } from './subscriptions-rpc.js'
@@ -42,7 +45,7 @@ const POLL_INTERVAL_MS = 2000
 const MODEL_FILTER_THRESHOLD = 8
 
 /** Subscription provider ids, fixed by the node half's OAuth adapters. */
-export type SubscriptionProvider = 'codex' | 'claude' | 'grok' | 'copilot' | 'google-ai-ultra'
+export type SubscriptionProvider = 'codex' | 'claude' | 'grok' | 'copilot' | 'google-ai-ultra' | 'kimi' | 'glm' | 'qwen'
 export type UsageProvider = Exclude<SubscriptionProvider, 'copilot' | 'google-ai-ultra'>
 
 /** One logged-in account as answered by the `status` endpoint. */
@@ -52,6 +55,8 @@ export interface AccountStatus {
   expiresAt?: number
   plan?: string
   isDefault: boolean
+  /** Qwen only: whether this account has a live console session for quota. */
+  quotaLinked?: boolean
 }
 
 /** One provider's login state as answered by the `status` endpoint. */
@@ -62,6 +67,8 @@ export interface ProviderStatus extends GoogleOAuthView {
   busy: boolean
   accounts: AccountStatus[]
   detail?: string
+  /** Qwen only: whether a console session for quota reads is linked. */
+  quotaLinked?: boolean
   /** The CLI version the route presents (Codex, Claude), and where it came from. */
   clientVersion?: { version: string; source: ClientVersionSource }
 }
@@ -86,14 +93,9 @@ export interface CreditBalance {
   unlimited: boolean
   balance?: string
   overageLimitReached?: boolean
-}
-
-/** One rate-limit window as answered by the `usage` endpoint. */
-export interface UsageWindow {
-  kind: 'session' | 'weekly' | 'other'
-  scope?: string
-  usedPercent: number
-  resetsAt?: number
+  /** 'currency' renders a money balance (Kimi Extra Usage); absent means credits. */
+  unit?: 'credit' | 'currency'
+  currency?: string
 }
 
 /** `usage` endpoint value: the node half owns this shape. */
@@ -188,7 +190,19 @@ const PROVIDERS: readonly { id: SubscriptionProvider; name: string }[] = [
   { id: 'grok', name: 'Grok (X Premium)' },
   { id: 'copilot', name: 'GitHub Copilot' },
   { id: 'google-ai-ultra', name: 'Google AI Ultra' },
+  { id: 'kimi', name: 'Kimi Code' },
+  { id: 'glm', name: 'GLM Coding Plan' },
+  { id: 'qwen', name: 'Qwen 千问AI平台' },
 ]
+
+/**
+ * Providers that finish through a loopback callback can accept a pasted
+ * callback URL/code; device-code and server-mediated flows have nothing to
+ * paste, so they never render the manual fallback.
+ */
+const MANUAL_CALLBACK_PROVIDERS: ReadonlySet<SubscriptionProvider> = new Set([
+  'codex', 'claude', 'grok', 'google-ai-ultra',
+])
 
 /** Sort connected providers first, then by their display names. */
 export function sortedSubscriptionProviders(statuses: Partial<Record<SubscriptionProvider, ProviderStatus>>) {
@@ -462,19 +476,6 @@ function statusText(t: SubscriptionsSectionInjected['t'], status: ProviderStatus
   return t('notLoggedIn')
 }
 
-/**
- * Localized label of one usage window (kind, plus the model scope when named).
- * @param t - section translate.
- * @param window - the reported window.
- * @returns e.g. "5-hour window" or "Weekly · Opus".
- */
-function usageWindowLabel(t: SubscriptionsSectionInjected['t'], window: UsageWindow): string {
-  const base = window.kind === 'session'
-    ? t('usageSession')
-    : window.kind === 'weekly' ? t('usageWeekly') : t('usageWindow')
-  return window.scope !== undefined && window.scope !== '' ? `${base} · ${window.scope}` : base
-}
-
 /** Bar fill color: success normally, warn from 80%, error from 95%. Shared with the composer badge. */
 export function usageBarColor(usedPercent: number): string {
   if (!Number.isFinite(usedPercent)) return 'var(--dsw-alias-label-dimmed)'
@@ -599,6 +600,41 @@ export function modelDefaultsSignature(
     .join('|')
 }
 
+/** Allow one forced read of a previously unsupported account per linked period. */
+export function takeLinkedUsageRetry(
+  retried: Set<string>, key: string, account: AccountStatus, usage: ProviderUsage | undefined, inflight: boolean,
+): boolean {
+  if (account.quotaLinked !== true || usage?.supported === true) {
+    retried.delete(key)
+    return false
+  }
+  if (usage?.supported !== false || inflight || retried.has(key)) return false
+  retried.add(key)
+  return true
+}
+
+export function AccountAuthActions({ provider, account, busy, t, onQuotaLogin, onLogout }: {
+  provider: SubscriptionProvider
+  account: AccountStatus
+  busy: boolean
+  t: SubscriptionsSectionInjected['t']
+  onQuotaLogin: () => void
+  onLogout: (revoke?: boolean) => void
+}) {
+  const showQuotaLogin = provider === 'qwen' && !busy
+  return <>
+    {showQuotaLogin && <button type="button" style={{ marginLeft: 'auto', flexShrink: 0 }} onClick={onQuotaLogin}>
+      {t(account.quotaLinked === true ? 'qwenQuotaRelogin' : 'qwenQuotaLogin')}
+    </button>}
+    <button type="button" style={{ marginLeft: showQuotaLogin ? 8 : 'auto', flexShrink: 0 }} onClick={() => onLogout()}>
+      {t('logout')}
+    </button>
+    {provider === 'google-ai-ultra' && <button type="button" onClick={() => onLogout(true)}>
+      {t('googleDisconnect')}
+    </button>}
+  </>
+}
+
 interface SettingsPreview {
   key: number
   providers?: StatusResponse['providers']
@@ -660,8 +696,10 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
   const activeProvider = selectedProvider ?? sortedProviders[0].id
   const [errors, setErrors] = useState<Partial<Record<SubscriptionProvider, string>>>({})
   const [manualDrafts, setManualDrafts] = useState<Record<SubscriptionProvider, string>>({
-    codex: '', claude: '', grok: '', copilot: '', 'google-ai-ultra': '',
+    codex: '', claude: '', grok: '', copilot: '', 'google-ai-ultra': '', kimi: '', glm: '', qwen: '',
   })
+  /** Qwen 千问AI平台 inference key draft; saved through the saveKey endpoint. */
+  const [qwenKeyDraft, setQwenKeyDraft] = useState('')
   /** Pending device-flow codes (copilot), shown while the attempt polls. */
   const [deviceCodes, setDeviceCodes] = useState<Partial<Record<SubscriptionProvider, { userCode: string; verificationUrl: string }>>>({})
   const [copiedCode, setCopiedCode] = useState<SubscriptionProvider | undefined>(undefined)
@@ -684,6 +722,7 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
   const pollersRef = useRef(new Map<SubscriptionProvider, ReturnType<typeof setInterval>>())
   /** Accounts with a `usage` call in flight; guards the auto-fetch effect against re-entry. */
   const usageInflightRef = useRef(new Set<string>())
+  const linkedUsageRetries = useRef(new Set<string>())
   /** Proxy config as last answered by `proxyGet`/`proxySet`. */
   const [proxy, setProxy] = useState<ProxyConfigView | undefined>(undefined)
   const [proxyLoadError, setProxyLoadError] = useState<string | undefined>(undefined)
@@ -864,26 +903,35 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
   // that vanished so a re-login refetches. A failed lookup does not auto-retry
   // — the per-account Refresh button is the retry path.
   useEffect(() => {
+    if (rpc === undefined) return
     const live = new Set<string>()
+    const retried = linkedUsageRetries.current
     for (const { id } of PROVIDERS) {
       if (id === 'google-ai-ultra') continue
       for (const account of statuses[id]?.accounts ?? []) {
         const key = `${id}:${account.key}`
         live.add(key)
-        if (usages[key] === undefined && usageErrors[key] === undefined) void loadUsage(id, account.key)
+        const usage = usages[key]
+        if (takeLinkedUsageRetry(retried, key, account, usage, usageInflightRef.current.has(key))) {
+          void loadUsage(id, account.key, true)
+        } else if (usage === undefined && usageErrors[key] === undefined) {
+          void loadUsage(id, account.key)
+        }
       }
     }
+    for (const key of retried) if (!live.has(key)) retried.delete(key)
     setUsages(prev => dropStale(prev, live))
     setUsageErrors(prev => dropStale(prev, live))
-  }, [statuses, usages, usageErrors, loadUsage])
+  }, [rpc, statuses, usages, usageErrors, loadUsage])
 
-  const login = useCallback(async (provider: SubscriptionProvider, method?: 'oauth' | 'keychain'): Promise<void> => {
+  const login = useCallback(async (provider: SubscriptionProvider, method?: 'oauth' | 'keychain', account?: string): Promise<void> => {
     if (rpc === undefined) return
     setProviderError(provider, undefined)
     try {
       const response = await callSubscriptionsAuth<LoginResponse>(rpc, 'login', {
         provider,
         ...method === undefined ? {} : { method },
+        ...account === undefined ? {} : { account },
       })
       if (typeof response.authorizeUrl === 'string' && response.authorizeUrl === '') {
         // Instant login (e.g. imported from Claude Code credentials)
@@ -936,6 +984,20 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
     }
     await refresh()
   }, [rpc, manualDrafts, setProviderError, refresh])
+
+  const saveQwenKey = useCallback(async (): Promise<void> => {
+    if (rpc === undefined) return
+    const key = qwenKeyDraft.trim()
+    if (key === '') return
+    setProviderError('qwen', undefined)
+    try {
+      await callSubscriptionsAuth<{ ok: true }>(rpc, 'saveKey', { provider: 'qwen', key })
+      if (mountedRef.current) setQwenKeyDraft('')
+      await refresh()
+    } catch (error) {
+      setProviderError('qwen', messageOf(error))
+    }
+  }, [rpc, qwenKeyDraft, setProviderError, refresh])
 
   const logout = useCallback(async (provider: SubscriptionProvider, account: string, display: string, name: string, revoke = false): Promise<void> => {
     if (rpc === undefined) return
@@ -1080,7 +1142,7 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
                 <p style={styles.statusLine}>{statusText(t, status)}{showingPreview && ` · ${t('checking')}`}</p>
               </div>
               <div className="dsh-subscription-provider-actions">
-                  {!busy && accounts.length === 0 && (
+                  {!busy && id !== 'qwen' && accounts.length === 0 && (
                     <button type="button" onClick={() => { void login(id) }}>
                       {t('login')}
                     </button>
@@ -1098,7 +1160,7 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
                       </button>
                     </>
                   )}
-                  {!busy && accounts.length > 0 && id !== 'claude' && (
+                  {!busy && accounts.length > 0 && id !== 'claude' && id !== 'qwen' && (
                     <div className="dsh-subscription-add-account">
                       <SettingHelp title={t('addAccount')} hint={t('addAccountHint')} t={t} />
                       <button type="button" onClick={() => { void login(id) }}>
@@ -1118,6 +1180,26 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
                   )}
               </div>
             </div>
+            {!busy && id === 'qwen' && (
+              <>
+                <div style={styles.manualRow}>
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    style={styles.manualInput}
+                    value={qwenKeyDraft}
+                    placeholder={t('qwenKeyPlaceholder')}
+                    onChange={event => setQwenKeyDraft(event.target.value)}
+                  />
+                  <button type="button" disabled={qwenKeyDraft.trim() === ''} onClick={() => { void saveQwenKey() }}>
+                    {accounts.length > 0 ? t('qwenKeyChange') : t('qwenKeySave')}
+                  </button>
+                </div>
+                <p style={styles.statusLine}>
+                  {status?.quotaLinked === true ? t('qwenQuotaLinked') : t('qwenKeyHint')}
+                </p>
+              </>
+            )}
             {id === 'google-ai-ultra' && <GoogleOAuthSettings status={status} rpc={rpc} t={t} refresh={refresh} />}
             {status?.detail !== undefined && status.detail !== '' && (
               <p style={styles.statusLine}>{status.detail}</p>
@@ -1130,7 +1212,7 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
               const usageError = usageErrors[usageKey]
               const display = account.account ?? account.key
               const sortedCredits = [...(usage?.resetCredits ?? [])].sort((a, b) => (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity))
-              const balance = id === 'codex' ? creditBalanceText(usage?.credits, t) : undefined
+              const balance = creditBalanceText(usage?.credits, t)
               const resetCount = sortedCredits.length === 1 ? t('resetCreditAvailable') : t('resetCreditsAvailable', { count: sortedCredits.length })
               const nextReset = sortedCredits.find(c => c.expiresAt === undefined || c.expiresAt > Date.now())
               const resetBlock = usage ? resetActionBlock(usage) : 'resetUseRefresh'
@@ -1158,17 +1240,10 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
                         {t('accountExpires', { date: new Date(account.expiresAt).toLocaleString() })}
                       </span>
                     )}
-                    <button
-                      type="button"
-                      style={{ marginLeft: 'auto', flexShrink: 0 }}
-                      onClick={() => { void logout(id, account.key, display, name) }}
-                    >
-                      {t('logout')}
-                    </button>
-                    {id === 'google-ai-ultra' && <button type="button"
-                      onClick={() => { void logout(id, account.key, display, name, true) }}>
-                      {t('googleDisconnect')}
-                    </button>}
+                    <AccountAuthActions provider={id} account={account} busy={busy} t={t}
+                      onQuotaLogin={() => { void login('qwen', undefined, account.key) }}
+                      onLogout={revoke => { void logout(id, account.key, display, name, revoke) }}
+                    />
                   </div>
                   {showUsage && (
                     <div style={styles.usage}>
@@ -1180,7 +1255,12 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
                         {usage?.supported !== false && <ProviderRefreshButton label={t('usageRefresh')}
                           disabled={usageLoading[usageKey] === true} onClick={() => { void loadUsage(id, account.key, true) }} />}
                       </div>
-                      {usage && <UsageFreshness usage={usage} t={t} />}
+                      {usage && usage.supported !== false && <UsageFreshness usage={usage} t={t} />}
+                      {usage?.supported === false && (
+                        <p style={styles.statusLine}>
+                          {t(id === 'qwen' ? 'qwenUsageNote' : 'quotaUnsupported')}
+                        </p>
+                      )}
                       {usage === undefined && usageError === undefined && (
                         <p style={styles.statusLine}>{t('usageLoading')}</p>
                       )}
@@ -1205,7 +1285,7 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
                           </div>
                         )
                       })}
-                      {id === 'codex' && (balance !== undefined || usage?.resetCredits !== undefined || (resetAccount === account.key && !!resetMessage)) && (
+                      {(balance !== undefined || usage?.resetCredits !== undefined || (resetAccount === account.key && !!resetMessage)) && (
                         <div className="subscriptions-credit-summary" style={styles.statusLine}>
                           {sortedCredits.length > 0 ? (
                             <details className="subscriptions-reset-credits">
@@ -1226,7 +1306,7 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
                                 {sortedCredits.map((credit, index) => (
                                   <div key={credit.id ?? index} className="subscriptions-reset-row">
                                     <span>{credit.expiresAt === undefined ? t('resetCreditExpiryUnknown') : t('resetCreditExpires', { date: new Date(credit.expiresAt).toLocaleString() })}</span>
-                                    {credit === nextReset && (
+                                    {id === 'codex' && credit === nextReset && (
                                       <button type="button" aria-disabled={resetDisabled}
                                         title={t(resetBusy ? 'resetUseChecking' : resetBlock ?? 'resetUseReady')}
                                         style={{ height: 22, minHeight: 22, padding: '0 7px',
@@ -1246,7 +1326,7 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
                           {resetAccount === account.key && resetMessage && <p role="status" style={styles.statusLine}>{resetMessage}</p>}
                         </div>
                       )}
-                      {id === 'codex' && usage?.resetCreditsError !== undefined && (
+                      {usage?.resetCreditsError !== undefined && (
                         <p style={styles.errorLine}>{t('resetCreditsError', { message: usage.resetCreditsError })}</p>
                       )}
                     </div>
@@ -1271,7 +1351,7 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
                 </div>
               </div>
             )}
-            {busy && deviceCode === undefined && (
+            {busy && deviceCode === undefined && MANUAL_CALLBACK_PROVIDERS.has(id) && (
               <details style={styles.manual}>
                 <summary>{t('manualSummary')}</summary>
                 <div style={styles.manualRow}>

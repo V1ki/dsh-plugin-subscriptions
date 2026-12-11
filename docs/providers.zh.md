@@ -153,3 +153,25 @@
 | Gemini Flash-Lite (Latest) | minimal、low、medium、high | low |
 
 内置目录固定，可通过 `models.google-ai-ultra` 覆盖。
+
+---
+
+## Kimi Code
+
+- **登录**：进入 **设置 → 订阅 → Kimi Code**，在浏览器中确认设备码。插件通过 Kimi Code CLI 在 `auth.kimi.com` 上的 OAuth 设备码流程授权，并在 refresh token 轮换时保存新凭据。
+- **推理与模型目录**：推理使用 `https://api.kimi.com/coding/v1/chat/completions`。模型目录从同一域名的 `GET /coding/v1/models` 读取，失败时回退到内置清单。工具回合会回传 `reasoning_content`，可选推理档取决于模型声明，例如 `low`、`high`、`max`。
+- **用量**：使用同一 OAuth token 请求 `GET /coding/v1/usages`。详见 [Kimi、GLM 与 Qwen 的实时额度](./usage-tracking.zh.md#kimiglm-与-qwen-的实时额度)。
+
+## GLM Coding Plan
+
+- **登录**：ZCode 浏览器授权会为账号获取或复用 `zcode-api-key`。登录前通过 [`glm.station`](./configuration-and-storage.zh.md#顶层配置项) 选择 `bigmodel`（国内，默认）或 `zai`（国际）。推理、目录和额度读取都使用已保存账号自己的站点。
+- **推理与模型目录**：Chat Completions 的基础地址为 `https://open.bigmodel.cn/api/coding/paas/v4` 或 `https://api.z.ai/api/coding/paas/v4`。插件从对应站点根地址的 `/api/paas/v4/models` 读取账号的 GLM-5 目录，失败时用内置清单兜底。支持的模型会发送 `thinking: { type: "enabled" }` 和 `low`、`high` 或 `max` 推理档。
+- **用量**：设置页展示站点返回的额度窗口和可用重置卡。详见 [Kimi、GLM 与 Qwen 的实时额度](./usage-tracking.zh.md#kimiglm-与-qwen-的实时额度)。
+
+Kimi 和 GLM 依赖各自 CLI 的授权流程，上游调整可能影响登录。GLM 签发的 Key 是否按预期扣减 Coding Plan 额度，需要用真实账号在账单中确认。
+
+## Qwen 千问AI平台
+
+- **接入**：在 Qwen 卡片中保存 [千问AI平台 API Key](https://platform.qianwenai.com/home/api-keys)。每把 Key 对应独立账号。前缀决定推理基础地址，`sk-sp-` 走 [Token Plan 端点](https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1)，`sk-ws-` 或 `sk-` 走[按量计费端点](https://maas.qianwenaiapi.com/compatible-mode/v1)。请使用千问AI平台签发的 Key。
+- **目录与额度**：保存 Key 后先用内置模型清单。在对应账号行点击**登录查询额度**，通过设备码关联控制台会话。会话有效时可发现该账号的模型列表，并[读取额度或余额](./usage-tracking.zh.md#kimiglm-与-qwen-的实时额度)。过期后在同一账号行重新授权即可，推理继续使用 API Key。
+- **模型选项**：可用 `models.qwen` 手工覆盖目录。Qwen3.8 等声明推理档的模型会在选择器中显示可选等级，例如 `low`、`medium`、`xhigh`。

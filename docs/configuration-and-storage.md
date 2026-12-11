@@ -14,7 +14,9 @@ Configure the plugin under its entry in your DSH composition (`name: dsh-plugin-
 - id: llm-subscriptions
   name: dsh-plugin-subscriptions
   config:
-    providers: [codex, claude, grok, copilot, google-ai-ultra]
+    providers: [codex, claude, grok, copilot, google-ai-ultra, kimi, glm, qwen]
+    # glm:
+    #   station: bigmodel
     # codexClientVersion: '0.153.4'
     streamIdleTimeoutMs: 300000
     claudePromptCacheTtl: 5m
@@ -44,7 +46,8 @@ Configure the plugin under its entry in your DSH composition (`name: dsh-plugin-
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `providers` | `('codex' \| 'claude' \| 'grok' \| 'copilot' \| 'google-ai-ultra')[]` | All five | Subset of provider routes to register. |
+| `providers` | `('codex' \| 'claude' \| 'grok' \| 'copilot' \| 'google-ai-ultra' \| 'kimi' \| 'glm' \| 'qwen')[]` | All eight | Subset of provider routes to register. |
+| `glm.station` | `'bigmodel' \| 'zai'` | `'bigmodel'` | Station for new GLM logins (China or international). Saved accounts keep their own station for inference, catalogs, and quota. |
 | `codexClientVersion` | `string` | Auto (npm `@openai/codex` latest, fallback `0.153.4`) | Explicit `client_version` sent to the Codex `/models` catalog endpoint. When set, takes precedence and disables automatic npm lookup. Requires restarting DSH after change. |
 | `streamIdleTimeoutMs` | `number` (≥ `1`) | `300000` (5 min) | Maximum provider idle time in milliseconds while a single stream read is outstanding. |
 | `claudePromptCacheTtl` | `'5m' \| '1h'` | `'5m'` | Default Anthropic prompt-cache lifetime for Claude main conversations. Can be overridden without restart in **Settings → Subscriptions → Claude → Manage** (`provider-settings.json`). Compaction and session-title requests stay on `5m`. |
@@ -59,7 +62,7 @@ Configure the plugin under its entry in your DSH composition (`name: dsh-plugin-
 
 ### `models.<provider>` Options
 
-Each provider (`codex`, `claude`, `grok`, `copilot`, `google-ai-ultra`) accepts an optional array of manual `ModelEntry` items. A non-empty list overrides live catalog discovery. For Google AI Ultra, any explicit list replaces the fixed catalog, and omitting the list uses the built-ins.
+Each provider (`codex`, `claude`, `grok`, `copilot`, `google-ai-ultra`, `kimi`, `glm`, `qwen`) accepts an optional array of manual `ModelEntry` items. A non-empty list overrides live catalog discovery. For Google AI Ultra, any explicit list replaces the fixed catalog, and omitting the list uses the built-ins.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -116,7 +119,8 @@ All persistent plugin state lives under `~/.dsh/plugins/subscriptions/` (resolve
 
 | Path | Mode | Contents | Safe to delete / reset? |
 | --- | --- | --- | --- |
-| `auth.json` | `0600` | OAuth access/refresh tokens, expiry timestamps, account keys, default-account pointers, and legacy key aliases for all five providers. On first read, if absent, automatically migrates and removes legacy `~/.dsh/plugins/router/auth.json`. | **Contains credentials.** Deleting logs out every subscription account. |
+| `auth.json` | `0600` | OAuth access/refresh tokens, expiry timestamps, account keys, default accounts, and legacy aliases for all eight providers. It also stores GLM plan keys, Qwen API keys, and optional Qwen console credentials for usage queries. On first read, if absent, automatically migrates and removes legacy `~/.dsh/plugins/router/auth.json`. | **Contains credentials.** Deleting logs out every subscription account. |
+| `kimi-device-id` | `0600` | Stable device ID used by Kimi login, token refresh, and inference. | A new ID is generated after deletion. |
 | `proxy.json` | `0600` | Optional plugin-scoped HTTP/HTTPS proxy URL, bypass list, and optional basic-auth username/password (the password is never returned to the browser). | **May contain proxy password.** Deleting disables the plugin proxy override and falls back to host routing. |
 | `provider-settings.json` | `0600` | UI-managed provider settings: provider/model display names, account aliases, pool participation and `poolModels` allowlists, independent account entries, visible model lists, Codex/Grok context window overrides, Codex subagent speed defaults, Claude `promptCacheTtl` override, Google AI Ultra OAuth credentials under `providers["google-ai-ultra"]`, and creation-time `toolHistory`. | Deleting removes saved UI preferences and the OAuth client configured in Settings. |
 | `model-defaults.json` | `0600` | Per-provider, per-model default reasoning effort overrides saved from **Edit model list**. | Safe to delete; models revert to following provider defaults. |

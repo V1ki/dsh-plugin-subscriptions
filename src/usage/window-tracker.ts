@@ -1,7 +1,7 @@
 /**
  * The usage window tracker turns observed quota snapshots
  * into window boundaries and places finished requests' token counts into
- * one aggregate entry per account, window kind and scope.
+ * one aggregate entry per account, window kind, scope and label.
  *
  * The tracker is pure and synchronous. It owns no clock, timer, file or
  * network access: every method takes the instant it applies at, and the
@@ -71,6 +71,7 @@ export interface WindowUsageEntry {
   /** Set only on Window 0 entries. */
   window0?: 'tracking-start' | 'cleared'
   scope?: string
+  label?: string
   /** Absent on Window 0. */
   startsAt?: number
   startSource: StartSource
@@ -100,6 +101,7 @@ export interface WindowUsageEntry {
 export interface ObservedWindow {
   kind: WindowKind
   scope?: string
+  label?: string
   /** False shows "reset time not reported". */
   resetReported: boolean
   /** The disclosed or nominal length, when known. */
@@ -110,6 +112,7 @@ export interface ObservedWindow {
 export interface HeldSum {
   kind: WindowKind
   scope?: string
+  label?: string
   countedFrom: number
   lastAddedAt: number
   models: Record<string, TokenCounts>
@@ -119,10 +122,11 @@ export interface HeldSum {
 
 /** One reported window of one account, followed across snapshots. Exported as a type so the store can validate restored state. */
 export interface SeriesState {
-  /** {@link seriesKey}: the provider's kind and scope; the identity of one reported window across snapshots. */
+  /** {@link seriesKey}: the identity of one reported window across snapshots. */
   key: string
   kind: WindowKind
   scope?: string
+  label?: string
   resetReported: boolean
   /** The disclosed or nominal length; an observed reset-to-reset length is not used for it. */
   lengthMs?: number
@@ -141,7 +145,7 @@ export interface SeriesState {
   open?: string
   /** End of the last real entry, when the series has no open entry . */
   lastEnd?: number
-  held?: Omit<HeldSum, 'kind' | 'scope'>
+  held?: Omit<HeldSum, 'kind' | 'scope' | 'label'>
   /**
    * The account's latest snapshot did not report this window (a renamed
    * scope, a model removed from a catalog, a bucket a provider
@@ -452,7 +456,7 @@ export class WindowTracker {
   observedWindows(provider: string, account: string): ObservedWindow[] {
     return (this.accounts.get(accountKey(provider, account))?.series ?? []).filter(series => series.absent !== true).map(series => ({
       kind: series.kind,
-      ...scopeField(series.scope),
+      ...windowNames(series),
       resetReported: series.resetReported,
       ...series.lengthMs === undefined ? {} : { lengthMs: series.lengthMs },
     }))
@@ -462,7 +466,7 @@ export class WindowTracker {
   heldSums(provider: string, account: string): HeldSum[] {
     return (this.accounts.get(accountKey(provider, account))?.series ?? []).flatMap(series => series.held === undefined ? [] : [{
       kind: series.kind,
-      ...scopeField(series.scope),
+      ...windowNames(series),
       ...structuredClone(series.held),
     }])
   }
@@ -551,7 +555,7 @@ export class WindowTracker {
   private addToPending(state: AccountState, model: string, counts: TokenCounts, at: number, day: string | undefined): string[] {
     const existing = this.lookup(state.pending)
     if (existing !== undefined && this.rejectsOverflow(state, model, counts, [existing])) return []
-    const pending = existing ?? this.createWindow0(state, 'pending', undefined, at)
+    const pending = existing ?? this.createWindow0(state, { kind: 'pending' }, at)
     state.pending = pending.id
     addTo(pending, model, counts, at, day)
     return [pending.id]
@@ -603,7 +607,7 @@ export class WindowTracker {
       series.held = { countedFrom: at, lastAddedAt: at, models: {} }
       return { sum: series.held }
     }
-    const window0 = this.createWindow0(state, series.kind, series.scope, at)
+    const window0 = this.createWindow0(state, series, at)
     this.attachWindow0(series, window0)
     return { sum: window0, id: window0.id }
   }
@@ -620,7 +624,7 @@ export class WindowTracker {
   /**
    * Pair each window of a snapshot with the account's existing series.
    *
-   * A series is identified by the provider's kind and scope ({@link seriesKey}).
+   * A series is identified by the provider's kind, scope and label ({@link seriesKey}).
    * Keying by order or by disclosed class instead would re-key a series when
    * a provider reorders windows or starts or stops disclosing `durationMs`
    * (Grok's legacy billing never does), and the abandoned series would keep
@@ -654,7 +658,7 @@ export class WindowTracker {
     if (series === undefined) {
       series = {
         key: seriesKey(window), kind: 'unclassified', resetReported: false, anchored: false, entryIds: [],
-        ...scopeField(window.scope),
+        ...windowNames(window),
         ...state.snapshotSeen ? { countFloor: at } : {},
       }
       state.series.push(series)
@@ -715,7 +719,7 @@ export class WindowTracker {
       const models: Record<string, TokenCounts> = {}
       addModels(models, pending.models, model => windowApplies(series, model, state.provider))
       if (Object.keys(models).length === 0) continue
-      const window0 = this.createWindow0(state, series.kind, series.scope, pending.countedFrom)
+      const window0 = this.createWindow0(state, series, pending.countedFrom)
       window0.models = models
       for (const [day, sums] of Object.entries(pending.days ?? {})) {
         const applicable = Object.fromEntries(Object.entries(sums).filter(([model]) => windowApplies(series, model, state.provider)))
@@ -880,11 +884,11 @@ export class WindowTracker {
   }
 
   /** A new open Window 0 counted from `at`; the caller attaches it. */
-  private createWindow0(state: AccountState, kind: EntryKind, scope: string | undefined, at: number): WindowUsageEntry {
+  private createWindow0(state: AccountState, window: Pick<WindowUsageEntry, 'kind' | 'scope' | 'label'>, at: number): WindowUsageEntry {
     return this.create(state, {
-      kind,
+      kind: window.kind,
       window0: this.clearedAt[state.provider] === undefined ? 'tracking-start' : 'cleared',
-      ...scopeField(scope),
+      ...windowNames(window),
       startSource: 'first-usage',
       countedFrom: at,
     })
@@ -908,7 +912,7 @@ export class WindowTracker {
   private openReal(state: AccountState, series: SeriesState, start: Start, countedFrom: number, reset?: number): WindowUsageEntry {
     const entry = this.create(state, {
       kind: series.kind,
-      ...scopeField(series.scope),
+      ...windowNames(series),
       ...start,
       ...reset === undefined ? {} : { resetsAt: reset, resetRange: [reset, reset] as [number, number] },
       countedFrom,
@@ -922,7 +926,7 @@ export class WindowTracker {
   }
 
   private create(state: AccountState, fields: Omit<WindowUsageEntry, 'v' | 'id' | 'provider' | 'account' | 'status' | 'models'>): WindowUsageEntry {
-    // Include the provider, account, kind, scope, startsAt and countedFrom: a
+    // Include the window names, start and countedFrom: a
     // window that reopens with the same start (an early reset there and
     // back) must not reuse a drained entry's id, which the store
     // de-duplicates by. Two processes give a chained entry the same id
@@ -931,7 +935,8 @@ export class WindowTracker {
     // process's own observation. The store merges identical ids when writing;
     // the usage view can merge different ids describing the same window.
     // The suffix separates same-instant entries still in memory only.
-    const base = [state.provider, state.account, fields.kind, fields.scope ?? '', fields.startsAt ?? ENTRY_ID.window0Start, fields.countedFrom]
+    const base = [state.provider, state.account, fields.kind, fields.scope ?? '', fields.startsAt ?? ENTRY_ID.window0Start,
+      fields.countedFrom, ...fields.label === undefined ? [] : [fields.label]]
       .map(part => encodeURIComponent(String(part))).join(ENTRY_ID.separator)
     let id = base
     for (let n = ENTRY_ID.firstDuplicate; this.entryById.has(id); n++) id = `${base}${ENTRY_ID.duplicateMark}${n}`
@@ -988,14 +993,13 @@ function accountKey(provider: string, account: string): string {
   return [provider, account].join(KEY_SEPARATOR)
 }
 
-/** The identity of one reported window: the provider's kind and scope (see `WindowTracker.matchSeries`). */
+/** The identity of one reported window (see `WindowTracker.matchSeries`). */
 function seriesKey(window: UsageWindow): string {
-  return [window.kind, window.scope ?? ''].join(KEY_SEPARATOR)
+  return [window.kind, window.scope ?? '', ...window.label === undefined ? [] : [window.label]].join(KEY_SEPARATOR)
 }
 
-/** `{ scope }` when there is one, so an unscoped object has no `scope` key (exactOptionalPropertyTypes, JSON). */
-function scopeField(scope: string | undefined): { scope?: string } {
-  return scope === undefined ? {} : { scope }
+function windowNames({ scope, label }: Pick<UsageWindow, 'scope' | 'label'>): Pick<UsageWindow, 'scope' | 'label'> {
+  return { ...scope === undefined ? {} : { scope }, ...label === undefined ? {} : { label } }
 }
 
 /**

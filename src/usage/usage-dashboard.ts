@@ -27,7 +27,7 @@ import { summarizeStored, type StoredSummary } from './service.js'
 import { combineModels, type DaySums, type ModelSums } from './usage-schema.js'
 import type { LoggedInAccount } from './usage-rpc.js'
 import type { ObservedWindow, TokenCounts, WindowUsageEntry } from './window-tracker.js'
-import { allWindowsOf, VIEW_KINDS, type ViewKind, type ViewMarker, type ViewWindow } from './window-view.js'
+import { allWindowsOf, VIEW_KINDS, windowOptionKey, type KindOption, type ViewKind, type ViewMarker, type ViewWindow } from './window-view.js'
 
 export const DASHBOARD_RANGES = ['7d', '30d', '90d', 'all'] as const
 export type DashboardRange = typeof DASHBOARD_RANGES[number]
@@ -108,15 +108,13 @@ export interface DashboardActiveWindowModel extends TokenTotals {
 
 export type DashboardCycleModel = DashboardActiveWindowModel
 
-export interface DashboardActiveWindow extends TokenTotals {
-  /** Stable unique key for React lists (`${provider}:${account}:${kind}:${scope ?? ''}:${countedFrom}`). */
+export interface DashboardActiveWindow extends TokenTotals, KindOption {
+  /** Stable unique key for React lists. */
   id: string
   provider: TrackedProvider
   account: string
   accountLabel?: string
   loggedIn: boolean
-  kind: ViewKind
-  scope?: string
   window0: boolean
   /** True for currently open/active cycles (`status === 'open'`); false for recent closed/ended-early historical cycles. */
   isCurrent: boolean
@@ -287,7 +285,7 @@ function betterCandidate(a: SeriesCandidate, b: SeriesCandidate): boolean {
 
 /**
  * Deduplicate daily per-model counts for one account across overlapping
- * `(kind, scope)` series.
+ * `(kind, scope, label)` series.
  */
 function deduplicateAccountDays(entries: readonly (WindowUsageEntry & { kind: ViewKind })[]): DaySums {
   interface SeriesBucket {
@@ -298,7 +296,7 @@ function deduplicateAccountDays(entries: readonly (WindowUsageEntry & { kind: Vi
   const bySeries = new Map<string, SeriesBucket>()
   for (const entry of entries) {
     if (entry.days === undefined) continue
-    const key = `${entry.kind}\u0000${entry.scope ?? ''}`
+    const key = windowOptionKey(entry)
     let bucket = bySeries.get(key)
     if (bucket === undefined) {
       bucket = { kind: entry.kind, ...entry.scope === undefined ? {} : { scope: entry.scope }, days: new Map() }
@@ -670,7 +668,8 @@ export function buildUsageDashboard(
       ...totals,
       share: winTotals.totalTokens > 0 ? totals.totalTokens / winTotals.totalTokens : 0,
     }))
-    const cycleId = `${provider}:${acct.key}:${win.kind}:${win.scope ?? ''}:${win.countedFrom}`
+    const baseId = `${provider}:${acct.key}:${win.kind}:${win.scope ?? ''}:${win.countedFrom}`
+    const cycleId = win.label === undefined ? baseId : `${baseId}:${encodeURIComponent(win.label)}`
     return {
       id: cycleId,
       provider,
@@ -679,6 +678,7 @@ export function buildUsageDashboard(
       loggedIn: acct.loggedIn,
       kind: win.kind,
       ...win.scope === undefined ? {} : { scope: win.scope },
+      ...win.label === undefined ? {} : { label: win.label },
       window0: win.window0,
       isCurrent: win.status === 'open',
       ...win.startsAt === undefined ? {} : { startsAt: win.startsAt },
@@ -729,7 +729,7 @@ export function buildUsageDashboard(
     if (kindDiff !== 0) return kindDiff
     const scopePresence = Number(a.scope !== undefined) - Number(b.scope !== undefined)
     if (scopePresence !== 0) return scopePresence
-    return (a.scope ?? '').localeCompare(b.scope ?? '')
+    return (a.scope ?? '').localeCompare(b.scope ?? '') || (a.label ?? '').localeCompare(b.label ?? '')
   }
 
   activeWindows.sort((a, b) => {

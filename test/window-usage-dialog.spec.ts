@@ -23,12 +23,19 @@ import {
   formatPercent,
   formatRelativeDuration,
   heatmapLevel,
+  kindValue,
+  parseKindValue,
+  providerAccentColor,
   quotaProgressTone,
+  TRACKED_PROVIDERS,
+  usageWindowLabel,
 } from '../src/client/usage-format.js'
+import { USAGE_TRACKED_PROVIDERS } from '../src/usage/constants.js'
+import { usageDashboardCss } from '../src/client/usage-dashboard-styles.js'
 import type { UsageDashboardResponse } from '../src/usage/usage-dashboard.js'
 
 const { SubscriptionsPage } = await import('../src/client/SubscriptionsPage.js')
-const { SubscriptionsSection } = await import('../src/client/SubscriptionsSection.js')
+const { AccountAuthActions, SubscriptionsSection, takeLinkedUsageRetry } = await import('../src/client/SubscriptionsSection.js')
 
 const tEn = (key: SubscriptionsKey, params: Record<string, unknown> = {}) =>
   en[key].replace(/\{(\w+)\}/g, (_, k) => String(params[k] ?? ''))
@@ -42,6 +49,54 @@ test('usage dashboard locales omit retired Antigravity labels', () => {
       assert.equal(Object.hasOwn(locale, key), false, key)
     }
   }
+})
+
+test('settings retries unsupported Qwen quota at most once per linked account', () => {
+  const retried = new Set<string>()
+  const linked = { key: 'A', isDefault: true, quotaLinked: true }
+  const unlinked = { key: 'B', isDefault: false, quotaLinked: false }
+  const unsupported = { supported: false }
+  assert.equal(takeLinkedUsageRetry(retried, 'qwen:A', linked, unsupported, true), false)
+  assert.equal(takeLinkedUsageRetry(retried, 'qwen:A', linked, unsupported, false), true)
+  for (let render = 0; render < 3; render += 1) {
+    assert.equal(takeLinkedUsageRetry(retried, 'qwen:A', linked, unsupported, false), false)
+    assert.equal(takeLinkedUsageRetry(retried, 'qwen:B', unlinked, unsupported, false), false)
+  }
+  const newlyLinked = { ...unlinked, quotaLinked: true }
+  assert.equal(takeLinkedUsageRetry(retried, 'qwen:B', newlyLinked, unsupported, false), true)
+  assert.equal(takeLinkedUsageRetry(retried, 'qwen:B', unlinked, unsupported, false), false)
+  assert.equal(takeLinkedUsageRetry(retried, 'qwen:B', newlyLinked, unsupported, false), true)
+  assert.equal(takeLinkedUsageRetry(retried, 'qwen:A', linked, { supported: true }, false), false)
+  assert.equal(takeLinkedUsageRetry(retried, 'qwen:A', linked, unsupported, false), true)
+})
+
+test('settings Qwen logout stays right-aligned while login is busy and copy says Add API key', () => {
+  for (const [t, addKey] of [[tEn, 'Add API key'], [tZh, '添加 API Key']] as const) {
+    const props = {
+      provider: 'qwen' as const, account: { key: 'key', isDefault: true, quotaLinked: true },
+      t, onQuotaLogin() {}, onLogout() {},
+    }
+    const busy = renderToStaticMarkup(createElement(AccountAuthActions, { ...props, busy: true }))
+    assert.ok(busy.includes(`margin-left:auto;flex-shrink:0">${t('logout')}`))
+    assert.ok(!busy.includes(t('qwenQuotaRelogin')))
+    const idle = renderToStaticMarkup(createElement(AccountAuthActions, { ...props, busy: false }))
+    assert.ok(idle.includes(t('qwenQuotaRelogin')))
+    assert.ok(idle.includes(`margin-left:8px;flex-shrink:0">${t('logout')}`))
+    assert.equal(t('qwenKeyChange'), addKey)
+  }
+})
+
+test('usage window formatting recognizes the inclusive monthly range and preserves model scopes', () => {
+  const day = 24 * 60 * 60_000
+  for (const t of [tEn, tZh]) {
+    for (const durationMs of [28 * day, 31 * day]) {
+      assert.equal(usageWindowLabel(t, { kind: 'other', usedPercent: 10, durationMs }), t('usageMonthly'))
+    }
+    assert.equal(usageWindowLabel(t, { kind: 'other', usedPercent: 10, durationMs: 27 * day }), t('usageWindow'))
+    assert.equal(usageWindowLabel(t, { kind: 'weekly', usedPercent: 10, scope: 'Opus' }), `${t('usageWeekly')} · Opus`)
+  }
+  const code = { kind: 'monthly', label: 'Code' } as const
+  assert.deepEqual(parseKindValue(kindValue(code)), code)
 })
 
 function sampleResponse(overrides: Partial<UsageDashboardResponse> = {}): UsageDashboardResponse {
@@ -310,6 +365,9 @@ function sampleResponse(overrides: Partial<UsageDashboardResponse> = {}): UsageD
       codex: { provider: 'codex', accounts: 1, from: now - 86_400_000, to: now, earlierHistory: false },
       claude: { provider: 'claude', accounts: 2, from: now - 172_800_000, to: now, earlierHistory: true },
       grok: { provider: 'grok', accounts: 0, earlierHistory: false },
+      kimi: { provider: 'kimi', accounts: 0, earlierHistory: false },
+      glm: { provider: 'glm', accounts: 0, earlierHistory: false },
+      qwen: { provider: 'qwen', accounts: 0, earlierHistory: false },
     },
     cleared: false,
     trackingStartedAt: now - 86_400_000 * 30,
@@ -518,6 +576,40 @@ test('ClearUsageHistoryDialog renders scope selector and Cancel button cleanly',
   assert.match(html, /<select[^>]*>/)
   assert.match(html, />Cancel<\/button>/)
   assert.match(html, />Clear history<\/button>/)
+})
+
+test('dashboard and clear history expose all six provider filters and monthly cycle labels', () => {
+  assert.deepEqual(TRACKED_PROVIDERS.map(entry => entry.id), USAGE_TRACKED_PROVIDERS)
+  assert.equal(new Set(TRACKED_PROVIDERS.map(entry => entry.colorVar)).size, 6)
+  const response = sampleResponse()
+  const routes = [['kimi', 'Kimi'], ['glm', 'GLM'], ['qwen', 'Qwen']] as const
+  const quotaCycles = routes.map(([provider], index) => ({
+    ...response.quotaCycles[0]!, id: provider, provider, kind: 'monthly' as const,
+    ...index === 0 ? { label: 'Code' } : {},
+  }))
+  const clearInfo = { ...response.clearInfo }
+  for (const [provider] of routes) {
+    clearInfo[provider] = { provider, accounts: 1, from: response.generatedAt - 1000, to: response.generatedAt, earlierHistory: false }
+  }
+  const state = reduce(initialUsageDashboardState(), {
+    type: 'loaded', response: { ...response, quotaCycles, activeWindows: quotaCycles, clearInfo },
+  })
+  const dashboard = renderToStaticMarkup(createElement(UsageDashboardView, {
+    state, t: tEn, onAction() {}, onOpenClear() {},
+  }))
+  const clear = renderToStaticMarkup(createElement(ClearUsageHistoryDialog, {
+    target: 'all', clearInfo, state: CLEAR_CONFIRM_OPEN, t: tEn, onTargetChange() {}, onCancel() {}, onConfirm() {},
+  }))
+  for (const [provider, name] of routes) {
+    assert.ok(dashboard.includes(`<span>${name}</span>`))
+    assert.ok(dashboard.includes(providerAccentColor(provider)))
+    assert.equal(usageDashboardCss.match(new RegExp(`--dsh-provider-${provider}:`, 'g'))?.length, 2)
+    assert.ok(clear.includes(`<option value="${provider}">${name}</option>`))
+    assert.ok(en.usageEmptyDashboardHint.includes(name) && zh.usageEmptyDashboardHint.includes(name))
+  }
+  assert.match(clear, /Stored usage windows of 6 account\(s\)/)
+  assert.match(dashboard, /Monthly \(3\)/)
+  assert.match(dashboard, /Monthly · Code/)
 })
 
 test('Quota cycle combo chart renders dual axes, handles missing quota % without plotting 0%, and pins cycle inspector', () => {

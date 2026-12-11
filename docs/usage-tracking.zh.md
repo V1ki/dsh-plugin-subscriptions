@@ -6,7 +6,7 @@
 
 ## 统计范围与隐私边界
 
-- **纳入统计的服务商**：`codex`、`claude` 和 `grok`（见 `src/usage/constants.ts` 中的 `USAGE_TRACKED_PROVIDERS`）。
+- **纳入统计的服务商**：`codex`、`claude`、`grok`、`kimi`、`glm` 与 `qwen`（见 `src/usage/constants.ts` 中的 `USAGE_TRACKED_PROVIDERS`）。
 - **排除的服务商**：**Copilot** 和 **Google AI Ultra** 不提供订阅用量/额度窗口接口，因此不纳入用量看板。
 - **隐私边界**：插件仅在 `~/.dsh/plugins/subscriptions/usage/` 下保存按模型与 UTC 自然日聚合的 token 计数、观测到的额度使用占比（`quotaUsedPercent`、`quotaPeakPercent`）及窗口边界元数据。**绝不**在此保存提示词、回复内容、凭据或逐请求日志；打开看板不会额外发起上游额度请求，也不做费用估算。
 
@@ -18,7 +18,7 @@
 ~/.dsh/plugins/subscriptions/usage/
 ├── meta.json                  # 开始统计时间与各服务商的清空截断时刻
 ├── meta.lock                  # 更新 meta.json 时的临时锁文件
-└── <provider>/                # codex | claude | grok
+└── <provider>/                # codex | claude | grok | kimi | glm | qwen
     ├── open.json              # 各账号当前处于打开状态的窗口条目
     ├── closed-YYYY.jsonl      # 按 UTC 年份追加写入的已关闭/提前结束窗口条目
     ├── pre-tracking.json      # 一次性折叠的 trackingStartedAt 之前各服务商 UTC 逐日历史汇总（v2）
@@ -58,6 +58,16 @@
 - **崩溃恢复（“已关闭优先”）**：关闭窗口时，先向 `closed-YYYY.jsonl` 追加条目，**随后**再重写 `open.json`。若两次写入之间崩溃导致同一窗口 ID 同时出现在两处，加载时以已关闭副本为准。
 - **清空历史（`clearProvider`）**：先向 `meta.json` 写入单调递增的 `clearedAt` 截断时间戳，再清理该 provider 的文件。即使其他进程内存里仍有未刷盘条目，或部分文件删除失败，所有 `countedFrom < clearedAt` 的条目都会立即隐藏，后续保存会自动重试清理。
 - **一次性历史会话折叠（`src/usage/pre-tracking.ts`）**：当宿主提供 `sessionQuery` 服务时，后台任务会一次性将 `trackingStartedAt` 之前的 DSH 会话历史折叠写入 `<provider>/pre-tracking.json`（`v2`），按服务商存储 UTC 逐日分桶（`days`，读取时由 `days` 推导各模型汇总 `models` 以保证一致；仅保留互斥基础分桶并按 `(turn, step)` 槽位去重，不记录账号/会话身份或 Claude `5m`/`1h` 缓存写入拆分）。这些逐日数据仅合入用量看板的 **全部账号** 视图（KPI、26 周热力图、每日趋势、模型/服务商分布及服务商胶囊），单账号视图与额度周期图仍仅统计台账数据。旧版 `v1` 文件（仅有按模型总计、无 `days`）仍可正常读取并会在后台重新扫描升级为 `v2`；缺少或带有无效时间戳的事件会被跳过，已清空服务商的历史逐日数据会被忽略。写入 `v2`（或清空）后，读取用量状态不再重新扫描 DSH 会话。
+
+## Kimi、GLM 与 Qwen 的实时额度
+
+| 服务商 | 数据来源 | 账号卡片显示内容 |
+| --- | --- | --- |
+| Kimi Code | `GET /coding/v1/usages` 和 `GET /coding/v1/me` | 5 小时窗口、旧套餐每周窗口、共享月度池及其中的 Code 份额、Extra Usage 钱包余额和套餐档位。 |
+| GLM Coding Plan | 对应站点的 `GET /api/monitor/usage/quota/limit` 和 `GET /api/biz/customer-package-reset/list` | 5 小时和每周 credits、MCP 月度窗口，以及上游返回的重置卡数量与到期时间。 |
+| Qwen 千问AI平台 | 完成**登录查询额度**后的控制台网关 | Token Plan 的月度或旧套餐每周额度、重置时间和可计算的剩余 credits。按量计费账号显示现金余额。 |
+
+Qwen 的推理 Key 用于发起模型请求。额度数据来自关联在同一账号上的控制台会话，会话过期时在该账号行重新授权。
 
 ## 实时用量胶囊与设置页缓存行为
 

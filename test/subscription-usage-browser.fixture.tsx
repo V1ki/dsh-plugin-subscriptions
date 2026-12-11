@@ -35,6 +35,9 @@ const rpc = { call: async (_channel: string, method: string, payload: { provider
     codex: { busy: false, accounts: [{ key: 'codex-test', isDefault: true }] },
     grok: { busy: false, displayName: grokDisplayName, accounts: [{ key: 'grok-test', isDefault: true }] },
     'google-ai-ultra': { busy: false, accounts: [{ key: 'ultra-test', isDefault: true }], oauthConfigured: true, oauthSource: 'default' },
+    kimi: { busy: false, accounts: [] },
+    glm: { busy: false, accounts: [] },
+    qwen: { busy: false, accounts: [] },
   } } }
   if (method.endsWith('.proxyGet')) return { ok: true, value: { enabled: false, url: '', bypass: [], passwordSet: false } }
   if (method.endsWith('.usage') && payload.provider === 'google-ai-ultra') document.documentElement.dataset.googleUsageRequested = 'true'

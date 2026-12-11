@@ -1,9 +1,8 @@
 /**
  * The single snapshot hook of the usage window tracker.
  *
- * Wrap the Settings fetcher table (also used by the Codex pool) so only a
- * completed provider fetch is observed. The other pool fetchers report
- * separately, preserving their existing timeout and account lookup.
+ * Wrap the shared Settings fetchers so each completed fetch is observed once.
+ * The Claude and Grok pool fetchers report separately.
  */
 import type { ProviderId } from '../auth/store.js'
 import { errorMessage } from '../http.js'

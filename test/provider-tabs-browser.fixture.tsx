@@ -13,6 +13,9 @@ state.providers = {
   grok: { busy: false, accounts: [] },
   copilot: { busy: false, accounts: [] },
   'google-ai-ultra': { busy: false, accounts: [], oauthConfigured: true, oauthSource: 'default', oauthClientSecretSet: false },
+  kimi: { busy: false, accounts: [] },
+  glm: { busy: false, accounts: [] },
+  qwen: { busy: false, accounts: [] },
 }
 let releaseStatus!: () => void
 const firstStatus = new Promise<void>(resolve => { releaseStatus = resolve })

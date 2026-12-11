@@ -18,6 +18,9 @@ export const usageDashboardCss = `
   --dsh-provider-codex: #10a37f;
   --dsh-provider-claude: #d97757;
   --dsh-provider-grok: #7c6cff;
+  --dsh-provider-kimi: #2563eb;
+  --dsh-provider-glm: #b45309;
+  --dsh-provider-qwen: #be185d;
 
   box-sizing: border-box;
   width: 100%;
@@ -172,6 +175,9 @@ body[data-ds-dark-theme] .dsh-usage-dashboard {
   --dsh-tok-output: #34d399;
   --dsh-tok-cache-read: #a78bfa;
   --dsh-tok-cache-write: #fbbf24;
+  --dsh-provider-kimi: #60a5fa;
+  --dsh-provider-glm: #fbbf24;
+  --dsh-provider-qwen: #f472b6;
   color-scheme: dark;
 }
 .dsh-usage-dashboard *,

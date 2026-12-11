@@ -23,16 +23,18 @@ export function formatCreditBalance(value: string): string {
   return negative ? `-${text}` : text
 }
 
-/** Display line for a disclosed positive Codex credit balance; undefined when absent or non-positive. */
+/** Display line for a disclosed credit or cash balance. */
 export function creditBalanceText(credits: CreditBalance | undefined, t: Translate): string | undefined {
   if (credits === undefined) return undefined
   if (credits.overageLimitReached === true) return t('creditsOverage')
   if (credits.unlimited) return t('creditsUnlimited')
   if (credits.balance !== undefined) {
     const amount = Number(credits.balance)
-    return Number.isFinite(amount) && amount > 0
-      ? t('creditsBalance', { balance: formatCreditBalance(credits.balance) })
-      : undefined
+    if (!Number.isFinite(amount) || amount <= 0) return undefined
+    const balance = formatCreditBalance(credits.balance)
+    return credits.unit === 'currency'
+      ? t('balanceCurrency', { currency: credits.currency ?? '', balance })
+      : t('creditsBalance', { balance })
   }
   return credits.hasCredits ? t('creditsAvailableUnknown') : undefined
 }
@@ -58,8 +60,13 @@ export function useQuotaClock(): number {
 }
 
 /** Availability is separate from the age of an existing quota snapshot. */
-export function quotaUnavailableText(usage: ProviderUsage | undefined, failed: boolean, t: Translate): string | undefined {
-  if (usage?.supported === false) return t('quotaUnsupported')
+export function quotaUnavailableText(
+  usage: ProviderUsage | undefined,
+  failed: boolean,
+  t: Translate,
+  provider?: string,
+): string | undefined {
+  if (usage?.supported === false) return provider === 'qwen' ? t('qwenQuotaShort') : t('quotaUnsupported')
   if (usage?.windows?.length) return undefined
   if (failed || usage?.refreshFailed) return t('quotaFailedNoData')
   return t('usageEmpty')
@@ -71,8 +78,8 @@ function validTimestamp(value: unknown): value is number {
 }
 
 /** Receipt time is diagnostic only: a successful RPC can still return an old cache. */
-export function usageFreshnessText(usage: ProviderUsage | undefined, failed: boolean, t: Translate, now = Date.now()): string {
-  const unavailable = quotaUnavailableText(usage, failed, t)
+export function usageFreshnessText(usage: ProviderUsage | undefined, failed: boolean, t: Translate, now = Date.now(), provider?: string): string {
+  const unavailable = quotaUnavailableText(usage, failed, t, provider)
   if (unavailable !== undefined) return unavailable
   const snapshot = usage!
   const time = validTimestamp(snapshot.fetchedAt)
@@ -87,7 +94,9 @@ export function usageFreshnessText(usage: ProviderUsage | undefined, failed: boo
   ].filter(Boolean).join(' · ')
 }
 
-export function UsageFreshness({ usage, failed = false, t }: { usage: ProviderUsage | undefined; failed?: boolean; t: Translate }) {
+export function UsageFreshness({ usage, failed = false, t, provider }: {
+  usage: ProviderUsage | undefined; failed?: boolean; t: Translate; provider?: string
+}) {
   const now = useQuotaClock()
-  return <p style={{ margin: '4px 0', fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }}>{usageFreshnessText(usage, failed, t, now)}</p>
+  return <p style={{ margin: '4px 0', fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }}>{usageFreshnessText(usage, failed, t, now, provider)}</p>
 }

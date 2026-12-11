@@ -163,6 +163,18 @@ test('device flow: a malformed device-code response fails the start', async () =
   assert.equal(manager.isBusy('copilot'), false)
 })
 
+test('device flow: both verification URLs must use HTTPS', async () => {
+  for (const field of ['verification_uri', 'verification_uri_complete'] as const) {
+    const { fetchFn, bodies } = fakeFetch({
+      [DEVICE_CODE_URL]: [{ ...DEVICE_CODE, [field]: 'http://example.invalid/device' }],
+    })
+    const manager = new DeviceFlowManager()
+    await assert.rejects(manager.start('copilot', { ...spec(fetchFn), preferCompleteUri: true }), /HTTPS URL/)
+    assert.equal(manager.isBusy('copilot'), false)
+    assert.deepEqual(bodies(TOKEN_URL), [])
+  }
+})
+
 test('device flow: a transport failure before the device code is retried', async () => {
   const { fetchFn, bodies } = fakeFetch({
     [DEVICE_CODE_URL]: [new Error('read ECONNRESET'), DEVICE_CODE],

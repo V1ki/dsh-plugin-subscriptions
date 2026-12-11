@@ -11,7 +11,7 @@ const css = registerHooks({ load(url, context, nextLoad) {
     ? { format: 'module', source: 'export default {}', shortCircuit: true }
     : nextLoad(url, context)
 } })
-const { AccountWindows, CodexExhaustionNotice, compactSegment, createCurrentModelReader, enabledBadgeRoster, previewWindows,
+const { AccountUsageDetails, AccountWindows, CodexExhaustionNotice, compactSegment, createCurrentModelReader, enabledBadgeRoster, previewWindows,
   collapsedDisplays, expandedDisplays, retainSubscriptionSelection, usageBadgeIcon } = await import('../src/client/SubscriptionUsageBadge.js')
 const { ImageGenerateToolview } = await import('../src/client/ImageGenerateToolview.js')
 const { VideoGenerateToolview } = await import('../src/client/VideoGenerateToolview.js')
@@ -147,6 +147,33 @@ test('rendered account keeps other windows in a closed native disclosure with lo
     assert.ok(html.includes(translate('usageBadgeCurrent')))
     assert.ok(html.indexOf('gemini-model-59') < html.indexOf('<details'))
     assert.ok(html.includes('gemini-model-58'))
+  }
+})
+
+test('expanded badge renders Kimi and Qwen balances, monthly labels and the Qwen link prompt', () => {
+  for (const dictionary of [en, zh]) {
+    const translate = (key: keyof typeof en, params?: Record<string, unknown>) =>
+      dictionary[key].replace(/\{(\w+)\}/g, (_, name: string) => String(params?.[name] ?? ''))
+    const monthly = { kind: 'other', usedPercent: 25, durationMs: 30 * 24 * 60 * 60_000 } as const
+    const html = renderToStaticMarkup(createElement(AccountWindows, {
+      windows: [monthly, { ...monthly, label: 'Code' }], model: 'k3', translate,
+    }))
+    assert.ok(html.includes(`>${dictionary.usageMonthly}</dt>`))
+    assert.ok(html.includes(`>${dictionary.usageMonthly} · Code</dt>`))
+    const kimi = renderToStaticMarkup(createElement(AccountUsageDetails, {
+      provider: 'kimi', failed: false, translate,
+      usage: { supported: true, credits: { hasCredits: true, unlimited: false, balance: '0.01', unit: 'currency', currency: 'CNY' } },
+    }))
+    assert.ok(kimi.includes(translate('balanceCurrency', { balance: '0.01', currency: 'CNY' })))
+    const qwen = renderToStaticMarkup(createElement(AccountUsageDetails, {
+      provider: 'qwen', failed: false, translate,
+      usage: { supported: true, credits: { hasCredits: true, unlimited: false, balance: '800' } },
+    }))
+    assert.ok(qwen.includes(translate('creditsBalance', { balance: '800' })))
+    const unlinked = renderToStaticMarkup(createElement(AccountUsageDetails, {
+      provider: 'qwen', failed: false, translate, usage: { supported: false },
+    }))
+    assert.ok(unlinked.includes(dictionary.qwenQuotaShort))
   }
 })
 

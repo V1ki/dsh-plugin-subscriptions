@@ -25,6 +25,34 @@ import type {} from '@deepseek-ai/dsh-web'
 import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { OAuthFlowManager, type OAuthAttempt } from './auth/oauth-flow.js'
 import { DeviceFlowManager, type DeviceAttempt } from './auth/device-flow.js'
+import {
+  completeKimiLogin,
+  fetchKimiIdentity,
+  fetchKimiModels,
+  isKimiPermanentRefreshError,
+  KIMI_API_BASE,
+  KIMI_PREEMPT_MS,
+  kimiDeviceFlow,
+  kimiHeaders,
+  refreshKimi,
+} from './auth/kimi.js'
+import {
+  isQwenPermanentRefreshError,
+  QWEN_STANDARD_BASE,
+  QWEN_USER_AGENT,
+  qwenSessionFromKey,
+  refreshQwen,
+} from './auth/qwen.js'
+import { isGlmPermanentRefreshError, refreshGlm, startGlmLogin } from './auth/zcode.js'
+import { fetchGlmUsage } from './providers/glm-usage.js'
+import { fetchGlmModels } from './providers/glm-models.js'
+import { fetchKimiUsage } from './providers/kimi-usage.js'
+import { exchangeQwenCliToken, listQwenConsoleModels, startQwenConsoleLogin } from './auth/qwen-console.js'
+import type { QwenConsoleAttempt } from './auth/qwen-console.js'
+import { fetchQwenUsage } from './providers/qwen-usage.js'
+import type { GlmLoginAttempt } from './auth/zcode.js'
+import { ChatSubscriptionAdapter } from './providers/chat-subscription.js'
+import type { ChatSubscriptionReasoning, ChatSubscriptionSession } from './providers/chat-subscription.js'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { readClaudeCodeCredentials, refreshClaudeSynced } from './auth/claude-code-creds.js'
@@ -50,11 +78,12 @@ import {
 import {
   accountKeyOf,
   deleteAccountSession,
-  listAccounts,
   getAccountSession,
+  listAccounts,
   resolveAccountKey,
   saveAccountSession,
   setDefaultAccount,
+  updateAccountSession,
   PROVIDER_IDS,
 } from './auth/store.js'
 import type {
@@ -62,8 +91,11 @@ import type {
   CodexSession,
   CopilotSession,
   GoogleAiUltraSession,
+  GlmSession,
   GrokSession,
+  KimiSession,
   ProviderId,
+  QwenSession,
   StoredSession,
 } from './auth/store.js'
 import { DISCOVERY_TIMEOUT_MS, validateModels, withTimeout } from './providers/common.js'
@@ -204,7 +236,15 @@ export interface Config {
     grok?: ModelEntry[]
     copilot?: ModelEntry[]
     'google-ai-ultra'?: ModelEntry[]
+    kimi?: ModelEntry[]
+    glm?: ModelEntry[]
+    qwen?: ModelEntry[]
   }
+  /**
+   * GLM Coding Plan station. `bigmodel` (mainland, bigmodel.cn) is the
+   * default; `zai` targets the international z.ai account system. New logins follow this choice. Saved accounts keep their station.
+   */
+  glm?: { station?: 'bigmodel' | 'zai' }
   /** Google AI Ultra Desktop OAuth credentials and optional Interactions API base URL. */
   googleAiUltra?: GoogleAiUltraConfig
   /** Same-subscription account pools (and optional extra tier models). */
@@ -226,7 +266,7 @@ export interface Config {
   }
 }
 
-const providerIdSchema = z.union(['codex', 'claude', 'grok', 'copilot', 'google-ai-ultra'])
+const providerIdSchema = z.union(['codex', 'claude', 'grok', 'copilot', 'google-ai-ultra', 'kimi', 'glm', 'qwen'])
 const modelEntrySchema: z<ModelEntry> = z.object({
   id: z.string().required(),
   name: z.string(),
@@ -243,7 +283,9 @@ const poolMemberSchema: z<PoolMemberRef> = z.object({
 })
 
 export const Config: z<Config> = z.object({
-  providers: z.array(providerIdSchema).default(['codex', 'claude', 'grok', 'copilot', 'google-ai-ultra']),
+  providers: z.array(providerIdSchema).default([
+    'codex', 'claude', 'grok', 'copilot', 'google-ai-ultra', 'kimi', 'glm', 'qwen',
+  ]),
   codexClientVersion: z.string(),
   streamIdleTimeoutMs: z.number().min(1).default(DEFAULT_STREAM_IDLE_TIMEOUT_MS),
   claudePromptCacheTtl: z.union(['5m', '1h']).default(DEFAULT_PROMPT_CACHE_TTL),
@@ -258,6 +300,12 @@ export const Config: z<Config> = z.object({
     grok: z.array(modelEntrySchema),
     copilot: z.array(modelEntrySchema),
     'google-ai-ultra': z.union([z.array(modelEntrySchema)]),
+    kimi: z.array(modelEntrySchema),
+    glm: z.array(modelEntrySchema),
+    qwen: z.array(modelEntrySchema),
+  }),
+  glm: z.object({
+    station: z.union(['bigmodel', 'zai']).default('bigmodel'),
   }),
   googleAiUltra: z.object({
     clientId: z.string(),
@@ -303,10 +351,97 @@ const DEFAULT_MODELS: Record<ProviderId, ModelEntry[]> = {
     { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', inputModalities: ['text', 'image'] },
   ],
   'google-ai-ultra': GOOGLE_AI_ULTRA_MODELS,
+  // Static fallback only; the authenticated /coding/v1/models response wins.
+  kimi: [
+    { id: 'kimi-for-coding', name: 'Kimi for Coding (K2.8)', contextWindow: 1_048_576 },
+    { id: 'kimi-for-coding-highspeed', name: 'Kimi for Coding Highspeed', contextWindow: 262_144 },
+    { id: 'k3', name: 'K3', contextWindow: 1_048_576 },
+    { id: 'k3-256k', name: 'K3 256K', contextWindow: 262_144 },
+    { id: 'k3.1-pro', name: 'K3.1 Pro', contextWindow: 1_048_576 },
+    { id: 'k3.1-pro-highspeed', name: 'K3.1 Pro Highspeed', contextWindow: 1_048_576 },
+  ],
+  // Static fallback; `GET /api/paas/v4/models` replaces it after login.
+  glm: [
+    { id: 'glm-5.4', name: 'GLM-5.4', contextWindow: 1_000_000, maxTokens: 128_000,
+      inputModalities: ['text', 'image'] },
+    { id: 'glm-5.3', name: 'GLM-5.3', contextWindow: 1_000_000, maxTokens: 128_000 },
+    { id: 'glm-5.3-flash', name: 'GLM-5.3 Flash', contextWindow: 1_000_000, maxTokens: 128_000,
+      inputModalities: ['text', 'image'] },
+  ],
+  // 千问AI平台 has no GET /models; this is the documented fallback catalog.
+  // The console catalog (ListModelSeries) replaces it after the quota login,
+  // which is how preview models such as qwen4-max-preview appear.
+  qwen: [
+    { id: 'qwen4-max-preview', name: 'Qwen4 Max Preview', contextWindow: 1_000_000, maxTokens: 131_072 },
+    { id: 'qwen4-max', name: 'Qwen4 Max', contextWindow: 1_000_000, maxTokens: 131_072 },
+    { id: 'qwen3.8-max', name: 'Qwen3.8 Max', contextWindow: 1_000_000, maxTokens: 131_072 },
+    { id: 'qwen3.8-flash', name: 'Qwen3.8 Flash', contextWindow: 1_000_000, maxTokens: 131_072 },
+    { id: 'qwen3.7-plus', name: 'Qwen3.7 Plus', contextWindow: 1_000_000, maxTokens: 131_072 },
+    { id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro', contextWindow: 1_000_000, maxTokens: 393_216 },
+  ],
+}
+
+/**
+ * Kimi Code thinking depths: K3.1/K3/K2.8 Preview take low|high|max (default
+ * high, K2.8 Preview max); K2.7 Code Highspeed is fixed-on and has no levels.
+ */
+const KIMI_REASONING = [
+  { id: 'low', name: 'Low' },
+  { id: 'high', name: 'High' },
+  { id: 'max', name: 'Max' },
+] as const
+
+/** @internal Exported for tests only. */
+export function kimiReasoning(model: string): ChatSubscriptionReasoning | undefined {
+  switch (model) {
+    case 'k3.1-pro':
+    case 'k3.1-pro-highspeed':
+    case 'k3':
+    case 'k3-256k':
+      return { efforts: KIMI_REASONING, defaultEffort: 'high', body: effort => ({ reasoning_effort: effort }) }
+    case 'kimi-for-coding':
+      return { efforts: KIMI_REASONING, defaultEffort: 'max', body: effort => ({ reasoning_effort: effort }) }
+    default:
+      return undefined
+  }
+}
+
+/** GLM-5.3 always thinks; the effort level selects low|high|max depth. */
+const GLM_REASONING = [
+  { id: 'low', name: 'Low' },
+  { id: 'high', name: 'High' },
+  { id: 'max', name: 'Max' },
+] as const
+
+/** @internal Exported for tests only. */
+export function glmReasoning(model: string): ChatSubscriptionReasoning | undefined {
+  if (!/^glm-5(?:[.-]|$)/i.test(model) || /-legal$/i.test(model)) return undefined
+  return {
+    efforts: GLM_REASONING,
+    defaultEffort: 'max',
+    body: effort => ({ thinking: { type: 'enabled' }, reasoning_effort: effort }),
+  }
+}
+
+/**
+ * 千问AI平台 exposes low|medium|xhigh directly on Qwen3.8 (default xhigh);
+ * other catalog entries keep the provider default.
+ */
+const QWEN_REASONING = [
+  { id: 'low', name: 'Low' },
+  { id: 'medium', name: 'Medium' },
+  { id: 'xhigh', name: 'Extra High' },
+] as const
+
+/** @internal Exported for tests only. */
+export function qwenReasoning(model: string): ChatSubscriptionReasoning | undefined {
+  if (!model.startsWith('qwen4') && !model.startsWith('qwen3.8') && model !== 'deepseek-v4-pro') return undefined
+  return { efforts: QWEN_REASONING, defaultEffort: 'xhigh', body: effort => ({ reasoning_effort: effort }) }
 }
 
 /** Validate and detach the model catalog for every provider. */
-function resolveCatalog(models: Config['models']): Record<ProviderId, ModelEntry[]> {  const resolve = (provider: ProviderId): ModelEntry[] => {
+function resolveCatalog(models: Config['models']): Record<ProviderId, ModelEntry[]> {
+  const resolve = (provider: ProviderId): ModelEntry[] => {
     const configured = models?.[provider]
     // An explicit Google AI Ultra list replaces its fixed catalog. Other
     // providers' discovery settings treat omitted and empty lists alike.
@@ -320,6 +455,9 @@ function resolveCatalog(models: Config['models']): Record<ProviderId, ModelEntry
     grok: resolve('grok'),
     copilot: resolve('copilot'),
     'google-ai-ultra': resolve('google-ai-ultra'),
+    kimi: resolve('kimi'),
+    glm: resolve('glm'),
+    qwen: resolve('qwen'),
   }
 }
 
@@ -337,6 +475,9 @@ function accountOf(provider: ProviderId, session: StoredSession | undefined): st
     case 'grok': return (session as GrokSession).account
     case 'copilot': return (session as CopilotSession).account
     case 'google-ai-ultra': return (session as GoogleAiUltraSession).account ?? (session as GoogleAiUltraSession).name
+    case 'kimi': return (session as KimiSession).account
+    case 'glm': return (session as GlmSession).account
+    case 'qwen': return (session as QwenSession).account
   }
 }
 
@@ -347,7 +488,27 @@ function planOf(provider: ProviderId, session: StoredSession): string | undefine
     case 'claude': return (session as ClaudeSession).subscriptionType
     case 'grok': return undefined
     case 'copilot': return undefined
+    case 'kimi': return undefined
+    case 'glm': return (session as GlmSession).station
+    case 'qwen': return (session as QwenSession).plan
   }
+}
+
+function activeQwenConsole(session: QwenSession): QwenSession['console'] {
+  const console = session.console
+  return console !== undefined && console.expiresAt > Date.now() ? console : undefined
+}
+
+/** Keep a late gateway exchange from replacing a newer console login or token. */
+async function persistQwenCliToken(account: string, session: QwenSession, cliAccessToken: string): Promise<void> {
+  const previous = session.console
+  await updateAccountSession('qwen', account, current => {
+    const console = current.console
+    if (console === undefined || previous === undefined || current.accessToken !== session.accessToken
+      || console.accessToken !== previous.accessToken || console.expiresAt !== previous.expiresAt
+      || console.cliAccessToken !== previous.cliAccessToken) return undefined
+    return { ...current, console: { ...console, cliAccessToken } }
+  })
 }
 
 /**
@@ -384,6 +545,18 @@ export class SubscriptionsAuthController implements AuthController {
 
   /** In-flight OAuth completions, one per provider at most. */
   private completions = new Map<ProviderId, Promise<void>>()
+
+  /**
+   * In-flight ZCode login (GLM). Its polling runs against the official
+   * CLI flow instead of the loopback engine, so it is tracked separately;
+   * `busy` must include it or the Settings card would stop polling while the
+   * user completes the browser step.
+   */
+  private zcodeLogins = new Map<ProviderId, GlmLoginAttempt>()
+  /** In-flight Qwen console login (quota reads only; inference stays key-based). */
+  private qwenConsoleLogins = new Map<ProviderId, QwenConsoleAttempt>()
+  /** Reserve the login slot before reading accounts or contacting the provider. */
+  private loginStarts = new Map<ProviderId, AbortController>()
 
   /**
    * Per-provider claim counter. Everything that takes ownership of a
@@ -435,6 +608,8 @@ export class SubscriptionsAuthController implements AuthController {
      */
     private readonly onUsageForced?: (provider: ProviderId, account: string) => void,
     private readonly googleCooldowns?: GoogleAllowanceCooldowns,
+    /** Which ZCode station the GLM login and inference use. */
+    private readonly glmStation: () => 'bigmodel' | 'zai' = () => 'bigmodel',
   ) {}
 
   prepareReset(account: string, signal: AbortSignal) {
@@ -480,16 +655,32 @@ export class SubscriptionsAuthController implements AuthController {
     const detail = this.lastError.get(provider)
     const clientVersion = await this.clientVersions[provider]?.()
     return {
-      busy: this.flows.isBusy(provider) || this.deviceFlows.isBusy(provider) || this.finalizing.has(provider),
+      ...provider === 'qwen'
+        ? { quotaLinked: entries.some(({ session }) => {
+          const console = (session as QwenSession).console
+          return console !== undefined && console.expiresAt > Date.now()
+        }) }
+        : {},
+      busy: this.flows.isBusy(provider) || this.deviceFlows.isBusy(provider)
+        || this.zcodeLogins.has(provider) || this.qwenConsoleLogins.has(provider)
+        || this.finalizing.has(provider)
+        || this.loginStarts.has(provider),
       accounts: entries.map(({ key, session }, index) => {
         const account = accountOf(provider, session)
         const plan = planOf(provider, session)
         return {
           key,
           isDefault: index === 0,
-          expiresAt: session.expiresAt,
+          // A static platform key has no real expiry; do not show a fake one.
+          ...provider === 'qwen' ? {} : { expiresAt: session.expiresAt },
           ...account === undefined ? {} : { account },
           ...plan === undefined ? {} : { plan },
+          ...provider === 'qwen'
+            ? { quotaLinked: (() => {
+              const console = (session as QwenSession).console
+              return console !== undefined && console.expiresAt > Date.now()
+            })() }
+            : {},
         }
       }),
       ...detail === undefined ? {} : { detail },
@@ -497,7 +688,7 @@ export class SubscriptionsAuthController implements AuthController {
     }
   }
 
-  async login(provider: ProviderId, method?: LoginMethod): Promise<{ authorizeUrl: string; userCode?: string }> {
+  async login(provider: ProviderId, method?: LoginMethod, account?: string): Promise<{ authorizeUrl: string; userCode?: string }> {
     if (provider === 'claude' && method !== 'oauth') {
       const imported = this.readClaudeCreds()
       if (imported !== undefined) {
@@ -529,6 +720,71 @@ export class SubscriptionsAuthController implements AuthController {
       const attempt = await this.flows.start('claude', claudeFlow)
       this.completions.set('claude', this.complete('claude', attempt, this.claim('claude')))
       return { authorizeUrl: attempt.authorizeUrl }
+    }
+    if (provider === 'kimi') {
+      // Device flow: the UI shows the user code while the background task
+      // polls the provider's OAuth host for the token pair.
+      const attempt = await this.deviceFlows.start(provider, await kimiDeviceFlow())
+      this.beginFinalizing(provider)
+      this.completions.set(provider, this.completeKimiDevice(attempt))
+      return { authorizeUrl: attempt.verificationUrl, userCode: attempt.userCode }
+    }
+    if (provider === 'qwen') {
+      // Inference is key-based; this browser flow only connects the console
+      // session that can read quota.
+      if (this.qwenConsoleLogins.has(provider) || this.loginStarts.has(provider)) {
+        throw new Error('a qwen console login attempt is already in progress')
+      }
+      const start = new AbortController()
+      this.loginStarts.set(provider, start)
+      const claim = this.claim(provider)
+      try {
+        const accounts = await listAccounts(provider)
+        start.signal.throwIfAborted()
+        if (accounts.length === 0) {
+          throw new BadRequest('Save the Qwen API key first, then log in to read quota')
+        }
+        const selected = account === undefined
+          ? (accounts.length === 1 ? accounts[0] : undefined)
+          : accounts.find(entry => entry.key === account)
+        if (selected === undefined) {
+          throw new BadRequest('Choose which Qwen account this quota login belongs to')
+        }
+        const attempt = await startQwenConsoleLogin({ signal: start.signal })
+        if (this.claims.get(provider) !== claim) {
+          attempt.cancel()
+          throw new Error('login cancelled')
+        }
+        this.qwenConsoleLogins.set(provider, attempt)
+        this.beginFinalizing(provider)
+        this.completions.set(provider, this.completeQwenConsole(attempt, selected.key, claim))
+        return { authorizeUrl: attempt.authorizeUrl }
+      } finally {
+        if (this.loginStarts.get(provider) === start) this.loginStarts.delete(provider)
+      }
+    }
+    if (provider === 'glm') {
+      // ZCode server-mediated flow: the browser completes against the station's
+      // own callback; the plugin polls the flow and then mints the plan key.
+      if (this.zcodeLogins.has(provider) || this.loginStarts.has(provider)) {
+        throw new Error('a glm login attempt is already in progress')
+      }
+      const start = new AbortController()
+      this.loginStarts.set(provider, start)
+      const claim = this.claim(provider)
+      try {
+        const attempt = await startGlmLogin(this.glmStation(), { signal: start.signal })
+        if (this.claims.get(provider) !== claim) {
+          attempt.cancel()
+          throw new Error('login cancelled')
+        }
+        this.zcodeLogins.set(provider, attempt)
+        this.beginFinalizing(provider)
+        this.completions.set(provider, this.completeGlm(attempt, claim))
+        return { authorizeUrl: attempt.authorizeUrl }
+      } finally {
+        if (this.loginStarts.get(provider) === start) this.loginStarts.delete(provider)
+      }
     }
     if (provider === 'copilot') {
       // Device flow: no redirect URI — the UI shows the user code while the
@@ -623,6 +879,116 @@ export class SubscriptionsAuthController implements AuthController {
     }
   }
 
+  /** Drive one Kimi device grant to a stored session. */
+  private async completeKimiDevice(attempt: DeviceAttempt): Promise<void> {
+    const provider = 'kimi'
+    const claim = this.claim(provider)
+    try {
+      const tokens = await attempt.waitTokens()
+      const session = completeKimiLogin(tokens)
+      if (this.claims.get(provider) !== claim) return
+      if (session.account === undefined) {
+        const identity = await fetchKimiIdentity(session)
+        if (identity !== undefined) session.account = identity
+      }
+      if (this.claims.get(provider) !== claim) return
+      const account = await this.persist(provider, session)
+      this.lastError.delete(provider)
+      this.onAuthChanged(provider, account)
+    } catch (error) {
+      if (this.claims.get(provider) !== claim) return
+      if (!(error instanceof Error && error.message === 'login cancelled')) {
+        this.lastError.set(provider, errorChain(error))
+      }
+    } finally {
+      this.endFinalizing(provider)
+    }
+  }
+
+  /** Merge a finished console login into the Qwen key session (quota only). */
+  private async completeQwenConsole(attempt: QwenConsoleAttempt, account: string, claim: number): Promise<void> {
+    try {
+      const credentials = await attempt.wait()
+      if (this.claims.get('qwen') !== claim) return
+      const current = await getAccountSession('qwen', account) as QwenSession | undefined
+      // The account may already be gone (logout) when the flow completes.
+      if (current === undefined) return
+      let cliAccessToken: string | undefined
+      try {
+        cliAccessToken = await exchangeQwenCliToken(credentials.accessToken)
+      } catch {
+        // Usage will retry the exchange with the stored device token.
+      }
+      const console = { ...credentials, ...cliAccessToken === undefined ? {} : { cliAccessToken } }
+      // The exchange is a network call: logout or key replacement may have
+      // happened since the snapshot above. Apply the console fields only, and
+      // only when the account and its inference key are still the same.
+      const wrote = await updateAccountSession('qwen', account, candidate => {
+        if (this.claims.get('qwen') !== claim) return undefined
+        if (candidate.accessToken !== current.accessToken) return undefined
+        return { ...candidate, console }
+      })
+      if (!wrote) return
+      this.lastError.delete('qwen')
+      this.onAuthChanged('qwen', account)
+    } catch (error) {
+      if (this.claims.get('qwen') !== claim) return
+      if (!(error instanceof Error && error.message === 'login cancelled')) {
+        this.lastError.set('qwen', errorChain(error))
+      }
+    } finally {
+      if (this.qwenConsoleLogins.get('qwen') === attempt) this.qwenConsoleLogins.delete('qwen')
+      this.endFinalizing('qwen')
+    }
+  }
+
+  /**
+   * Store one provider API key as a non-expiring session (Qwen 千问AI平台).
+   * @throws BadRequest when the provider or the key is not one this route accepts.
+   */
+  async saveKey(provider: ProviderId, key: string): Promise<void> {
+    if (provider !== 'qwen') throw new BadRequest('API-key login is only available for qwen')
+    let session: QwenSession
+    try {
+      session = qwenSessionFromKey(key)
+    } catch (error) {
+      throw new BadRequest(error instanceof Error ? error.message : String(error))
+    }
+    // Reuse a stored row for the same credential (including a legacy row keyed
+    // by the bare plan name), so re-saving a key updates it instead of
+    // appending a duplicate; a different key is a different account.
+    const accounts = await listAccounts('qwen')
+    const same = accounts.find(entry => (entry.session as QwenSession).accessToken === session.accessToken)
+    const account = same?.key ?? accountKeyOf(provider, session)
+    const existing = same?.session as QwenSession | undefined
+    if (existing?.console !== undefined) session = { ...session, console: existing.console }
+    this.claim(provider)
+    await saveAccountSession('qwen', account, session as never)
+    this.lastError.delete(provider)
+    this.onAuthChanged(provider, account)
+  }
+
+  /** Drive one ZCode login through provisioning to a stored GLM session. */
+  private async completeGlm(attempt: GlmLoginAttempt, claim: number): Promise<void> {
+    try {
+      const session = await attempt.wait()
+      if (this.claims.get('glm') !== claim) return
+      const account = await this.persist('glm', session)
+      this.lastError.delete('glm')
+      this.onAuthChanged('glm', account)
+    } catch (error) {
+      if (this.claims.get('glm') !== claim) return
+      if (!(error instanceof Error && error.message === 'login cancelled')) {
+        this.lastError.set('glm', errorChain(error))
+      }
+    } finally {
+      // Only the owning attempt may clear the slot: a cancel + immediate retry
+      // installs a new attempt before this one finishes.
+      if (this.zcodeLogins.get('glm') === attempt) this.zcodeLogins.delete('glm')
+      this.endFinalizing('glm')
+    }
+  }
+
   /** Token exchange for one OAuth code; `protected` so tests can stand in for the provider endpoint. */
   protected exchange(provider: ProviderId, code: string, attempt: OAuthAttempt, googleCredentials?: GoogleAiUltraCredentials): Promise<StoredSession> {
     switch (provider) {
@@ -637,13 +1003,41 @@ export class SubscriptionsAuthController implements AuthController {
         return Promise.reject(new Error('copilot uses the device flow; no authorization code to exchange'))
       case 'google-ai-ultra':
         return exchangeGoogleAiUltraCode(code, attempt, googleCredentials ?? this.googleCredentials())
+      case 'kimi':
+      case 'qwen':
+        return Promise.reject(new Error(`${provider} uses the device flow; no authorization code to exchange`))
+      case 'glm':
+        return Promise.reject(new Error('glm uses the ZCode flow; no authorization code to exchange'))
     }
   }
 
-  private persist(provider: ProviderId, session: StoredSession): Promise<void> {
+  private async persist(provider: ProviderId, session: StoredSession): Promise<string> {
     // Keyed by the account's stable identity: re-logging the same account
     // updates in place, a different account appends.
-    return saveAccountSession(provider, accountKeyOf(provider, session), session as never)
+    let account = accountKeyOf(provider, session)
+    if (provider === 'kimi') {
+      const kimi = session as KimiSession
+      const existing = (await listAccounts('kimi')).find(({ session: stored }) =>
+        (kimi.account !== undefined && stored.account === kimi.account)
+        || stored.accessToken === kimi.accessToken || stored.refreshToken === kimi.refreshToken)
+      if (existing !== undefined) {
+        account = existing.key
+        if (kimi.account === undefined && existing.session.account !== undefined) kimi.account = existing.session.account
+      }
+    }
+    if (provider === 'glm') {
+      // Account keys now include the station (the same email can exist on
+      // bigmodel and zai). A row written before that change is still keyed by
+      // the bare email: reuse it for the same station instead of duplicating.
+      const glm = session as GlmSession
+      const existing = (await listAccounts('glm')).find(entry => {
+        const stored = entry.session as GlmSession
+        return stored.account !== undefined && stored.account === glm.account && stored.station === glm.station
+      })
+      if (existing !== undefined) account = existing.key
+    }
+    await saveAccountSession(provider, account, session as never)
+    return account
   }
 
   /**
@@ -670,15 +1064,19 @@ export class SubscriptionsAuthController implements AuthController {
     // Claiming covers the attempt whose code already arrived: it is no longer
     // pending, but its token exchange may still be on its way to a store write.
     this.claim(provider)
+    this.loginStarts.get(provider)?.abort(new Error('login cancelled'))
+    this.loginStarts.delete(provider)
     this.flows.pending(provider)?.cancel()
     this.deviceFlows.pending(provider)?.cancel()
+    this.zcodeLogins.get(provider)?.cancel()
+    this.zcodeLogins.delete(provider)
+    this.qwenConsoleLogins.get(provider)?.cancel()
+    this.qwenConsoleLogins.delete(provider)
     return Promise.resolve()
   }
 
   async logout(provider: ProviderId, account: string, revoke = false): Promise<void | string> {
-    this.claim(provider)
-    this.flows.pending(provider)?.cancel()
-    this.deviceFlows.pending(provider)?.cancel()
+    void this.cancel(provider)
     let warning: string | undefined
     if (provider === 'google-ai-ultra') {
       account = await resolveAccountKey(provider, account)
@@ -1115,6 +1513,179 @@ export function apply(ctx: Context, config: Config): void {
         handles.set(provider, register(provider, adapter))
         break
       }
+      case 'kimi': {
+        const tokens = new AccountTokenManager<KimiSession>({
+          provider: 'kimi',
+          displayName: 'Kimi Code',
+          makeOptions: () => ({
+            preemptMs: KIMI_PREEMPT_MS,
+            refresh: refreshKimi,
+            isPermanent: isKimiPermanentRefreshError,
+          }),
+          onAccountRemoved: account => { authChanged('kimi', account) },
+        })
+        accountTokens.set('kimi', tokens as unknown as AccountTokenManager<StoredSession>)
+        const adapter = new ChatSubscriptionAdapter({
+          definition: {
+            id: 'kimi',
+            name: 'Kimi Code',
+            label: 'Kimi Code',
+            endpoint: `${KIMI_API_BASE}/chat/completions`,
+            replayReasoning: true,
+            headers: () => kimiHeaders(),
+            reasoning: kimiReasoning,
+            discoveredReasoningBody: effort => ({ reasoning_effort: effort }),
+            discover: (session, fetchFn, signal) => fetchKimiModels(
+              session as KimiSession, fetchFn, signal,
+            ),
+          },
+          tokens: tokens as unknown as AccountTokenManager<ChatSubscriptionSession>,
+          models: catalog.kimi,
+          discovery: !overridden.has('kimi'),
+          catalogStore: catalogStore('kimi'),
+          accountCatalogStore: account => accountCatalogStore('kimi', account),
+          onCatalogChanged: catalogChanged,
+          defaultEffortOf: model => defaultEffortOf('kimi', model),
+          streamIdleTimeoutMs,
+          rateLimit,
+          onWarn,
+          resolveAttachments,
+          pool: () => poolAdapter,
+        })
+        usageFetchers.kimi = async (account, signal) =>
+          fetchKimiUsage(await tokens.session(account), proxiedFetch, signal)
+        adapters.set('kimi', adapter)
+        handles.set('kimi', register('kimi', adapter))
+        break
+      }
+      case 'glm': {
+        const tokens = new AccountTokenManager<GlmSession>({
+          provider: 'glm',
+          displayName: 'GLM Coding Plan',
+          makeOptions: () => ({
+            preemptMs: 24 * 60 * 60_000,
+            refresh: refreshGlm,
+            isPermanent: isGlmPermanentRefreshError,
+          }),
+          onAccountRemoved: account => { authChanged('glm', account) },
+        })
+        accountTokens.set('glm', tokens as unknown as AccountTokenManager<StoredSession>)
+        const adapter = new ChatSubscriptionAdapter({
+          definition: {
+            id: 'glm',
+            name: 'GLM Coding Plan',
+            label: 'GLM Coding Plan',
+            // Follow the account's station, not the current config: a saved
+            // bigmodel account must keep talking to bigmodel after the config
+            // is switched to zai.
+            endpoint: session => (session as GlmSession).station === 'zai'
+              ? 'https://api.z.ai/api/coding/paas/v4/chat/completions'
+              : 'https://open.bigmodel.cn/api/coding/paas/v4/chat/completions',
+            replayReasoning: true,
+            reasoning: glmReasoning,
+            discover: async (session, fetchFn, signal) => {
+              const known = new Map(catalog.glm.map(entry => [entry.id, entry]))
+              return (await fetchGlmModels(session as GlmSession, fetchFn, signal)).map(id => {
+                const entry = known.get(id)
+                return {
+                  id,
+                  name: entry?.name ?? id,
+                  // New GLM-5 releases share the same 1M/128k coding window;
+                  // vision stays opt-in unless the catalog entry says so.
+                  contextWindow: entry?.contextWindow ?? 1_000_000,
+                  maxTokens: entry?.maxTokens ?? 128_000,
+                  inputModalities: entry?.inputModalities ?? ['text'],
+                }
+              })
+            },
+          },
+          tokens: tokens as unknown as AccountTokenManager<ChatSubscriptionSession>,
+          models: catalog.glm,
+          discovery: !overridden.has('glm'),
+          catalogStore: catalogStore('glm'),
+          accountCatalogStore: account => accountCatalogStore('glm', account),
+          onCatalogChanged: catalogChanged,
+          defaultEffortOf: model => defaultEffortOf('glm', model),
+          streamIdleTimeoutMs,
+          rateLimit,
+          onWarn,
+          resolveAttachments,
+          pool: () => poolAdapter,
+        })
+        usageFetchers.glm = async (account, signal) =>
+          fetchGlmUsage(await tokens.session(account), proxiedFetch, signal)
+        adapters.set('glm', adapter)
+        handles.set('glm', register('glm', adapter))
+        break
+      }
+      case 'qwen': {
+        const tokens = new AccountTokenManager<QwenSession>({
+          provider: 'qwen',
+          displayName: 'Qwen 千问AI平台',
+          makeOptions: () => ({
+            // A static key never refreshes; the manager only needs a no-op.
+            preemptMs: 60_000,
+            refresh: refreshQwen,
+            isPermanent: isQwenPermanentRefreshError,
+          }),
+          onAccountRemoved: account => { authChanged('qwen', account) },
+        })
+        accountTokens.set('qwen', tokens as unknown as AccountTokenManager<StoredSession>)
+        const adapter = new ChatSubscriptionAdapter({
+          definition: {
+            id: 'qwen',
+            name: 'Qwen 千问AI平台',
+            label: 'Qwen 千问AI平台',
+            endpoint: session => `${(session as QwenSession).baseURL ?? QWEN_STANDARD_BASE}/chat/completions`,
+            headers: () => ({ 'user-agent': QWEN_USER_AGENT }),
+            reasoning: qwenReasoning,
+            canDiscover: session => activeQwenConsole(session as QwenSession) !== undefined,
+            discover: async (session, fetchFn, signal, account) => {
+              // The console catalog reflects the account's real (including
+              // preview) list; without a console login the static fallback wins.
+              const qwen = session as QwenSession
+              const console = activeQwenConsole(qwen)
+              if (console === undefined) return undefined
+              const known = new Map(catalog.qwen.map(entry => [entry.id, entry]))
+              return (await listQwenConsoleModels(console, fetchFn, signal,
+                token => persistQwenCliToken(account, qwen, token))).map(id => {
+                const entry = known.get(id)
+                return {
+                  id,
+                  name: entry?.name ?? id,
+                  // The platform's text models share the 1M/131k window; known
+                  // entries keep their own metadata instead of losing it.
+                  contextWindow: entry?.contextWindow ?? 1_000_000,
+                  maxTokens: entry?.maxTokens ?? 131_072,
+                  inputModalities: entry?.inputModalities ?? ['text'],
+                }
+              })
+            },
+          },
+          tokens: tokens as unknown as AccountTokenManager<ChatSubscriptionSession>,
+          models: catalog.qwen,
+          discovery: !overridden.has('qwen'),
+          catalogStore: catalogStore('qwen'),
+          accountCatalogStore: account => accountCatalogStore('qwen', account),
+          onCatalogChanged: catalogChanged,
+          streamIdleTimeoutMs,
+          rateLimit,
+          onWarn,
+          resolveAttachments,
+          defaultEffortOf: model => defaultEffortOf('qwen', model),
+          pool: () => poolAdapter,
+        })
+        usageFetchers.qwen = async (account, signal) => {
+          const session = await tokens.session(account)
+          const result = await fetchQwenUsage(session, proxiedFetch, signal)
+          const cliAccessToken = result.updated?.console?.cliAccessToken
+          if (cliAccessToken !== undefined) await persistQwenCliToken(account, session, cliAccessToken)
+          return result.usage
+        }
+        adapters.set('qwen', adapter)
+        handles.set('qwen', register('qwen', adapter))
+        break
+      }
     }
   }
 
@@ -1138,10 +1709,13 @@ export function apply(ctx: Context, config: Config): void {
     // score zero urgency — the natural last resort.
     const rawFetcherFor = (provider: ProviderId, account: string): (() => Promise<ProviderUsage>) | undefined => {
       switch (provider) {
+        case 'kimi':
+        case 'glm':
+        case 'qwen':
         case 'codex': {
           // Settings reads the pool cache too: use the complete usage fetcher
           // so reset credits (and optional lookup errors) survive this path.
-          const fetcher = usageFetchers.codex
+          const fetcher = usageFetchers[provider]
           return fetcher === undefined ? undefined : () =>
             fetcher(account, AbortSignal.timeout(POOL_USAGE_TIMEOUT_MS))
         }
@@ -1165,11 +1739,10 @@ export function apply(ctx: Context, config: Config): void {
           return undefined
       }
     }
-    // Codex already goes through the observed fetcher table. The other pool
-    // fetchers keep their existing timeout/lookup behavior and report here.
+    // Only these two pool fetchers bypass the already-observed fetcher table.
     const fetcherFor = (provider: ProviderId, account: string): (() => Promise<ProviderUsage>) | undefined => {
       const fetch = rawFetcherFor(provider, account)
-      if (fetch === undefined || provider === 'codex') return fetch
+      if (fetch === undefined || (provider !== 'claude' && provider !== 'grok')) return fetch
       return async () => {
         const snapshot = await fetch()
         trackUsage(provider, account, snapshot, Date.now())
@@ -1378,6 +1951,7 @@ export function apply(ctx: Context, config: Config): void {
     resetRedemption,
     (provider, account) => poolHealth?.clear(provider, account),
     googleCooldowns,
+    () => config.glm?.station === 'zai' ? 'zai' : 'bigmodel',
   ), speed, {
     get: () => proxyGetConfig(),
     set: input => proxySetConfig(input),
