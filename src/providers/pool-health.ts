@@ -28,6 +28,20 @@ export function accountKey(provider: ProviderId, account: string): string {
 
 /** Default cooldown when a quota/rate failure carries no `retry-after`. */
 export const DEFAULT_QUOTA_COOLDOWN_MS = 5 * 60_000
+/**
+ * Ceiling on a quota park, whatever `retry-after` the provider disclosed.
+ *
+ * A subscription window that reopens hours out is not something one request's
+ * cooldown can represent: the authoritative usage snapshot already models
+ * exhaustion (`QUOTA_EXHAUSTED_PERCENT`) and its TTL, and `select()` consults
+ * it on every call. Trusting a single 429 for the whole window instead turns
+ * one response into a multi-day outage for every model on the account — the
+ * reported case parked all Codex accounts for 40–56 h on a weekly rollover
+ * while the usage endpoint still showed 0–35 % used. Past this ceiling the
+ * pool re-probes; a still-exhausted account is caught by the usage snapshot
+ * before any request goes out, and a stale one recovers immediately.
+ */
+export const MAX_QUOTA_COOLDOWN_MS = 60 * 60_000
 /** Auth failures recheck after a day; a re-login clears the record immediately. */
 export const AUTH_COOLDOWN_MS = 24 * 60 * 60_000
 /** Transient server-side failures cool down briefly. */
@@ -47,6 +61,17 @@ export type PoolFailureAction =
  * model says nothing about its siblings (for example, Claude’s Opus/Sonnet lanes).
  */
 const MODEL_SCOPED_QUOTA_PROVIDERS: ReadonlySet<ProviderId> = new Set(['claude'])
+
+/**
+ * Failure codes that describe an exhausted quota WINDOW rather than a broken
+ * account. A window reopens on the provider's own schedule, so a park derived
+ * from one is a retry hint that the authoritative usage snapshot may overrule;
+ * every other code (auth, plan availability, transport) says something about
+ * the account or the login that a usage lookup cannot contradict.
+ */
+export function isQuotaCooldownReason(reason: string): boolean {
+  return reason === QUOTA_EXCEEDED_CODE || reason === 'RATE_LIMIT'
+}
 
 /** The `retry-after` an adapter propagated through `httpLlmError`, when any. */
 function retryAfterMs(error: LlmError): number | undefined {
@@ -77,13 +102,22 @@ export function classifyPoolFailure(error: unknown, provider: ProviderId): PoolF
         : { action: 'switch', cooldownMs, reason: error.code, scope: 'account' }
     }
     case QUOTA_EXCEEDED_CODE:
-    case 'RATE_LIMIT':
+    case 'RATE_LIMIT': {
+      const modelScoped = MODEL_SCOPED_QUOTA_PROVIDERS.has(provider)
+      const disclosed = retryAfterMs(error) ?? DEFAULT_QUOTA_COOLDOWN_MS
       return {
         action: 'switch',
-        cooldownMs: retryAfterMs(error) ?? DEFAULT_QUOTA_COOLDOWN_MS,
+        // A model-scoped lane's disclosed reset really is about that lane, so it
+        // is honoured as sent. An account-wide park is not: the 429 names one of
+        // several windows (session, weekly, per-model) and cannot speak for every
+        // model on the account — a weekly rollover once parked every Codex
+        // account for 40–56 h. The usage snapshot models exhaustion per window;
+        // the park is only the failover hint, so it is capped.
+        cooldownMs: modelScoped ? disclosed : Math.min(disclosed, MAX_QUOTA_COOLDOWN_MS),
         reason: error.code,
-        scope: MODEL_SCOPED_QUOTA_PROVIDERS.has(provider) ? 'member' : 'account',
+        scope: modelScoped ? 'member' : 'account',
       }
+    }
     case ACCOUNT_SUSPENDED_CODE:
     case 'AUTH':
     case 'INVALID_CREDENTIAL':
@@ -135,6 +169,34 @@ export class PoolHealthRegistry {
   isMemberAvailable(provider: ProviderId, account: string, model: string, now = Date.now()): boolean {
     return this.isAvailable(accountKey(provider, account), now)
       && this.isAvailable(memberKey(provider, account, model), now)
+  }
+
+  /**
+   * The records currently blocking one member — the account-wide one and the
+   * member-level one, whichever exist and have not expired.
+   *
+   * Lets a caller distinguish "parked because a request was rejected" from
+   * "parked because the provider says this account cannot serve", which is the
+   * difference between a hint an authoritative snapshot may overrule and a
+   * verdict it cannot.
+   * @param provider - the member's provider.
+   * @param account - the member's account key.
+   * @param model - the member's model.
+   * @param now - the instant to evaluate at.
+   * @returns every live blocking record, oldest expiry first; empty when clear.
+   */
+  blockingRecords(provider: ProviderId, account: string, model: string, now = Date.now()): CoolingRecord[] {
+    const blocking: CoolingRecord[] = []
+    for (const key of [accountKey(provider, account), memberKey(provider, account, model)]) {
+      const record = this.records.get(key)
+      if (record === undefined) continue
+      if (record.unavailableUntil <= now) {
+        this.records.delete(key)
+        continue
+      }
+      blocking.push({ key, unavailableUntil: record.unavailableUntil, reason: record.reason })
+    }
+    return blocking.sort((a, b) => a.unavailableUntil - b.unavailableUntil)
   }
 
   /** Whether one registry key is clear right now. */
@@ -204,5 +266,29 @@ export class PoolHealthRegistry {
     for (const key of [...this.records.keys()]) {
       if (key.startsWith(prefix)) this.records.delete(key)
     }
+  }
+
+  /**
+   * Drop only the quota-derived parks of one account, keeping every record that
+   * describes the account itself (auth, suspension, plan availability).
+   *
+   * Called when an authoritative usage snapshot contradicts a quota park: the
+   * snapshot says the subscription still has quota, so the park was a stale
+   * reading of a window that has since reopened (or was never this account's
+   * to lose). Returning the count lets the caller decide whether re-polling is
+   * worth the extra work.
+   * @param provider - the account's provider.
+   * @param account - the account key.
+   * @returns how many records were released.
+   */
+  clearQuotaCooldowns(provider: ProviderId, account: string): number {
+    const prefix = `${provider}/${account}/`
+    let released = 0
+    for (const [key, record] of [...this.records]) {
+      if (!key.startsWith(prefix) || !isQuotaCooldownReason(record.reason)) continue
+      this.records.delete(key)
+      released += 1
+    }
+    return released
   }
 }
