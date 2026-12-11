@@ -166,6 +166,72 @@ test('chat subscription: discovery replaces the static catalog, failure falls ba
   assert.equal(warnings.length, 1)
 })
 
+test('chat subscription: skipped discovery does not warn or cache the built-in fallback', async () => {
+  const warnings: string[] = []
+  let discovered: ChatSubscriptionDiscovered[] | undefined
+  const adapter = adapterFor(harness({ accounts: { dev: session() } }).tokens, {
+    definition: definition({ id: 'qwen', discover: async () => discovered }),
+    models: [{ id: 'qwen4-max', contextWindow: 1_000_000 }],
+    onWarn: message => { warnings.push(message) },
+  })
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    assert.deepEqual((await adapter.listModels('qwen')).map(model => model.id), ['qwen4-max'])
+    assert.deepEqual((await adapter.listOwnModels('qwen')).map(model => model.id), ['qwen4-max'])
+    assert.equal((await adapter.resolveOwnModel('qwen', 'qwen4-max')).context?.contextWindow, 1_000_000)
+  }
+  assert.deepEqual(warnings, [])
+  assert.equal(await adapter.lastKnownOwnModels('qwen', 'dev'), undefined)
+
+  discovered = []
+  assert.deepEqual((await adapter.listModels('qwen')).map(model => model.id), ['qwen4-max'])
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0]!, /No models reported for this account/)
+
+  discovered = [{ id: 'live-preview', name: 'Live Preview' }]
+  assert.deepEqual((await adapter.listModels('qwen')).map(model => model.id), ['live-preview'])
+  assert.equal((await adapter.resolveOwnModel('qwen', 'live-preview')).name, 'Live Preview')
+})
+
+test('chat subscription: forced refresh bypasses a fresh persisted secondary catalog', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'chat-subscription-catalog-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const store = accountCatalogStore('kimi', 'secondary', join(dir, 'models.json'))
+  await store.save({ at: Date.now(), models: [{ id: 'old-secondary', name: 'Old secondary' }] })
+  const save = t.mock.method(store, 'save')
+  const { tokens } = harness({ accounts: { primary: session(), secondary: session() } })
+  const discover = t.mock.fn(async () => [{ id: 'new-secondary', name: 'New secondary' }])
+  const adapter = adapterFor(tokens, {
+    definition: definition({ discover }),
+    accountCatalogStore: () => store,
+  })
+
+  adapter.clearAccountCatalog()
+  assert.deepEqual((await adapter.listOwnModels('kimi', 'secondary')).map(model => model.id), ['new-secondary'])
+  assert.equal(discover.mock.callCount(), 1)
+  await save.mock.calls[0]?.result
+  assert.deepEqual((await store.load())?.models.map(model => model.id), ['new-secondary'])
+})
+
+test('chat subscription: logout after restart drops the outgoing default catalog', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'chat-subscription-catalog-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const store = catalogStore('kimi', join(dir, 'models.json'))
+  await store.save({ at: Date.now(), models: [{ id: 'primary-only', name: 'Primary only' }] })
+  const save = t.mock.method(store, 'save')
+  const { tokens, stored } = harness({ accounts: { primary: session(), secondary: session() } })
+  const discover = t.mock.fn<NonNullable<ChatSubscriptionDefinition['discover']>>(
+    async (_session, _fetch, _signal, account) => [{ id: account, name: account }],
+  )
+  const adapter = adapterFor(tokens, { definition: definition({ discover }), catalogStore: store })
+
+  stored.delete('primary')
+  adapter.clearAccountCatalog('primary')
+  assert.deepEqual((await adapter.listModels('kimi')).map(model => model.id), ['secondary'])
+  assert.deepEqual(discover.mock.calls.map(call => call.arguments[3]), ['secondary'])
+  await save.mock.calls[0]?.result
+  assert.deepEqual((await store.load())?.models.map(model => model.id), ['secondary'])
+})
+
 test('chat subscription: restart restores both account catalogs and uses the discovered effort on the wire', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'chat-subscription-catalog-'))
   t.after(() => rm(dir, { recursive: true, force: true }))

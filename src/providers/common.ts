@@ -762,7 +762,7 @@ export interface CatalogPersistence {
  */
 export class ModelCatalogCache {
   private entry: CatalogSnapshot | undefined
-  private inflight: Promise<DiscoveredModel[]> | undefined
+  private inflight: Promise<DiscoveredModel[] | undefined> | undefined
   /** Settles once the persisted snapshot (when any) has been considered. */
   private seeded: Promise<void> | undefined
   /** Set by {@link invalidate} so an in-flight disk read cannot resurrect dropped state. */
@@ -815,12 +815,12 @@ export class ModelCatalogCache {
   }
 
   /** Run (or join) the single in-flight fetch, updating memory and disk on success. */
-  private refresh(fetcher: () => Promise<DiscoveredModel[]>): Promise<DiscoveredModel[]> {
+  private refresh(fetcher: () => Promise<DiscoveredModel[] | undefined>): Promise<DiscoveredModel[] | undefined> {
     if (this.inflight !== undefined) return this.inflight
     const gen = this.generation
     const pending = fetcher()
       .then((models) => {
-        if (this.generation !== gen) return models
+        if (models === undefined || this.generation !== gen) return models
         const changed = this.entry === undefined || JSON.stringify(this.entry.models) !== JSON.stringify(models)
         const snapshot: CatalogSnapshot = { at: Date.now(), models }
         this.entry = snapshot
@@ -840,10 +840,12 @@ export class ModelCatalogCache {
    * Return the cached catalog when fresh, otherwise fetch and cache it.
    * @param fetcher - performs the provider's model-list request.
    * @param preferCached - serve saved metadata; the startup/hourly job owns automatic refreshes.
-   * @returns the discovered models.
+   * @returns the discovered models, or undefined when discovery does not apply.
    * @throws the fetcher's failure (the `listModels` caller warns and falls back).
    */
-  async get(fetcher: () => Promise<DiscoveredModel[]>, preferCached = false): Promise<readonly DiscoveredModel[]> {
+  get(fetcher: () => Promise<DiscoveredModel[]>, preferCached?: boolean): Promise<readonly DiscoveredModel[]>
+  get(fetcher: () => Promise<DiscoveredModel[] | undefined>, preferCached?: boolean): Promise<readonly DiscoveredModel[] | undefined>
+  async get(fetcher: () => Promise<DiscoveredModel[] | undefined>, preferCached = false): Promise<readonly DiscoveredModel[] | undefined> {
     await this.ensureSeeded()
     const fresh = this.cached()
     if (fresh !== undefined) return fresh
@@ -864,7 +866,7 @@ export class ModelCatalogCache {
    * @returns the models, or `undefined` when nothing is known (the caller
    *   falls back to its static metadata). Never throws.
    */
-  async resolve(fetcher: () => Promise<DiscoveredModel[]>): Promise<readonly DiscoveredModel[] | undefined> {
+  async resolve(fetcher: () => Promise<DiscoveredModel[] | undefined>): Promise<readonly DiscoveredModel[] | undefined> {
     await this.ensureSeeded()
     const fresh = this.cached()
     if (fresh !== undefined) return fresh

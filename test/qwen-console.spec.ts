@@ -16,7 +16,7 @@ import * as plugin from '../src/index.js'
 import { createFakeConnection } from './fake-connection.js'
 import { DeviceFlowManager } from '../src/auth/device-flow.js'
 import { OAuthFlowManager } from '../src/auth/oauth-flow.js'
-import { listQwenConsoleModels, startQwenConsoleLogin } from '../src/auth/qwen-console.js'
+import { listQwenConsoleModels, QwenConsoleError, startQwenConsoleLogin } from '../src/auth/qwen-console.js'
 import { fetchQwenUsage } from '../src/providers/qwen-usage.js'
 import { qwenSessionFromKey } from '../src/auth/qwen.js'
 import { accountKeyOf, saveAccountSession } from '../src/auth/store.js'
@@ -377,7 +377,11 @@ test('qwen console: the platform catalog is read and media models are filtered o
 })
 
 test('qwen console: a stale catalog token is exchanged once and the replacement is returned for persistence', async () => {
-  for (const succeeds of [true, false]) {
+  for (const [rejection, succeeds] of [
+    [{ status: 401 }, true],
+    [{ body: { code: 'InvalidAccessToken' } }, true],
+    [{ status: 401 }, false],
+  ] as const) {
     let listCalls = 0
     const { fetchFn, calls } = routedFetch([
       {
@@ -388,7 +392,7 @@ test('qwen console: a stale catalog token is exchanged once and the replacement 
         match: (_, init) => JSON.parse(String(init?.body)).action === 'ListModelSeries',
         respond: () => {
           listCalls += 1
-          if (listCalls === 1 || !succeeds) return { status: 401 }
+          if (listCalls === 1 || !succeeds) return rejection
           return { body: { code: 200, data: [{ Model: 'qwen-preview' }] } }
         },
       },
@@ -399,8 +403,88 @@ test('qwen console: a stale catalog token is exchanged once and the replacement 
     if (succeeds) assert.deepEqual(await result, ['qwen-preview'])
     else await assert.rejects(result, /HTTP 401/)
     assert.deepEqual(updates, ['fresh-cli'])
+    assert.deepEqual(calls.map(({ init }) => JSON.parse(String(init?.body)).action),
+      ['ListModelSeries', 'GenerateCLIAccessToken', 'ListModelSeries'])
     assert.deepEqual(calls.map(({ init }) => new Headers(init?.headers).get('authorization')),
       ['Bearer cli-token', 'Bearer console-at', 'Bearer fresh-cli'])
+  }
+})
+
+test('qwen console: catalog server and transport failures do not exchange the CLI token', async t => {
+  for (const status of [502, 503]) {
+    const fetchFn = t.mock.fn(async () => new Response(null, { status }))
+    await assert.rejects(listQwenConsoleModels(qwenSession.console!, fetchFn),
+      error => error instanceof QwenConsoleError && error.status === status)
+    assert.equal(fetchFn.mock.callCount(), 1)
+  }
+
+  const businessFailure = t.mock.fn(async () => json({ code: 'ServiceUnavailable' }))
+  await assert.rejects(listQwenConsoleModels(qwenSession.console!, businessFailure),
+    error => error instanceof QwenConsoleError && !error.unauthorized)
+  assert.equal(businessFailure.mock.callCount(), 1)
+
+  const offline = new TypeError('fetch failed')
+  const fetchFn = t.mock.fn(async () => { throw offline })
+  await assert.rejects(listQwenConsoleModels(qwenSession.console!, fetchFn), error => error === offline)
+  assert.equal(fetchFn.mock.callCount(), 1)
+})
+
+test('host: key-only and expired-console Qwen accounts use built-in models without discovery warnings', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'qwen-catalog-'))
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  const session = qwenSessionFromKey('sk-sp-catalog')
+  const key = accountKeyOf('qwen', session)
+  const active = qwenSession.console!
+  const expired = { ...active, expiresAt: Date.now() - 1 }
+  await saveAccountSession('qwen', key, session)
+
+  const fetch = t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    assert.equal(new URL(String(input)).hostname, 'cli.qianwenai.com')
+    assert.equal(JSON.parse(String(init?.body)).action, 'ListModelSeries')
+    return json({ code: 200, data: [{ Model: 'qwen-live-preview' }] })
+  })
+  const ctx = new Context()
+  const llm = new LlmRuntime(ctx)
+  const warnings: string[] = []
+  const removeExporter = ctx.logger.exporter({ export: message => {
+    if (message.type === 'warn' && String(message.args[0]).includes('model discovery failed')) {
+      warnings.push(String(message.args[0]))
+    }
+  } })
+  ctx.provide('tools', { register: () => () => {} })
+  const runtime = ctx.plugin(plugin, { providers: ['qwen'], pool: { enabled: false } })
+  try {
+    await new Promise(resolve => setTimeout(resolve, 50))
+    const lists = async () => (await llm.listModels('qwen')).map(model => model.id)
+    const checkBuiltIn = async () => {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const ids = await lists()
+        assert.ok(ids.includes('qwen4-max'))
+        assert.ok(!ids.includes('qwen-live-preview'))
+        assert.equal((await llm.resolveModelInfo('qwen', 'qwen4-max')).context?.contextWindow, 1_000_000)
+      }
+    }
+    await checkBuiltIn()
+    await saveAccountSession('qwen', key, { ...session, console: expired })
+    await checkBuiltIn()
+    assert.equal(fetch.mock.callCount(), 0)
+
+    await saveAccountSession('qwen', key, { ...session, console: active })
+    assert.deepEqual(await lists(), ['qwen-live-preview'])
+    assert.deepEqual(await lists(), ['qwen-live-preview'])
+    assert.equal(fetch.mock.callCount(), 1)
+
+    await saveAccountSession('qwen', key, { ...session, console: expired })
+    await checkBuiltIn()
+    assert.equal(fetch.mock.callCount(), 1)
+    assert.deepEqual(warnings, [])
+  } finally {
+    await runtime.dispose()
+    await removeExporter()
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    await rm(home, { recursive: true, force: true })
   }
 })
 

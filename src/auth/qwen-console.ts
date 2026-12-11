@@ -363,7 +363,7 @@ export async function listQwenConsoleModels(
       signal,
     }, 'console model list')
     if (text(body.code) !== '200') {
-      throw new QwenConsoleError('Qwen console model list was rejected; log in again')
+      throw new QwenConsoleError('Qwen console model list was rejected', authStatus(body.code))
     }
     const found = new Set<string>()
     collectModelIds(body.data, found)
@@ -372,8 +372,9 @@ export async function listQwenConsoleModels(
   if (credentials.cliAccessToken !== undefined) {
     try {
       return await list(credentials.cliAccessToken)
-    } catch {
+    } catch (error) {
       signal.throwIfAborted()
+      if (!(error instanceof QwenConsoleError) || !error.unauthorized) throw error
     }
   }
   const token = await exchangeQwenCliToken(credentials.accessToken, fetchFn, signal)

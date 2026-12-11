@@ -494,6 +494,11 @@ function planOf(provider: ProviderId, session: StoredSession): string | undefine
   }
 }
 
+function activeQwenConsole(session: QwenSession): QwenSession['console'] {
+  const console = session.console
+  return console !== undefined && console.expiresAt > Date.now() ? console : undefined
+}
+
 /** Keep a late gateway exchange from replacing a newer console login or token. */
 async function persistQwenCliToken(account: string, session: QwenSession, cliAccessToken: string): Promise<void> {
   const previous = session.console
@@ -1634,12 +1639,13 @@ export function apply(ctx: Context, config: Config): void {
             endpoint: session => `${(session as QwenSession).baseURL ?? QWEN_STANDARD_BASE}/chat/completions`,
             headers: () => ({ 'user-agent': QWEN_USER_AGENT }),
             reasoning: qwenReasoning,
+            canDiscover: session => activeQwenConsole(session as QwenSession) !== undefined,
             discover: async (session, fetchFn, signal, account) => {
               // The console catalog reflects the account's real (including
               // preview) list; without a console login the static fallback wins.
               const qwen = session as QwenSession
-              const console = qwen.console
-              if (console === undefined || console.expiresAt <= Date.now()) return []
+              const console = activeQwenConsole(qwen)
+              if (console === undefined) return undefined
               const known = new Map(catalog.qwen.map(entry => [entry.id, entry]))
               return (await listQwenConsoleModels(console, fetchFn, signal,
                 token => persistQwenCliToken(account, qwen, token))).map(id => {

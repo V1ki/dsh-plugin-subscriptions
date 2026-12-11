@@ -74,13 +74,15 @@ export interface ChatSubscriptionDefinition {
   endpoint: string | ((session: ChatSubscriptionSession) => string)
   /** Diagnostic label used in errors. */
   label: string
-  /** Optional live catalog; a failure falls back to the static entries. */
+  /** Whether the stored session can use live discovery, before reading the cache. */
+  canDiscover?: (session: ChatSubscriptionSession) => boolean
+  /** Optional live catalog. Return undefined when discovery does not apply to the session. */
   discover?: (
     session: ChatSubscriptionSession,
     fetchFn: typeof fetch,
     signal: AbortSignal,
     account: string,
-  ) => Promise<ChatSubscriptionDiscovered[]>
+  ) => Promise<ChatSubscriptionDiscovered[] | undefined>
   /**
    * Re-send an assistant turn's `reasoning_content` on tool rounds. GLM and
    * Kimi thinking models require their own thinking back on the next turn.
@@ -170,6 +172,7 @@ export class ChatSubscriptionAdapter extends LlmAdapter implements AccountAwareA
   private readonly catalog: ModelCatalogCache
   private catalogOwner: string | undefined
   private readonly accountCatalogs = new Map<string, ModelCatalogCache>()
+  private accountCatalogsInvalidated = false
   private readonly invalidatedAccounts = new Set<string>()
   private readonly discover: ChatSubscriptionDefinition['discover']
   private readonly fetchFn: typeof fetch
@@ -222,15 +225,26 @@ export class ChatSubscriptionAdapter extends LlmAdapter implements AccountAwareA
     let cache = this.accountCatalogs.get(account)
     if (cache === undefined) {
       cache = new ModelCatalogCache(this.options.accountCatalogStore?.(account), undefined, this.options.onCatalogChanged)
-      if (this.invalidatedAccounts.delete(account)) cache.invalidate()
+      const invalidated = this.invalidatedAccounts.delete(account)
+      if (this.accountCatalogsInvalidated || invalidated) cache.invalidate()
       this.accountCatalogs.set(account, cache)
     }
     return cache
   }
 
-  private async fetchCatalog(account: string, signal = AbortSignal.timeout(DISCOVERY_TIMEOUT_MS)): Promise<DiscoveredModel[]> {
+  private canDiscover(session: ChatSubscriptionSession): boolean {
+    return this.discover !== undefined && (this.options.definition.canDiscover?.(session) ?? true)
+  }
+
+  private async discoverableCatalog(account: string): Promise<ModelCatalogCache | undefined> {
+    const session = await this.options.tokens.peek(account)
+    return session !== undefined && this.canDiscover(session) ? this.catalogFor(account) : undefined
+  }
+
+  private async fetchCatalog(account: string, signal = AbortSignal.timeout(DISCOVERY_TIMEOUT_MS)): Promise<DiscoveredModel[] | undefined> {
     const session = await this.options.tokens.session(account)
     const entries = await this.discover!(session, this.fetchFn, signal, account)
+    if (entries === undefined) return undefined
     if (entries.length === 0) throw new Error('No models reported for this account')
     return entries.map(({ maxTokens, efforts, defaultEffort, ...entry }) => {
       const reasoning = efforts === undefined ? undefined : reasoningMetadata(efforts, defaultEffort)
@@ -249,12 +263,13 @@ export class ChatSubscriptionAdapter extends LlmAdapter implements AccountAwareA
     signal?: AbortSignal,
     preferCached = false,
   ): Promise<LlmModelInfo[]> {
-    if (!await this.options.tokens.hasSession(account)) return []
-    if (this.discover === undefined) return this.staticModels(provider)
+    const session = await this.options.tokens.peek(account)
+    if (session === undefined) return []
+    if (!this.canDiscover(session)) return this.staticModels(provider)
     const catalog = await this.catalogFor(account)
     try {
       const models = await catalog.get(() => this.fetchCatalog(account, signal), preferCached)
-      return models.map(entry => toModelInfo(provider, entry))
+      return models?.map(entry => toModelInfo(provider, entry)) ?? this.staticModels(provider)
     } catch (error) {
       signal?.throwIfAborted()
       const known = catalog.lastKnown()
@@ -291,23 +306,26 @@ export class ChatSubscriptionAdapter extends LlmAdapter implements AccountAwareA
   }
 
   async lastKnownOwnModels(provider: string, account: string): Promise<readonly LlmModelInfo[] | undefined> {
-    if (this.discover === undefined || !await this.options.tokens.hasSession(account)) return undefined
-    const catalog = await this.catalogFor(account)
-    return (await catalog.restoreLastKnown())?.map(entry => toModelInfo(provider, entry))
+    if (this.discover === undefined) return undefined
+    const catalog = await this.discoverableCatalog(account)
+    return (await catalog?.restoreLastKnown())?.map(entry => toModelInfo(provider, entry))
   }
 
   clearAccountCatalog(account?: string): void {
     if (this.discover === undefined) return
     if (account === undefined) {
-      this.catalog.invalidate()
-      this.catalogOwner = undefined
+      this.accountCatalogsInvalidated = true
+      this.invalidatedAccounts.clear()
       for (const cache of this.accountCatalogs.values()) cache.invalidate()
       this.accountCatalogs.clear()
     } else {
       this.invalidatedAccounts.add(account)
-      if (this.catalogOwner === account) this.catalog.invalidate()
       this.accountCatalogs.get(account)?.invalidate()
       this.accountCatalogs.delete(account)
+    }
+    if (account === undefined || this.catalogOwner === account || this.catalogOwner === undefined) {
+      this.catalogOwner = undefined
+      this.catalog.invalidate()
     }
   }
 
@@ -328,13 +346,12 @@ export class ChatSubscriptionAdapter extends LlmAdapter implements AccountAwareA
       ? [await this.options.tokens.resolveAccount(account)]
       : (await this.options.tokens.list()).map(entry => entry.key)
     const knownModel = await discoverAcrossAccounts(accounts, async key => {
-      if (!await this.options.tokens.hasSession(key)) return undefined
-      const catalog = await this.catalogFor(key)
-      return (await catalog.restoreLastKnown())?.find(entry => entry.id === model)
+      const catalog = await this.discoverableCatalog(key)
+      return (await catalog?.restoreLastKnown())?.find(entry => entry.id === model)
     })
     const found = knownModel ?? this.staticEntry(model) ?? await discoverAcrossAccounts(accounts, async key => {
-      const catalog = await this.catalogFor(key)
-      const models = await catalog.resolve(() => this.fetchCatalog(key))
+      const catalog = await this.discoverableCatalog(key)
+      const models = await catalog?.resolve(() => this.fetchCatalog(key))
       return models?.find(entry => entry.id === model)
     })
     if (found === undefined) {
