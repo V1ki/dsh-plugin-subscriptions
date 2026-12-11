@@ -12,6 +12,25 @@ test('reset action allows 80% and 92%, explains disabled lower usage', () => {
   assert.equal(resetActionBlock(usage(80), now), undefined)
   assert.equal(resetActionBlock(usage(92), now), undefined)
 })
+const DAY = 24 * 60 * 60_000
+function exhausted(sessionPercent: number, creditExpiresIn: number, weeklyPercent = 30) {
+  return {
+    windows: [
+      { kind: 'session', usedPercent: sessionPercent, resetsAt: now + 90 * 60_000 },
+      { kind: 'weekly', usedPercent: weeklyPercent, resetsAt: now + 5 * DAY },
+    ],
+    resetCredits: [{ id: 'credit', expiresAt: now + creditExpiresIn }],
+  }
+}
+test('exhausted 5-hour window allows a reset that expires within 3 days', () => {
+  assert.equal(resetActionBlock(exhausted(100, 90 * 60_000), now), undefined)
+  assert.equal(resetActionBlock(exhausted(100, 3 * DAY), now), undefined)
+  assert.equal(resetActionBlock(exhausted(100, 3 * DAY + 1), now), 'resetUseGuard')
+  assert.equal(resetActionBlock(exhausted(99, 90 * 60_000), now), 'resetUseGuard')
+  const stale = exhausted(100, 90 * 60_000)
+  stale.windows[0]!.resetsAt = now - 1
+  assert.equal(resetActionBlock(stale, now), 'resetUseRefresh')
+})
 test('old server without credit IDs has a distinct restart hint at 92%', () => {
   assert.equal(resetActionBlock(usage(92, ''), now), 'resetUseRestart')
 })
