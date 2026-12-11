@@ -1079,6 +1079,7 @@ export function apply(ctx: Context, config: Config): void {
           discovery: !overridden.has('copilot'),
           onWarn,
           resolveAttachments,
+          resolveHostPathMapper,
           // Durable catalog: capability metadata (per-model vision support,
           // context windows) survives restarts and network failures.
           catalogStore: catalogStore('copilot'),
