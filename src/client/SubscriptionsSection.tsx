@@ -484,10 +484,14 @@ export function usageBarColor(usedPercent: number): string {
   return 'var(--dsw-alias-state-success-primary)'
 }
 
+function proxySummary({ enabled, url, error }: ProxyConfigView): NonNullable<SettingsPreview['proxy']> {
+  return { enabled, url, ...(error === undefined ? {} : { error }) }
+}
+
 /** One-line status text of the proxy config card. */
 function proxyStatusText(
   t: SubscriptionsSectionInjected['t'],
-  proxy: ProxyConfigView | undefined,
+  proxy: SettingsPreview['proxy'],
   loadError: string | undefined,
 ): string {
   if (loadError !== undefined) return t('proxyLoadFailed', { message: loadError })
@@ -631,12 +635,34 @@ export function AccountAuthActions({ provider, account, busy, t, onQuotaLogin, o
   </>
 }
 
+interface SettingsPreview {
+  key: number
+  providers?: StatusResponse['providers']
+  proxy?: Pick<ProxyConfigView, 'enabled' | 'url' | 'error'>
+}
+
+// The last displayable response belongs to this connection, in browser memory only.
+const previews = new WeakMap<SubscriptionsSectionInjected['rpc'], SettingsPreview>()
+let nextPreviewKey = 0
+const pendingStatuses: Partial<StatusResponse['providers']> = {}
+
 /**
  * The Subscriptions settings page component.
  * @param props - the slot inject face ({@link SubscriptionsSectionInjected}).
  * @returns the section body, or a notice while the RPC face is absent.
  */
 export function SubscriptionsSection(props: SubscriptionsSectionProps) {
+  if (!props.rpc) return <p style={styles.intro}>{(props.t ?? fallbackTranslate)('unavailable')}</p>
+  let preview = previews.get(props.rpc)
+  if (!preview) {
+    preview = { key: ++nextPreviewKey }
+    previews.set(props.rpc, preview)
+  }
+  return <ConnectedSettings key={preview.key} {...props} rpc={props.rpc} preview={preview} />
+}
+
+function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: SubscriptionsSectionInjected['rpc']; preview: SettingsPreview }) {
+  const { preview } = props
   const quotaMode = useQuotaDisplayMode()
   const quotaNow = useQuotaClock()
   const { rpc, hideUsageHint = false, embedded = false, close, openUsageDashboard } = props
@@ -650,7 +676,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
         openUsageDashboard()
         close?.()
       }
-  const [statuses, setStatuses] = useState<Partial<Record<SubscriptionProvider, ProviderStatus>>>({})
+  const [statuses, setStatuses] = useState(pendingStatuses)
   // Undefined until a status snapshot arrives or the user chooses a tab.
   const [selectedProvider, setSelectedProvider] = useState<SubscriptionProvider>()
   const tabIdPrefix = useId()
@@ -663,7 +689,10 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
     if (previous.element.isConnected) previous.element.focus()
     else tabRefs.current[previous.provider]?.focus()
   }, [statuses])
-  const sortedProviders = sortedSubscriptionProviders(statuses)
+  const previousStatuses = statuses === pendingStatuses ? preview.providers : undefined
+  const showingPreview = previousStatuses !== undefined
+  const displayedStatuses = previousStatuses ?? statuses
+  const sortedProviders = sortedSubscriptionProviders(displayedStatuses)
   const activeProvider = selectedProvider ?? sortedProviders[0].id
   const [errors, setErrors] = useState<Partial<Record<SubscriptionProvider, string>>>({})
   const [manualDrafts, setManualDrafts] = useState<Record<SubscriptionProvider, string>>({
@@ -739,6 +768,8 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
       // the action paths report their own errors. But staying silent turns a
       // persistent failure into an endless "Checking…" — show it instead.
       const message = error instanceof Error ? error.message : String(error)
+      if (!mountedRef.current) return
+      delete preview.providers
       for (const { id } of PROVIDERS) setProviderError(id, message)
       return
     }
@@ -746,6 +777,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
     const focused = document.activeElement
     const provider = focused instanceof HTMLElement ? focused.closest<HTMLElement>('[data-subscription-provider]')?.dataset.subscriptionProvider as SubscriptionProvider | undefined : undefined
     focusToRestore.current = focused instanceof HTMLElement && provider ? { element: focused, provider } : null
+    preview.providers = response.providers
     setStatuses(response.providers)
     setSelectedProvider(current => current ?? sortedSubscriptionProviders(response.providers)[0].id)
     // The poll recovered: drop any error line a previous failed poll left.
@@ -763,7 +795,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
         })
       }
     }
-  }, [rpc, stopPolling, setProviderError])
+  }, [rpc, preview, stopPolling, setProviderError])
 
   const startPolling = useCallback((provider: SubscriptionProvider): void => {
     if (pollersRef.current.has(provider)) return
@@ -1009,13 +1041,17 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
     let alive = true
     void callSubscriptionsAuth<ProxyConfigView>(rpc, 'proxyGet', {}).then((view) => {
       if (!alive) return
+      preview.proxy = proxySummary(view)
       setProxy(view)
       setProxyLoadError(undefined)
     }).catch((error) => {
-      if (alive) setProxyLoadError(messageOf(error))
+      if (alive) {
+        delete preview.proxy
+        setProxyLoadError(messageOf(error))
+      }
     })
     return () => { alive = false }
-  }, [rpc])
+  }, [rpc, preview])
 
   useEffect(() => {
     if (!proxyOpen) return
@@ -1051,6 +1087,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
         ...proxyClearPassword ? { password: null } : proxyPassword !== '' ? { password: proxyPassword } : {},
         bypass: proxyBypass.split(/[,\n]/).map(entry => entry.trim()).filter(entry => entry !== ''),
       })
+      preview.proxy = proxySummary(view)
       setProxy(view)
       setProxyLoadError(undefined)
       setProxyMessage({ tone: 'success', text: t('proxySaved') })
@@ -1060,7 +1097,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
     } finally {
       setProxySaving(false)
     }
-  }, [rpc, proxyEnabled, proxyUrl, proxyUsername, proxyPassword, proxyClearPassword, proxyBypass, t])
+  }, [rpc, preview, proxyEnabled, proxyUrl, proxyUsername, proxyPassword, proxyClearPassword, proxyBypass, t])
 
   const testProxy = useCallback(async (): Promise<void> => {
     if (rpc === undefined || proxyTesting) return
@@ -1083,19 +1120,17 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
     }
   }, [rpc, proxyTesting, proxyUrl, proxyUsername, proxyPassword])
 
-  if (rpc === undefined) {
-    return <p style={styles.intro}>{t('unavailable')}</p>
-  }
+  const displayedProxy = proxy ?? preview.proxy
 
   const providerPanels = sortedProviders.map(({ id, name }) => {
-        const status = statuses[id]
+        const status = displayedStatuses[id]
         const busy = status?.busy === true
         const deviceCode = deviceCodes[id]
         const accounts = status?.accounts ?? []
         return (
           <div key={id} role="tabpanel" data-subscription-provider={id} id={`${tabIdPrefix}-panel-${id}`}
             aria-labelledby={`${tabIdPrefix}-tab-${id}`} hidden={activeProvider !== id} tabIndex={0}>
-          <div className="dsh-subscription-settings-card" style={styles.card}>
+          <fieldset disabled={showingPreview} aria-busy={showingPreview} className="dsh-subscription-settings-card" style={{ ...styles.card, minWidth: 0, margin: 0 }}>
             <div className="dsh-subscription-provider-header">
               <div className="dsh-subscription-provider-identity">
                 <div style={{ ...styles.cardHeader, flexWrap: 'wrap' }}>
@@ -1104,7 +1139,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
                   {status?.displayName && <small style={styles.statusLine}>{name}</small>}
                   <ClientVersionTag clientVersion={status?.clientVersion} t={t} />
                 </div>
-                <p style={styles.statusLine}>{statusText(t, status)}</p>
+                <p style={styles.statusLine}>{statusText(t, status)}{showingPreview && ` · ${t('checking')}`}</p>
               </div>
               <div className="dsh-subscription-provider-actions">
                   {!busy && id !== 'qwen' && accounts.length === 0 && (
@@ -1172,7 +1207,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
             {errors[id] !== undefined && <p style={styles.errorLine}>{errors[id]}</p>}
             {accounts.map((account) => {
               const usageKey = `${id}:${account.key}`
-              const usage = usages[usageKey]
+              const usage = usages[usageKey] ?? (showingPreview ? readUsageCache(rpc, usageKey) : undefined)
               const shownWindows = usage?.windows ?? []
               const usageError = usageErrors[usageKey]
               const display = account.account ?? account.key
@@ -1332,7 +1367,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
                 </div>
               </details>
             )}
-          </div>
+          </fieldset>
           </div>
         )
       })
@@ -1345,7 +1380,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
       <div style={styles.cardHeader}>
         <span style={{
           ...styles.dot,
-          background: proxy?.enabled === true
+          background: displayedProxy?.enabled === true
             ? 'var(--dsw-alias-state-success-primary)'
             : 'var(--dsw-alias-label-dimmed)',
         }} />
@@ -1353,12 +1388,13 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
         <button
           type="button"
           style={{ marginLeft: 'auto', flexShrink: 0 }}
+          disabled={proxy === undefined}
           onClick={openProxyDialog}
         >
           {t('proxyConfigure')}
         </button>
       </div>
-      <p style={styles.statusLine}>{proxyStatusText(t, proxy, proxyLoadError)}</p>
+      <p style={styles.statusLine}>{proxyStatusText(t, displayedProxy, proxyLoadError)}</p>
     </div>
   )
 
@@ -1366,7 +1402,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
     <SubscriptionTabs prefix={tabIdPrefix} label={t('providerTabs')} active={activeProvider}
       scrollLeftLabel={t('scrollProvidersLeft')} scrollRightLabel={t('scrollProvidersRight')}
       onSelect={setSelectedProvider} tabRefs={tabRefs} tabs={sortedProviders.map(({ id, name }) => {
-        const status = statuses[id]
+        const status = displayedStatuses[id]
         const displayName = status?.displayName || name
         return { key: id, id, label: displayName, provider: id,
           ariaLabel: displayName + ' — ' + statusText(t, status),
