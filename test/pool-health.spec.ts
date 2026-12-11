@@ -9,7 +9,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { LlmError } from '@deepseek-ai/dsh-llm'
-import { ACCOUNT_SUSPENDED_CODE } from '../src/providers/common.js'
+import { llmErrorFromFailure } from '../src/providers/common.js'
+import { GOOGLE_ALLOWANCE_LIMIT_CODE } from '../src/providers/google-ai-ultra-errors.js'
 import {
   accountKey,
   AUTH_COOLDOWN_MS,
@@ -46,17 +47,6 @@ test('classifyPoolFailure: claude quota failures stay member-scoped (per-model l
   })
 })
 
-test('classifyPoolFailure: an Antigravity quota parks only the exhausted model', () => {
-  // One model's 35-hour quota reset must not park the account's other models.
-  const error = new LlmError('quota', 'RATE_LIMIT', { providerRetryAfterMs: 35 * 3_600_000 })
-  assert.deepEqual(classifyPoolFailure(error, 'antigravity'), {
-    action: 'switch',
-    cooldownMs: 35 * 3_600_000,
-    reason: 'RATE_LIMIT',
-    scope: 'member',
-  })
-})
-
 test('classifyPoolFailure: the provider retry-after wins over the default cooldown', () => {
   const error = new LlmError('slow down', 'RATE_LIMIT', { providerRetryAfterMs: 42_000 })
   assert.deepEqual(classifyPoolFailure(error, 'codex'), {
@@ -82,6 +72,20 @@ test('classifyPoolFailure: a disclosed window reset is capped instead of parking
   assert.equal(short.cooldownMs, 90_000)
 })
 
+test('classifyPoolFailure: Google monthly allowance cools the account only with a reset hint', () => {
+  const failure = { message: 'monthly allowance', code: GOOGLE_ALLOWANCE_LIMIT_CODE }
+  const error = llmErrorFromFailure({ ...failure, providerRetryAfterMs: 330_000 })
+  assert.deepEqual(classifyPoolFailure(error, 'google-ai-ultra'), {
+    action: 'switch', cooldownMs: 330_000, reason: GOOGLE_ALLOWANCE_LIMIT_CODE, scope: 'account',
+  })
+  assert.deepEqual(classifyPoolFailure(llmErrorFromFailure(failure), 'google-ai-ultra'), { action: 'switch' })
+  const resetMs = 7 * 86_400_000
+  assert.deepEqual(classifyPoolFailure(llmErrorFromFailure({ ...failure, providerRetryAfterMs: resetMs }), 'google-ai-ultra'), {
+    action: 'switch', cooldownMs: resetMs, reason: GOOGLE_ALLOWANCE_LIMIT_CODE, scope: 'account',
+  })
+  assert.equal(isQuotaCooldownReason(GOOGLE_ALLOWANCE_LIMIT_CODE), false)
+})
+
 test('classifyPoolFailure: auth failures park the account until re-login', () => {
   for (const code of ['AUTH', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL'] as const) {
     assert.deepEqual(classifyPoolFailure(new LlmError('denied', code), 'claude'), {
@@ -91,27 +95,6 @@ test('classifyPoolFailure: auth failures park the account until re-login', () =>
       scope: 'account',
     })
   }
-})
-
-test('classifyPoolFailure: a suspended account parks the whole account like an auth failure', () => {
-  // A terms-of-service ban is permanent and account-wide: retrying the member can
-  // never succeed, so the pool must switch away from every model on it, while the
-  // verdict is not a credential fault and keeps its own reason on the record.
-  const error = new LlmError('account suspended', ACCOUNT_SUSPENDED_CODE)
-  assert.equal(error.code, 'ACCOUNT_SUSPENDED')
-  assert.deepEqual(classifyPoolFailure(error, 'antigravity'), {
-    action: 'switch',
-    cooldownMs: AUTH_COOLDOWN_MS,
-    reason: 'ACCOUNT_SUSPENDED',
-    scope: 'account',
-  })
-  // The suspension outranks the model-scoped lane Antigravity uses for quotas.
-  assert.deepEqual(classifyPoolFailure(error, 'claude'), {
-    action: 'switch',
-    cooldownMs: AUTH_COOLDOWN_MS,
-    reason: 'ACCOUNT_SUSPENDED',
-    scope: 'account',
-  })
 })
 
 test('classifyPoolFailure: transient server failures cool the member briefly', () => {

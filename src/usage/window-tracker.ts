@@ -144,7 +144,7 @@ export interface SeriesState {
   held?: Omit<HeldSum, 'kind' | 'scope'>
   /**
    * The account's latest snapshot did not report this window (a renamed
-   * scope, a model dropped from Antigravity's list, a bucket a provider
+   * scope, a model removed from a catalog, a bucket a provider
    * omits for one fetch). It keeps counting into whatever target it already
    * has, its open entry, open Window 0 or held sum, until that ends, so a
    * one-fetch omission loses nothing; it creates nothing new: no chained

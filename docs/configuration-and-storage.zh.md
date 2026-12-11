@@ -14,7 +14,7 @@
 - id: llm-subscriptions
   name: dsh-plugin-subscriptions
   config:
-    providers: [codex, claude, grok, copilot, antigravity]
+    providers: [codex, claude, grok, copilot, google-ai-ultra]
     # codexClientVersion: '0.153.4'
     streamIdleTimeoutMs: 300000
     claudePromptCacheTtl: 5m
@@ -27,12 +27,10 @@
     #     - { id: gpt-5.6-sol, name: GPT-5.6 Sol, contextWindow: 272000, inputModalities: [text, image] }
     #   copilot:
     #     - { id: gpt-5.6-sol, wire: responses }
-    # antigravity:
+    # googleAiUltra:
     #   clientId: '...'
     #   clientSecret: '...'
-    #   baseURL: 'https://daily-cloudcode-pa.googleapis.com'
-    #   userAgent: '...'
-    #   onboard: true
+    #   baseURL: 'https://generativelanguage.googleapis.com/v1beta'
     pool:
       enabled: true
       strategy: quota_aware
@@ -46,7 +44,7 @@
 
 | 配置键 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `providers` | `('codex' \| 'claude' \| 'grok' \| 'copilot' \| 'antigravity')[]` | 全部五个 | 要注册的 provider 路由子集。注意：Antigravity 默认仍处于禁用状态，需在 **设置 → 订阅** 中手动确认启用（保存于 `provider-settings.json`）。 |
+| `providers` | `('codex' \| 'claude' \| 'grok' \| 'copilot' \| 'google-ai-ultra')[]` | 全部五个 | 要注册的 provider 路由子集。 |
 | `codexClientVersion` | `string` | 自动查询（npm `@openai/codex` 最新稳定版，兜底 `0.153.4`） | 显式指定发送给 Codex `/models` 目录接口的 `client_version`。配置后优先使用该值并关闭自动 npm 查询；修改后需重启 DSH 生效。 |
 | `streamIdleTimeoutMs` | `number`（≥ `1`） | `300000`（5 分钟） | 单次流式读取等待期间允许的最长空闲时间（毫秒）。 |
 | `claudePromptCacheTtl` | `'5m' \| '1h'` | `'5m'` | Claude 主对话的默认 Anthropic 提示缓存时长。可在 **设置 → 订阅 → Claude → 管理** 中免重启覆盖（保存于 `provider-settings.json`）。压缩（compaction）与会话标题请求固定保持 `5m`。 |
@@ -61,7 +59,7 @@
 
 ### `models.<provider>` 配置项
 
-每个 provider（`codex`、`claude`、`grok`、`copilot`、`antigravity`）均支持可选的手动 `ModelEntry` 数组。配置非空列表时会覆盖该 provider 的在线目录发现；留空或省略时保持在线发现/内置默认目录。
+每个 provider（`codex`、`claude`、`grok`、`copilot`、`google-ai-ultra`）均支持可选的手动 `ModelEntry` 数组。配置非空列表会覆盖在线目录。Google AI Ultra 使用固定目录，显式配置的列表会替换内置目录，省略时使用内置目录。
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
@@ -72,15 +70,24 @@
 | `inputModalities` | `('text' \| 'image')[]` | 否 | 支持的输入模态列表。 |
 | `wire` | `'chat-completions' \| 'responses'` | 否 | **仅 Copilot 生效。** 将手动配置的模型固定到 `/chat/completions` 或 `/responses`（固定为 `chat-completions` 也会关闭 tools+effort 自动改道至 `/responses`）。 |
 
-### `antigravity` 配置项
+### `googleAiUltra` 配置项
 
-| 配置键 | 类型 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `antigravity.clientId` | `string` | 内置桌面客户端 | 自定义 Google OAuth Client ID，优先级高于 `ANTIGRAVITY_CLIENT_ID` 与内置默认值。 |
-| `antigravity.clientSecret` | `string`（secret） | 内置桌面密钥（仅配合内置 ID） | 与 `antigravity.clientId` 配对的可选 Google OAuth Client Secret。自定义 Client ID 不会继承内置密钥；没有同源配对 ID 的单独密钥会被拒绝。 |
-| `antigravity.baseURL` | `string` | 自动（`daily` → `prod` 回退） | 固定单一上游源地址，关闭从 daily 端点在传输错误或 404/502/503/504 时回退到 production 端点的行为。 |
-| `antigravity.userAgent` | `string` | 内置 CLI User-Agent | 覆盖发送给 Antigravity 端点的 `User-Agent`。 |
-| `antigravity.onboard` | `boolean` | `true` | 控制登录期间是否自动执行 Cloud AI Companion 项目初始化（onboarding）。 |
+| 键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `googleAiUltra.clientId` | 无 | 可选。经 Google 批准的桌面应用 OAuth 客户端 ID。 |
+| `googleAiUltra.clientSecret` | 无 | 自定义客户端的配对密钥，在配置架构中标记为 secret。 |
+| `googleAiUltra.baseURL` | `https://generativelanguage.googleapis.com/v1beta` | 自定义 Interactions API 基址，路径版本统一为 `v1beta`。远程地址使用 HTTPS。 |
+
+Google AI Ultra 默认使用内置桌面应用 OAuth 客户端。插件按以下顺序选择凭据。
+
+1. **设置 → 订阅 → Google AI Ultra → 编辑 OAuth 覆盖设置**，保存为 `oauthClientId` 和 `oauthClientSecret`。
+2. 插件配置中的 `config.googleAiUltra.clientId` 和 `config.googleAiUltra.clientSecret`。
+3. 环境变量 `GOOGLE_AI_ULTRA_CLIENT_ID` 和 `GOOGLE_AI_ULTRA_CLIENT_SECRET`。
+4. 内置桌面应用 OAuth 客户端。
+
+每个覆盖层只要填写了其中一项，就必须在同一层同时提供客户端 ID 和密钥。清除界面中的覆盖设置后，会使用下一层已配置的凭据或内置客户端。网页显示当前凭据来源，以及界面中保存的客户端 ID 和密钥是否已设置。
+
+读取时会跳过旧版 `antigravity` 的认证、界面偏好、工具历史和用量记录。如果服务商列表显式配置了旧标识，请将它改为 `google-ai-ultra`。
 
 ### `pool` 配置项
 
@@ -99,8 +106,8 @@
 | 变量名 | 适用范围 | 行为与优先级 |
 | --- | --- | --- |
 | `CLAUDE_CONFIG_DIR` | Claude 凭据导入 | 指定插件查找 Claude Code `.credentials.json` 的目录（默认 `~/.claude`）。在 macOS 上还会同时检查 Keychain 中的 Claude Code 凭据。 |
-| `ANTIGRAVITY_CLIENT_ID` | Antigravity OAuth | 自定义 Google OAuth Client ID。优先级：`config.antigravity.clientId` → `ANTIGRAVITY_CLIENT_ID` → 内置桌面客户端。 |
-| `ANTIGRAVITY_CLIENT_SECRET` | Antigravity OAuth | 与 `ANTIGRAVITY_CLIENT_ID` 配对的可选 Google OAuth Client Secret，不会与其他来源的 Client ID 混用。 |
+| `GOOGLE_AI_ULTRA_CLIENT_ID` | Google AI Ultra OAuth | 经 Google 批准的桌面应用 OAuth 客户端 ID。 |
+| `GOOGLE_AI_ULTRA_CLIENT_SECRET` | Google AI Ultra OAuth | 与同一环境层客户端 ID 配对的密钥。 |
 | `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` | 宿主统一代理 | 当插件自带代理（`proxy.json`）关闭或命中绕过列表时，由 DSH 的全局 undici dispatcher 接管。注意：宿主环境变量会被子命令继承，而 `proxy.json` 中的代理凭据仅限本插件私有。 |
 
 ## 本地数据目录布局
@@ -111,7 +118,7 @@
 | --- | --- | --- | --- |
 | `auth.json` | `0600` | 五个 provider 的 OAuth access/refresh token、过期时间、账号 key、默认账号指针与历史 key 别名。首次读取若文件不存在，会自动迁移并删除更名前的 `~/.dsh/plugins/router/auth.json`。 | **包含登录凭据。** 删除将导致所有订阅账号退出登录。 |
 | `proxy.json` | `0600` | 可选的插件级 HTTP/HTTPS 代理地址、绕过列表以及可选的 Basic Auth 用户名/密码（密码永不回传给浏览器）。 | **可能包含代理密码。** 删除后会关闭插件代理并回退至宿主网络路由。 |
-| `provider-settings.json` | `0600` | 界面中保存的 provider 设置：服务商与模型显示名、账号别名、账号池参与开关与 `poolModels` 白名单、独立账号模型入口、可见模型列表、Codex/Grok 上下文窗口覆盖、Codex 子代理默认速度、Claude `promptCacheTtl` 覆盖、Antigravity 手动启用开关 `enabled`，以及按会话创建时间生效的 `toolHistory`。 | 可安全重置以恢复默认界面偏好；注意删除会将 Antigravity 重置为默认禁用，并清空自定义工具与账号设置。 |
+| `provider-settings.json` | `0600` | 界面中保存的 provider 设置：服务商与模型显示名、账号别名、账号池参与开关与 `poolModels` 白名单、独立账号模型入口、可见模型列表、Codex/Grok 上下文窗口覆盖、Codex 子代理默认速度、Claude `promptCacheTtl` 覆盖、`providers["google-ai-ultra"]` 下的 Google AI Ultra OAuth 凭据，以及按会话创建时间生效的 `toolHistory`。 | 删除会清空界面偏好和通过设置保存的 OAuth 客户端凭据。 |
 | `model-defaults.json` | `0600` | 在 **编辑模型列表** 中为各 provider 模型保存的默认推理强度覆盖。 | 可安全删除；模型恢复为跟随服务商默认推理强度。 |
 | `model-speeds.json` | `0600` | 按底层模型记住的 Codex 输入框上次速度选择（`standard` / `fast`）。 | 可安全删除；输入框速度重置为 `standard`。 |
 | `models.json` | 默认 | 已发现模型目录（含默认与非默认账号）及其能力元数据（`reasoning`、`contextWindow` 等）的本地缓存。 | **纯缓存文件。** 可安全删除，下次目录发现时自动重建。 |

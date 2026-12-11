@@ -1,6 +1,6 @@
 /**
  * dsh-plugin-subscriptions: register OAuth-subscription LLM providers
- * (ChatGPT/Codex, Claude, Grok, GitHub Copilot, Google Antigravity) on `ctx.llm`, and expose the `/subscriptions-auth`
+ * (ChatGPT/Codex, Claude, Grok, GitHub Copilot, Google AI Ultra) on `ctx.llm`, and expose the `/subscriptions-auth`
  * RPC channel the web Settings page uses to run the logins. The token store
  * lives at `~/.dsh/plugins/subscriptions/auth.json`; the channel registers only when
  * a host `connection` service exists, so headless compositions load fine.
@@ -51,6 +51,8 @@ import {
   accountKeyOf,
   deleteAccountSession,
   listAccounts,
+  getAccountSession,
+  resolveAccountKey,
   saveAccountSession,
   setDefaultAccount,
   PROVIDER_IDS,
@@ -59,7 +61,7 @@ import type {
   ClaudeSession,
   CodexSession,
   CopilotSession,
-  AntigravitySession,
+  GoogleAiUltraSession,
   GrokSession,
   ProviderId,
   StoredSession,
@@ -133,17 +135,20 @@ import {
   isCopilotPermanentRefreshError,
   refreshCopilot,
 } from './providers/copilot.js'
+import { GoogleAiUltraAdapter } from './providers/google-ai-ultra.js'
+import { GOOGLE_AI_ULTRA_MODELS } from './providers/google-ai-ultra-models.js'
+import { GoogleAllowanceCooldowns } from './providers/google-ai-ultra-errors.js'
 import {
-  AntigravityAdapter,
-  antigravityFlow,
-  ANTIGRAVITY_PREEMPT_MS,
-  exchangeAntigravityCode,
-  fetchAntigravityUsage,
-  isAntigravityPermanentRefreshError,
-  refreshAntigravity,
-  resolveAntigravityOAuthConfig,
-} from './providers/antigravity.js'
-import type { AntigravityRuntimeConfig } from './providers/antigravity.js'
+  exchangeGoogleAiUltraCode,
+  GOOGLE_AI_ULTRA_PREEMPT_MS,
+  googleAiUltraFlow,
+  isGoogleAiUltraPermanentRefreshError,
+  redactGoogleAiUltraOAuthError,
+  refreshGoogleAiUltra,
+  resolveGoogleAiUltraCredentials,
+  revokeGoogleAiUltraToken,
+} from './providers/google-ai-ultra-oauth.js'
+import type { GoogleAiUltraConfig, GoogleAiUltraCredentials } from './providers/google-ai-ultra-oauth.js'
 import { createXSearchTool } from './tools/x-search.js'
 import { createImageGenerateTool } from './tools/image-generate.js'
 import { createVideoGenerateTool, videosDirectory } from './tools/video-generate.js'
@@ -154,7 +159,7 @@ import { ModelSpeeds } from './model-speeds.js'
 export type { ModelEntry, ProviderUsage, UsageWindow } from './providers/common.js'
 export type { RateLimitConfig, RateLimitWait } from './providers/rate-limit.js'
 export type { ProviderStatus } from './auth/rpc.js'
-export type { AntigravitySession, ClaudeSession, CodexSession, CopilotSession, GrokSession, ProviderId } from './auth/store.js'
+export type { GoogleAiUltraSession, ClaudeSession, CodexSession, CopilotSession, GrokSession, ProviderId } from './auth/store.js'
 
 export const name = 'dsh-plugin-subscriptions'
 export const inject = ['llm']
@@ -198,15 +203,10 @@ export interface Config {
     claude?: ModelEntry[]
     grok?: ModelEntry[]
     copilot?: ModelEntry[]
-    antigravity?: ModelEntry[]
+    'google-ai-ultra'?: ModelEntry[]
   }
-  /** Antigravity-specific OAuth and endpoint configuration. */
-  antigravity?: AntigravityRuntimeConfig & {
-    /** Google OAuth client id. May instead be supplied as ANTIGRAVITY_CLIENT_ID. */
-    clientId?: string
-    /** Google OAuth client secret, when required by the client registration. */
-    clientSecret?: string
-  }
+  /** Google AI Ultra Desktop OAuth credentials and optional Interactions API base URL. */
+  googleAiUltra?: GoogleAiUltraConfig
   /** Same-subscription account pools (and optional extra tier models). */
   pool?: {
     /** Enable account pooling (default true; needs ≥2 accounts of one provider). */
@@ -226,13 +226,13 @@ export interface Config {
   }
 }
 
-const providerIdSchema = z.union(['codex', 'claude', 'grok', 'copilot', 'antigravity'])
+const providerIdSchema = z.union(['codex', 'claude', 'grok', 'copilot', 'google-ai-ultra'])
 const modelEntrySchema: z<ModelEntry> = z.object({
   id: z.string().required(),
   name: z.string(),
   contextWindow: z.number().step(1).min(1),
   maxTokens: z.number().step(1).min(1),
-  inputModalities: z.array(z.union(['text', 'image'])),
+  inputModalities: z.union([z.array(z.union(['text', 'image'])).min(1)]),
   wire: z.union(['chat-completions', 'responses']),
 })
 
@@ -243,7 +243,7 @@ const poolMemberSchema: z<PoolMemberRef> = z.object({
 })
 
 export const Config: z<Config> = z.object({
-  providers: z.array(providerIdSchema).default(['codex', 'claude', 'grok', 'copilot', 'antigravity']),
+  providers: z.array(providerIdSchema).default(['codex', 'claude', 'grok', 'copilot', 'google-ai-ultra']),
   codexClientVersion: z.string(),
   streamIdleTimeoutMs: z.number().min(1).default(DEFAULT_STREAM_IDLE_TIMEOUT_MS),
   claudePromptCacheTtl: z.union(['5m', '1h']).default(DEFAULT_PROMPT_CACHE_TTL),
@@ -257,14 +257,12 @@ export const Config: z<Config> = z.object({
     claude: z.array(modelEntrySchema),
     grok: z.array(modelEntrySchema),
     copilot: z.array(modelEntrySchema),
-    antigravity: z.array(modelEntrySchema),
+    'google-ai-ultra': z.union([z.array(modelEntrySchema)]),
   }),
-  antigravity: z.object({
+  googleAiUltra: z.object({
     clientId: z.string(),
     clientSecret: z.string().role('secret'),
     baseURL: z.string(),
-    userAgent: z.string(),
-    onboard: z.boolean().default(true),
   }),
   pool: z.object({
     enabled: z.boolean().default(true),
@@ -304,21 +302,16 @@ const DEFAULT_MODELS: Record<ProviderId, ModelEntry[]> = {
     { id: 'claude-sonnet-4.5', name: 'Claude Sonnet 4.5', inputModalities: ['text', 'image'] },
     { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', inputModalities: ['text', 'image'] },
   ],
-  // Static fallback only; the authenticated fetchAvailableModels response wins.
-  antigravity: [
-    { id: 'gemini-3-flash', name: 'Gemini 3 Flash', inputModalities: ['text', 'image'] },
-    { id: 'gemini-3.1-pro-high', name: 'Gemini 3.1 Pro High', inputModalities: ['text', 'image'] },
-    { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', inputModalities: ['text', 'image'] },
-    { id: 'claude-opus-4-6-thinking', name: 'Claude Opus 4.6 Thinking', inputModalities: ['text', 'image'] },
-  ],
+  'google-ai-ultra': GOOGLE_AI_ULTRA_MODELS,
 }
 
 /** Validate and detach the model catalog for every provider. */
 function resolveCatalog(models: Config['models']): Record<ProviderId, ModelEntry[]> {  const resolve = (provider: ProviderId): ModelEntry[] => {
-    // Schemastery injects `[]` for omitted array fields, so an empty list
-    // cannot be told apart from an absent one: both mean the built-ins.
     const configured = models?.[provider]
-    const entries = configured !== undefined && configured.length > 0 ? configured : DEFAULT_MODELS[provider]
+    // An explicit Google AI Ultra list replaces its fixed catalog. Other
+    // providers' discovery settings treat omitted and empty lists alike.
+    const useConfigured = configured !== undefined && (provider === 'google-ai-ultra' || configured.length > 0)
+    const entries = useConfigured ? configured : DEFAULT_MODELS[provider]
     return validateModels(entries, `${name}: models.${provider}`)
   }
   return {
@@ -326,7 +319,7 @@ function resolveCatalog(models: Config['models']): Record<ProviderId, ModelEntry
     claude: resolve('claude'),
     grok: resolve('grok'),
     copilot: resolve('copilot'),
-    antigravity: resolve('antigravity'),
+    'google-ai-ultra': resolve('google-ai-ultra'),
   }
 }
 
@@ -343,7 +336,7 @@ function accountOf(provider: ProviderId, session: StoredSession | undefined): st
     case 'claude': return (session as ClaudeSession).emailAddress
     case 'grok': return (session as GrokSession).account
     case 'copilot': return (session as CopilotSession).account
-    case 'antigravity': return (session as AntigravitySession).account
+    case 'google-ai-ultra': return (session as GoogleAiUltraSession).account ?? (session as GoogleAiUltraSession).name
   }
 }
 
@@ -430,8 +423,7 @@ export class SubscriptionsAuthController implements AuthController {
      * a 429.
      */
     private readonly poolUsage: PoolUsageTracker | undefined = undefined,
-    /** Antigravity OAuth/runtime configuration. */
-    private readonly antigravityConfig: Config['antigravity'] = {},
+    private readonly googleCredentials: () => GoogleAiUltraCredentials = () => resolveGoogleAiUltraCredentials(),
     /** The CLI version each route presents, shown beside the provider in Settings. */
     private readonly clientVersions: Partial<Record<ProviderId, () => Promise<CliVersion | undefined>>> = {},
     private readonly resetRedemption?: ResetRedemption,
@@ -442,8 +434,7 @@ export class SubscriptionsAuthController implements AuthController {
      * failure must not outlive an explicit re-check (issue #139).
      */
     private readonly onUsageForced?: (provider: ProviderId, account: string) => void,
-    /** Opt-in provider gate (Antigravity defaults to disabled); false blocks login and usage calls. */
-    private readonly providerEnabled: (provider: ProviderId) => boolean = () => true,
+    private readonly googleCooldowns?: GoogleAllowanceCooldowns,
   ) {}
 
   prepareReset(account: string, signal: AbortSignal) {
@@ -457,7 +448,6 @@ export class SubscriptionsAuthController implements AuthController {
   }
 
   usage(provider: ProviderId, account: string, signal: AbortSignal, force = false): Promise<ProviderUsage> {
-    if (!this.providerEnabled(provider)) return Promise.resolve({ supported: false })
     if (force) this.onUsageForced?.(provider, account)
     const fetcher = this.usageFetchers[provider]
     if (fetcher === undefined) return Promise.resolve({ supported: false })
@@ -508,9 +498,6 @@ export class SubscriptionsAuthController implements AuthController {
   }
 
   async login(provider: ProviderId, method?: LoginMethod): Promise<{ authorizeUrl: string; userCode?: string }> {
-    if (!this.providerEnabled(provider)) {
-      throw new BadRequest(`provider ${provider} is disabled; enable it manually in Settings > Subscriptions first`)
-    }
     if (provider === 'claude' && method !== 'oauth') {
       const imported = this.readClaudeCreds()
       if (imported !== undefined) {
@@ -551,16 +538,19 @@ export class SubscriptionsAuthController implements AuthController {
       void this.completeDevice(provider, attempt)
       return { authorizeUrl: attempt.verificationUrl, userCode: attempt.userCode }
     }
-    const spec = provider === 'grok'
-      ? await grokFlow()
-      : provider === 'antigravity'
-        ? antigravityFlow(resolveAntigravityOAuthConfig(this.antigravityConfig))
-        : codexFlow
+    let googleCredentials: GoogleAiUltraCredentials | undefined
+    if (provider === 'google-ai-ultra') {
+      try { googleCredentials = this.googleCredentials() } catch (error) {
+        throw new BadRequest(redactGoogleAiUltraOAuthError(error instanceof Error ? error.message : String(error)))
+      }
+    }
+    const spec = provider === 'grok' ? await grokFlow()
+      : googleCredentials ? googleAiUltraFlow(googleCredentials) : codexFlow
     const attempt = await this.flows.start(provider, spec)
     // Claimed only once the attempt exists: a rejected `start()` (one attempt
     // per provider) must not supersede the attempt already running.
     this.beginFinalizing(provider)
-    this.completions.set(provider, this.complete(provider, attempt, this.claim(provider)))
+    this.completions.set(provider, this.complete(provider, attempt, this.claim(provider), googleCredentials))
     return { authorizeUrl: attempt.authorizeUrl }
   }
 
@@ -581,10 +571,10 @@ export class SubscriptionsAuthController implements AuthController {
    * flow manager as soon as its code arrives — so the result is stored only
    * while `claim` still owns the provider's session.
    */
-  private async complete(provider: ProviderId, attempt: OAuthAttempt, claim: number): Promise<void> {
+  private async complete(provider: ProviderId, attempt: OAuthAttempt, claim: number, googleCredentials?: GoogleAiUltraCredentials): Promise<void> {
     try {
       const code = await attempt.waitCode()
-      const session = await this.exchange(provider, code, attempt)
+      const session = await this.exchange(provider, code, attempt, googleCredentials)
       // Whoever claimed the session while the exchange ran owns it now, and
       // this result is stale. The check and the store call sit in one
       // synchronous stretch, and the store queues a write the moment it is
@@ -593,7 +583,9 @@ export class SubscriptionsAuthController implements AuthController {
       if (this.claims.get(provider) !== claim) return
       await this.persist(provider, session)
       this.lastError.delete(provider)
-      this.onAuthChanged(provider, accountKeyOf(provider, session))
+      const account = accountKeyOf(provider, session)
+      if (provider === 'google-ai-ultra') this.googleCooldowns?.clear(account)
+      this.onAuthChanged(provider, account)
     } catch (error) {
       // A failure is as stale as a success would have been: whoever claimed
       // the session while the exchange ran owns what the card shows, so a
@@ -605,7 +597,8 @@ export class SubscriptionsAuthController implements AuthController {
       // this; the check stands on its own so the invariant does not depend on
       // callers ordering the two.
       if (!(error instanceof Error && error.message === 'login cancelled')) {
-        this.lastError.set(provider, errorChain(error))
+        const detail = errorChain(error)
+        this.lastError.set(provider, googleCredentials ? redactGoogleAiUltraOAuthError(detail, googleCredentials.clientSecret) : detail)
       }
     } finally {
       this.endFinalizing(provider)
@@ -631,7 +624,7 @@ export class SubscriptionsAuthController implements AuthController {
   }
 
   /** Token exchange for one OAuth code; `protected` so tests can stand in for the provider endpoint. */
-  protected exchange(provider: ProviderId, code: string, attempt: OAuthAttempt): Promise<StoredSession> {
+  protected exchange(provider: ProviderId, code: string, attempt: OAuthAttempt, googleCredentials?: GoogleAiUltraCredentials): Promise<StoredSession> {
     switch (provider) {
       case 'codex':
         return exchangeCodexCode(code, attempt.pkce.verifier, attempt.redirectUri)
@@ -642,14 +635,8 @@ export class SubscriptionsAuthController implements AuthController {
       case 'copilot':
         // Device flow: exchange happens in completeDevice, never here.
         return Promise.reject(new Error('copilot uses the device flow; no authorization code to exchange'))
-      case 'antigravity':
-        return exchangeAntigravityCode(
-          code,
-          attempt.pkce.verifier,
-          attempt.redirectUri,
-          resolveAntigravityOAuthConfig(this.antigravityConfig),
-          this.antigravityConfig,
-        )
+      case 'google-ai-ultra':
+        return exchangeGoogleAiUltraCode(code, attempt, googleCredentials ?? this.googleCredentials())
     }
   }
 
@@ -688,13 +675,31 @@ export class SubscriptionsAuthController implements AuthController {
     return Promise.resolve()
   }
 
-  async logout(provider: ProviderId, account: string): Promise<void> {
+  async logout(provider: ProviderId, account: string, revoke = false): Promise<void | string> {
     this.claim(provider)
     this.flows.pending(provider)?.cancel()
     this.deviceFlows.pending(provider)?.cancel()
-    await deleteAccountSession(provider, account)
+    let warning: string | undefined
+    if (provider === 'google-ai-ultra') {
+      account = await resolveAccountKey(provider, account)
+      const session = await getAccountSession(provider, account)
+      if (session) {
+        if (revoke) {
+          try { await revokeGoogleAiUltraToken(session.refreshToken) } catch (error) {
+            warning = error instanceof Error ? error.message : 'Google could not revoke the grant.'
+          }
+        }
+        // Refresh preserves the key, while a new sign-in generates a new one.
+        await deleteAccountSession(provider, account, undefined, current =>
+          'dpopKey' in current && current.dpopKey.d === session.dpopKey.d)
+      }
+      this.googleCooldowns?.clear(account)
+    } else {
+      await deleteAccountSession(provider, account)
+    }
     this.lastError.delete(provider)
     this.onAuthChanged(provider, account)
+    return warning
   }
 
   async setDefault(provider: ProviderId, account: string): Promise<void> {
@@ -889,10 +894,27 @@ export function apply(ctx: Context, config: Config): void {
   const usageService = new UsageService({ store: usageStore, preTracking })
   ctx.effect(() => () => { usageService.dispose() }, 'dsh-plugin-subscriptions: usage service')
   const onRequestEnd = (end: RequestEnd): void => { usageStore.recordRequest(end) }
+  const googleCooldowns = new GoogleAllowanceCooldowns()
+  const googleCredentials = () => resolveGoogleAiUltraCredentials(preferences.get('google-ai-ultra'), config.googleAiUltra)
+  const safePreferences = (provider: ProviderId) => {
+    const { oauthClientSecret: _secret, ...settings } = preferences.get(provider)
+    return settings
+  }
+  const googleOAuth = () => {
+    const settings = preferences.get('google-ai-ultra')
+    const { oauthClientId, oauthClientSecret } = settings
+    const view = { ...(oauthClientId ? { oauthClientId } : {}), oauthClientSecretSet: Boolean(oauthClientSecret) }
+    try {
+      const { source } = resolveGoogleAiUltraCredentials(settings, config.googleAiUltra)
+      return { ...view, oauthConfigured: true, oauthSource: source }
+    } catch (error) {
+      return { ...view, oauthConfigured: false, oauthError: redactGoogleAiUltraOAuthError(error instanceof Error ? error.message : String(error)) }
+    }
+  }
+
   const register = (provider: ProviderId, adapter: AccountAwareAdapter): AdapterRegistrationHandle => {
     const route = new AccountPreferencesAdapter({
       provider, adapter, settings: preferences, pool: () => poolAdapter, onRequestEnd,
-      enabled: () => preferences.providerEnabled(provider),
       accounts: async () => (await accountTokens.get(provider)?.list() ?? []).map(({ key, session }) => ({ key, label: accountOf(provider, session) ?? key })),
     })
     memberAdapters.set(provider, route.poolMember())
@@ -1069,38 +1091,28 @@ export function apply(ctx: Context, config: Config): void {
         handles.set('copilot', register('copilot', copilotAdapter))
         break
       }
-      case 'antigravity': {
-        const tokens = new AccountTokenManager<AntigravitySession>({
-          provider: 'antigravity',
-          displayName: 'Google Antigravity',
+      case 'google-ai-ultra': {
+        const tokens = new AccountTokenManager<GoogleAiUltraSession>({
+          provider,
+          displayName: 'Google AI Ultra (7-day sign-in window)',
           makeOptions: () => ({
-            preemptMs: ANTIGRAVITY_PREEMPT_MS,
-            refresh: session => refreshAntigravity(session, resolveAntigravityOAuthConfig(config.antigravity)),
-            isPermanent: isAntigravityPermanentRefreshError,
+            preemptMs: GOOGLE_AI_ULTRA_PREEMPT_MS,
+            refresh: session => refreshGoogleAiUltra(session, googleCredentials),
+            isPermanent: isGoogleAiUltraPermanentRefreshError,
           }),
-          onAccountRemoved: account => { authChanged('antigravity', account) },
+          onAccountRemoved: account => {
+            googleCooldowns.clear(account)
+            authChanged(provider, account)
+          },
         })
-        accountTokens.set('antigravity', tokens as AccountTokenManager<StoredSession>)
-        usageFetchers.antigravity = async (account, signal) => fetchAntigravityUsage(
-          await tokens.session(account), config.antigravity, proxiedFetch, signal,
-        )
-        const adapter = new AntigravityAdapter({
-          models: catalog.antigravity,
-          streamIdleTimeoutMs,
-          rateLimit,
-          tokens,
-          discovery: !overridden.has('antigravity'),
-          ...config.antigravity === undefined ? {} : { runtime: config.antigravity },
-          onWarn,
-          resolveAttachments,
-          catalogStore: catalogStore('antigravity'),
-          onCatalogChanged: catalogChanged,
-          accountCatalogStore: account => accountCatalogStore('antigravity', account),
-          defaultEffortOf: model => defaultEffortOf('antigravity', model),
-          pool: () => poolAdapter,
+        accountTokens.set(provider, tokens as AccountTokenManager<StoredSession>)
+        const adapter = new GoogleAiUltraAdapter({
+          models: catalog[provider], streamIdleTimeoutMs, tokens, resolveAttachments, cooldowns: googleCooldowns,
+          ...(config.googleAiUltra?.baseURL === undefined ? {} : { baseURL: config.googleAiUltra.baseURL }),
+          defaultEffortOf: model => defaultEffortOf(provider, model),
         })
-        adapters.set('antigravity', adapter)
-        handles.set('antigravity', register('antigravity', adapter))
+        adapters.set(provider, adapter)
+        handles.set(provider, register(provider, adapter))
         break
       }
     }
@@ -1148,13 +1160,7 @@ export function apply(ctx: Context, config: Config): void {
           return tokens === undefined ? undefined : async () =>
             fetchGrokUsage(await tokens.session(account), proxiedFetch, AbortSignal.timeout(POOL_USAGE_TIMEOUT_MS))
         }
-        case 'antigravity': {
-          const tokens = accountTokens.get('antigravity')
-          return tokens === undefined ? undefined : async () => fetchAntigravityUsage(
-            await tokens.session(account) as AntigravitySession, config.antigravity, proxiedFetch,
-            AbortSignal.timeout(POOL_USAGE_TIMEOUT_MS),
-          )
-        }
+        case 'google-ai-ultra':
         case 'copilot':
           return undefined
       }
@@ -1181,7 +1187,6 @@ export function apply(ctx: Context, config: Config): void {
         const sources: Parameters<typeof buildAccountPools>[0] = {}
         await Promise.all([...adapters].map(async ([provider, adapter]) => {
           try {
-            if (!preferences.providerEnabled(provider)) return
             const accounts = (await accountTokens.get(provider)?.list() ?? []).map(entry => entry.key)
             if (accounts.length === 0) return
             const catalogs = (await Promise.all(accounts.map(async account => {
@@ -1191,7 +1196,7 @@ export function apply(ctx: Context, config: Config): void {
               )
               const settings = preferences.get(provider).accounts
               const policy = settings && Object.hasOwn(settings, account) ? settings[account] : undefined
-              return models === undefined ? undefined : { account, models: models.filter(model => accountAllowsPool(policy, model.id, provider, models)) }
+              return models === undefined ? undefined : { account, models: models.filter(model => accountAllowsPool(policy, model.id)) }
             }))).filter(entry => entry !== undefined)
             if (catalogs.length > 0) sources[provider] = { catalogs }
           } catch {
@@ -1361,7 +1366,7 @@ export function apply(ctx: Context, config: Config): void {
     (account, at) => { usageStore.redeem('codex', account, at) },
   )
   registerAuthRpc(ctx, new SubscriptionsAuthController(
-    flows, deviceFlows, authChanged, resolveAttachments, usageFetchers, undefined, poolUsage, config.antigravity,
+    flows, deviceFlows, authChanged, resolveAttachments, usageFetchers, undefined, poolUsage, googleCredentials,
     {
       ...providers.includes('codex') ? {
         codex: config.codexClientVersion === undefined
@@ -1372,7 +1377,7 @@ export function apply(ctx: Context, config: Config): void {
     },
     resetRedemption,
     (provider, account) => poolHealth?.clear(provider, account),
-    provider => preferences.providerEnabled(provider),
+    googleCooldowns,
   ), speed, {
     get: () => proxyGetConfig(),
     set: input => proxySetConfig(input),
@@ -1380,24 +1385,18 @@ export function apply(ctx: Context, config: Config): void {
   }, modelDefaults, {
     displayName: provider => preferences.get(provider).displayName,
     visibleModels: provider => preferences.get(provider).visibleModels,
-    enabled: provider => preferences.providerEnabled(provider),
-    async setEnabled(provider, enabled) {
-      if (provider !== 'antigravity') throw new BadRequest('Only Antigravity supports toggling enabled state')
-      if (!adapters.has(provider)) throw new BadRequest(`provider ${provider} is not configured`)
-      await preferences.setProviderEnabled(provider, enabled)
-      if (!enabled) {
-        flows.pending(provider)?.cancel()
+    googleOAuth,
+    async setGoogleOAuth(input) {
+      if (!adapters.has('google-ai-ultra')) throw new BadRequest('Google AI Ultra is not configured')
+      try { await preferences.setGoogleOAuth(input) } catch (error) {
+        throw new BadRequest(redactGoogleAiUltraOAuthError(error instanceof Error ? error.message : String(error),
+          input.clientSecret, preferences.get('google-ai-ultra').oauthClientSecret))
       }
-      poolAdapter?.invalidate()
-      for (const [route, handle] of handles) handle.replace([route])
     },
     async get(provider, force) {
       await loadModelDefaults()
       const adapter = adapters.get(provider)
       if (!adapter) throw new BadRequest(`provider ${provider} is not configured`)
-      if (!preferences.providerEnabled(provider)) {
-        throw new BadRequest(`provider ${provider} is disabled; enable it manually in Settings > Subscriptions first`)
-      }
       if (force) {
         if (provider === 'codex') codexVersion.invalidate()
         if (provider === 'claude') claudeVersion.invalidate()
@@ -1474,7 +1473,8 @@ export function apply(ctx: Context, config: Config): void {
       // Announce forced refresh only after the replacement catalog is ready.
       if (force) handles.get(provider)?.replace([provider])
       return {
-        provider, settings: preferences.get(provider), models: rows, tools: PROVIDER_TOOLS[provider],
+        provider, settings: safePreferences(provider), models: rows, tools: PROVIDER_TOOLS[provider],
+        ...(provider === 'google-ai-ultra' ? googleOAuth() : {}),
         // The config value the "follow config" choice resolves to, for the Settings page to label it.
         ...(provider === 'claude' ? { promptCacheTtlDefault: claudePromptCacheTtl } : {}),
         accounts: accounts.map(({ key, session }) => {
@@ -1489,12 +1489,7 @@ export function apply(ctx: Context, config: Config): void {
       try { validated = validatePreferences(provider, settings) } catch (error) {
         throw new BadRequest(error instanceof Error ? error.message : String(error))
       }
-      const next = provider === 'antigravity'
-        && preferences.providerEnabled('antigravity')
-        && !Object.hasOwn(settings as Record<string, unknown>, 'enabled')
-        ? { ...validated, enabled: true }
-        : validated
-      await preferences.set(provider, next)
+      await preferences.set(provider, validated)
       poolAdapter?.invalidate()
       for (const [route, handle] of handles) handle.replace([route])
     },
@@ -1511,7 +1506,7 @@ export function apply(ctx: Context, config: Config): void {
   // then one hour between completed runs. Picker reads never schedule refreshes.
   ctx.effect(() => startCatalogRefresh(async signal => {
     await Promise.all([...adapters].map(async ([provider, adapter]) => {
-      if (signal.aborted || overridden.has(provider) || !preferences.providerEnabled(provider)) return
+      if (signal.aborted || overridden.has(provider) || provider === 'google-ai-ultra') return
       // Account unions bound each discovery and omit logged-out accounts.
       await adapter.listOwnModels(provider, undefined, signal)
     }))

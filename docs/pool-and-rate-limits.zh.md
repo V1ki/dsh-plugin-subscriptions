@@ -19,7 +19,7 @@
 ### 账号 Key 解析（`pool.families` / `pool.tiers`）
 
 - 省略 `account` 时解析为该 provider 当前的默认账号。
-- Claude、Grok、Copilot 与 Antigravity 的 `account` 为稳定账号 key（通常是邮箱或登录名）。
+- Claude、Grok、Copilot 与 Google AI Ultra 的 `account` 为稳定账号 key（通常是邮箱或登录名）。
 - **Codex** 的规范账号 key 同时包含 workspace 与用户（`["<workspace-id>","user","<user-id>"]`）。在配置中可以填写规范 key、登录邮箱，或裸 workspace ID（仅当该 workspace 下只登录了一个用户时有效）。存在歧义的引用不会解析到任何账号，避免误打到其他账号。
 
 ## 调度策略与额度分层
@@ -56,7 +56,8 @@ Failover 仅发生在输出首个内容块**之前**（前置 `usage` 元数据�
 
 | 错误码 | 处理动作 | 冷却时长 | 冷却范围 |
 | --- | --- | --- | --- |
-| `QUOTA`、`RATE_LIMIT` | 切换成员并使该账号用量缓存过期 | 优先使用服务商披露的 `retry-after` / 重置时间，否则 `5 分钟`（`DEFAULT_QUOTA_COOLDOWN_MS`） | `claude` 与 `antigravity` 为**单成员**（按模型限额）；`codex`、`grok`、`copilot` 为**整账号**。 |
+| `QUOTA`、`RATE_LIMIT` | 切换成员并使该账号用量缓存过期 | 优先使用服务商披露的 `retry-after` / 重置时间，否则 `5 分钟`（`DEFAULT_QUOTA_COOLDOWN_MS`） | `claude` 为**单成员**（按模型限额）；`codex`、`grok`、`copilot`、`google-ai-ultra` 为**整账号**。 |
+| `GOOGLE_AI_ULTRA_ALLOWANCE_LIMIT` | 切换成员 | Google 提供重置等待时间时，按该时间冷却 | **整账号**（该账号的所有 Gemini 模型） |
 | `ACCOUNT_SUSPENDED` | 切换成员 | `24 小时`（`AUTH_COOLDOWN_MS`） | 整账号 |
 | `AUTH`、`INVALID_CREDENTIAL`、`MISSING_CREDENTIAL` | 切换成员 | `24 小时`（`AUTH_COOLDOWN_MS`，重新登录后立即清除） | 整账号 |
 | `SERVER` | 切换成员 | `60 秒`（`TRANSIENT_COOLDOWN_MS`）；Codex 在 SSE 过载错误披露 `retry-after` 时优先采用该值 | 单成员 |
@@ -73,7 +74,7 @@ Failover 仅发生在输出首个内容块**之前**（前置 `usage` 元数据�
 | **Codex** | JSON 响应体字段 `resets_in_seconds`、`reset_after_seconds`、`resets_at`、`reset_at` → 回退 `retry-after` 头 | `x-codex-{primary,secondary}-reset-after-seconds`（每次响应均携带的滚动快照） |
 | **Claude** | `anthropic-ratelimit-unified-reset`、`anthropic-ratelimit-unified-fallback-reset` 头 → JSON 响应体 `resets_at`、`resetsAt`、`reset_at`、`retry_after` → 回退 `retry-after` 头 | `anthropic-ratelimit-{requests,tokens,input-tokens,output-tokens}-reset`（各分桶滚动快照） |
 | **Grok** | JSON 响应体字段 `retry_after`、`retry_after_seconds`、`resets_at`、`reset_at` → 回退 `retry-after` 头 | `x-ratelimit-reset-*`（各分桶滚动快照） |
-| **Antigravity** | JSON 响应体 `quotaResetDelay` / `quotaResetTimeStamp`（`googleQuotaReset`）→ 回退 `retry-after` 头 | — |
+| **Google AI Ultra** | Google RPC `RetryInfo`、`Retry-After` | 同一账号共享月度额度，耗尽时可切换账号层成员 |
 | **Copilot** | RFC 7231 `retry-after` 头 | 未识别的 GitHub 限流头通过 `onWarn` 输出诊断 |
 
 若 429 未携带任何已识别的重置时刻，会向 `onWarn` 输出一行诊断日志，列出相关限流头与响应体前 200 字符。

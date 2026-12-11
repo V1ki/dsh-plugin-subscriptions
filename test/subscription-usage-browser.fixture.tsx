@@ -12,12 +12,9 @@ const selections = {
   api: { provider: 'deepseek', model: 'deepseek-chat' },
   codex: { provider: 'codex', model: 'gpt-test' },
   grok: { provider: 'grok', model: 'grok-test' },
-  antigravity: { provider: 'antigravity', model: 'gemini-model-29' },
+  ultra: { provider: 'google-ai-ultra', model: 'gemini-4-hydrogen' },
 }
 let selection = selections.api
-let visibleModels: string[] | undefined
-let failGoogleUsage = false
-let secondGoogleAccount = false
 let grokDisplayName: string | undefined
 let codexValues: unknown[] = [13]
 let codexStale = false
@@ -37,16 +34,14 @@ const rpc = { call: async (_channel: string, method: string, payload: { provider
     copilot: { busy: false, accounts: [] },
     codex: { busy: false, accounts: [{ key: 'codex-test', isDefault: true }] },
     grok: { busy: false, displayName: grokDisplayName, accounts: [{ key: 'grok-test', isDefault: true }] },
-    antigravity: { busy: false, visibleModels, accounts: [{ key: 'anti-test', isDefault: true }, ...(secondGoogleAccount ? [{ key: 'anti-secondary', isDefault: false }] : [])] },
+    'google-ai-ultra': { busy: false, accounts: [{ key: 'ultra-test', isDefault: true }], oauthConfigured: true, oauthSource: 'default' },
   } } }
   if (method.endsWith('.proxyGet')) return { ok: true, value: { enabled: false, url: '', bypass: [], passwordSet: false } }
+  if (method.endsWith('.usage') && payload.provider === 'google-ai-ultra') document.documentElement.dataset.googleUsageRequested = 'true'
   if (method.endsWith('.usage')) document.documentElement.dataset.usageCalls = String(++usageCalls)
   if (method.endsWith('.usage') && payload.provider === 'codex' && failCodex) throw new Error('Synthetic failure')
-  if (method.endsWith('.usage') && payload.provider === 'antigravity' && failGoogleUsage) throw new Error('Simulated quota failure')
   if (method.endsWith('.usage')) return { ok: true, value: {
-    supported: true, fetchedAt: Date.now() - (codexStale ? 600_000 : 1000), staleAt: Date.now() + (codexStale ? -300_000 : 299_000), windows: payload.provider === 'antigravity'
-      ? Array.from({ length: 30 }, (_, i) => ({ kind: 'other', scope: `gemini-model-${i}`, usedPercent: i }))
-      : payload.provider === 'codex' ? codexValues.map((usedPercent, i) => ({ kind: i === 0 ? 'session' : 'weekly', usedPercent, ...(codexStale ? { resetsAt: Date.now() - 1000 } : {}) })) : [{ kind: 'weekly', usedPercent: 25 }],
+    supported: true, fetchedAt: Date.now() - (codexStale ? 600_000 : 1000), staleAt: Date.now() + (codexStale ? -300_000 : 299_000), windows: payload.provider === 'codex' ? codexValues.map((usedPercent, i) => ({ kind: i === 0 ? 'session' : 'weekly', usedPercent, ...(codexStale ? { resetsAt: Date.now() - 1000 } : {}) })) : [{ kind: 'weekly', usedPercent: 25 }],
   } }
   throw new Error(`Unexpected RPC: ${method}`)
 } } as unknown as SubscriptionUsageBadgeInjected['rpc']
@@ -74,11 +69,6 @@ function App() {
     <button onClick={() => updateCodex([28], false, true)}>Fail Codex usage</button>
     <button onClick={() => updateCodex([36])}>Recover usage</button>
     {showSettings && <div data-settings><SubscriptionsSection rpc={rpc} t={t} /></div>}
-    <button onClick={() => { visibleModels = ['gemini-model-29', 'gemini-model-2']; secondGoogleAccount = true }}>Select Google models</button>
-    <button onClick={() => { visibleModels = ['gemini-model-2'] }}>Hide current Google model</button>
-    <button onClick={() => { visibleModels = [] }}>Clear Google models</button>
-    <button onClick={() => { visibleModels = undefined }}>Show all Google models</button>
-    <button onClick={() => { failGoogleUsage = true }}>Fail Google usage</button>
     <button onClick={() => { grokDisplayName = '我的 Grok'; notifyDisplayNameChange('grok', grokDisplayName) }}>Rename Grok</button>
     <button onClick={() => { grokDisplayName = undefined; notifyDisplayNameChange('grok', '') }}>Reset Grok</button>
     <button onClick={() => setLocale(locale === 'en' ? 'zh' : 'en')}>Locale</button>

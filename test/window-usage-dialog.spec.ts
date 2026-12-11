@@ -36,6 +36,14 @@ const tEn = (key: SubscriptionsKey, params: Record<string, unknown> = {}) =>
 const tZh = (key: SubscriptionsKey, params: Record<string, unknown> = {}) =>
   zh[key].replace(/\{(\w+)\}/g, (_, k) => String(params[k] ?? ''))
 
+test('usage dashboard locales omit retired Antigravity labels', () => {
+  for (const locale of [en, zh]) {
+    for (const key of ['usageGeminiModels', 'usageClaudeGptModels', 'usageArgon']) {
+      assert.equal(Object.hasOwn(locale, key), false, key)
+    }
+  }
+})
+
 function sampleResponse(overrides: Partial<UsageDashboardResponse> = {}): UsageDashboardResponse {
   const now = Date.UTC(2026, 10, 23, 2, 0)
   const daily = [
@@ -125,7 +133,6 @@ function sampleResponse(overrides: Partial<UsageDashboardResponse> = {}): UsageD
         ],
       },
       { provider: 'grok', totalTokens: 0, accounts: [] },
-      { provider: 'antigravity', totalTokens: 0, accounts: [] },
     ],
     summary: {
       totalTokens: 3_750_000,
@@ -303,7 +310,6 @@ function sampleResponse(overrides: Partial<UsageDashboardResponse> = {}): UsageD
       codex: { provider: 'codex', accounts: 1, from: now - 86_400_000, to: now, earlierHistory: false },
       claude: { provider: 'claude', accounts: 2, from: now - 172_800_000, to: now, earlierHistory: true },
       grok: { provider: 'grok', accounts: 0, earlierHistory: false },
-      antigravity: { provider: 'antigravity', accounts: 0, earlierHistory: false },
     },
     cleared: false,
     trackingStartedAt: now - 86_400_000 * 30,
@@ -424,7 +430,6 @@ test('UsageDashboardView renders empty, cleared, and RPC error states cleanly', 
       { provider: 'codex', totalTokens: 0, accounts: [] },
       { provider: 'claude', totalTokens: 0, accounts: [] },
       { provider: 'grok', totalTokens: 0, accounts: [] },
-      { provider: 'antigravity', totalTokens: 0, accounts: [] },
     ],
     summary: {
       totalTokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
@@ -484,12 +489,18 @@ test('SubscriptionsPage renders unified top tabs (default usage, switchable to s
   assert.match(settingsHtml, /dsh-subscriptions-embedded-aside/)
   assert.match(settingsHtml, /dsh-subscription-select-chevron/)
   assert.doesNotMatch(settingsHtml, /dsh-subscriptions-page-settings-wrap/)
-  assert.doesNotMatch(settingsHtml, /已移至侧边栏「用量」页面/)
+  assert.doesNotMatch(settingsHtml, /在用量看板中查看/)
 
-  // Standalone Settings page (for backwards compatibility) keeps classic 1-column layout and sidebar Usage hint
+  // Standalone Settings page (for backwards compatibility) keeps classic 1-column layout and the dashboard pointer
   const standaloneHtml = renderToStaticMarkup(createElement(SubscriptionsSection, { rpc: fakeRpc, t: tZh }))
-  assert.match(standaloneHtml, /已移至侧边栏「用量」页面/)
+  assert.match(standaloneHtml, /在用量看板中查看/)
   assert.doesNotMatch(standaloneHtml, /dsh-subscriptions-embedded-grid/)
+  // Without the optional layout service the section renders no dashboard button.
+  assert.doesNotMatch(standaloneHtml, /打开用量看板/)
+  const openableHtml = renderToStaticMarkup(createElement(SubscriptionsSection, {
+    rpc: fakeRpc, t: tZh, openUsageDashboard() {}, close() {},
+  }))
+  assert.match(openableHtml, /打开用量看板/)
 })
 
 test('ClearUsageHistoryDialog renders scope selector and Cancel button cleanly', () => {

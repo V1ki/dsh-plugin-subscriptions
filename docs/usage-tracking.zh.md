@@ -6,8 +6,8 @@
 
 ## 统计范围与隐私边界
 
-- **纳入统计的服务商**：`codex`、`claude`、`grok` 与 `antigravity`（见 `src/usage/constants.ts` 中的 `USAGE_TRACKED_PROVIDERS`）。
-- **排除的服务商**：**Copilot** 不提供订阅用量/额度窗口接口，因此不纳入用量看板。
+- **纳入统计的服务商**：`codex`、`claude` 和 `grok`（见 `src/usage/constants.ts` 中的 `USAGE_TRACKED_PROVIDERS`）。
+- **排除的服务商**：**Copilot** 和 **Google AI Ultra** 不提供订阅用量/额度窗口接口，因此不纳入用量看板。
 - **隐私边界**：插件仅在 `~/.dsh/plugins/subscriptions/usage/` 下保存按模型与 UTC 自然日聚合的 token 计数、观测到的额度使用占比（`quotaUsedPercent`、`quotaPeakPercent`）及窗口边界元数据。**绝不**在此保存提示词、回复内容、凭据或逐请求日志；打开看板不会额外发起上游额度请求，也不做费用估算。
 
 ## 本地存储目录结构
@@ -18,7 +18,7 @@
 ~/.dsh/plugins/subscriptions/usage/
 ├── meta.json                  # 开始统计时间与各服务商的清空截断时刻
 ├── meta.lock                  # 更新 meta.json 时的临时锁文件
-└── <provider>/                # codex | claude | grok | antigravity
+└── <provider>/                # codex | claude | grok
     ├── open.json              # 各账号当前处于打开状态的窗口条目
     ├── closed-YYYY.jsonl      # 按 UTC 年份追加写入的已关闭/提前结束窗口条目
     ├── pre-tracking.json      # 一次性折叠的 trackingStartedAt 之前各服务商 UTC 逐日历史汇总（v2）
@@ -47,7 +47,7 @@
 
 - 每个模型汇总记录五个分桶：`inputTokens`、`outputTokens`、`cacheReadTokens`、`cacheWriteTokens`、`reasoningTokens`。其中 **推理 token（`reasoningTokens`）是 `outputTokens` 的子集**，在 `totalTokens`（`input + output + cacheRead + cacheWrite`）中绝不重复计算。
 - 仅 **Claude** 会在 `cacheWriteTokens` 下额外记录 `cacheWrite5mTokens` 与 `cacheWrite1hTokens` 两个时长子桶。
-- **跨窗口去重（`src/usage/usage-dashboard.ts`）**：单次请求可能同时落入同一账号的 `5h` 窗口、每周窗口以及按模型作用域划分的窗口。为防止在每日趋势、热力图和 KPI 汇总中重复计数，聚合器会为每个 `(provider, account, day, model)` 选出一个规范序列——取 token 总量最高者，相同时按 `weekly > 5h > monthly > pending`（优先无 scope 窗口）打破平局——同时保留互不重叠的模型分组作用域（例如 Antigravity 的 Gemini 组与 Claude/GPT 组）各自独立统计。
+- **跨窗口去重（`src/usage/usage-dashboard.ts`）**：单次请求可能同时落入同一账号的 `5h` 窗口、每周窗口以及按模型作用域划分的窗口。为防止在每日趋势、热力图和 KPI 汇总中重复计数，聚合器会为每个 `(provider, account, day, model)` 选出一个规范序列——取 token 总量最高者，相同时按 `weekly > 5h > monthly > pending`（优先无 scope 窗口）打破平局——同时保留互不重叠的模型分组作用域各自独立统计。
 
 ## 多进程并发与持久化保障
 

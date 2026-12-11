@@ -17,6 +17,7 @@ import type { PoolDefinition, PoolMemberRef, ProviderPoolSource } from '../src/p
 import { accountKey, memberKey, PoolHealthRegistry } from '../src/providers/pool-health.js'
 import { PoolUsageTracker } from '../src/providers/pool-usage.js'
 import { OAuthEndpointError } from '../src/providers/common.js'
+import { allowanceDecision, GOOGLE_ALLOWANCE_LIMIT_CODE, googleAiUltraLlmError } from '../src/providers/google-ai-ultra-errors.js'
 import type { ProviderUsage } from '../src/providers/common.js'
 import type { ProviderId } from '../src/auth/store.js'
 import type { AccountAwareAdapter } from '../src/providers/accounts.js'
@@ -994,6 +995,40 @@ test('stream: an exhausted pool throws RATE_LIMIT with the earliest recovery hin
       return true
     },
   )
+})
+
+test('Google pool skips exhausted accounts across models and preserves monthly allowance guidance', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const provider = 'google-ai-ultra'
+  const waitSeconds = 3 * 86_400 + 4 * 3600
+  let lastAccountExhausted = false
+  const adapter = new FakeAdapter((_options, account) => account === 'a1' || lastAccountExhausted
+    ? serveFail(googleAiUltraLlmError(allowanceDecision(waitSeconds))) : serveOk())
+  const families = new Map<string, PoolDefinition>(['primary-model', 'sibling-model'].map(model => [
+    poolKey(provider, model), { members: ['a1', 'a2'].map(account => ({ provider, account, model })) },
+  ]))
+  const { pool, health } = makePool({ [provider]: adapter }, { families })
+  await collect(pool.stream({ ...OPTIONS, provider, model: 'primary-model' }))
+  assert.deepEqual(adapter.accounts, ['a1', 'a2'])
+  assert.equal(health.isMemberAvailable(provider, 'a1', 'sibling-model'), false)
+  assert.equal(health.isMemberAvailable(provider, 'a2', 'sibling-model'), true)
+  health.markUnavailable(memberKey(provider, 'a1', 'sibling-model'), 60_000, 'SERVER')
+  lastAccountExhausted = true
+
+  for (const model of ['sibling-model', 'primary-model']) {
+    await assert.rejects(collect(pool.stream({ ...OPTIONS, provider, model })), (error: unknown) => {
+      assert.ok(error instanceof LlmError)
+      assert.equal(error.code, GOOGLE_ALLOWANCE_LIMIT_CODE)
+      assert.equal(error.failure.status, 429)
+      assert.equal(error.failure.providerRetryAfterMs, waitSeconds * 1000)
+      assert.match(error.message, /You've reached your monthly Google AI Ultra allowance in third-party apps\./)
+      assert.match(error.message, /It resets in 3d 4h\./)
+      assert.match(error.message, /Use a Gemini API key \(https:\/\/aistudio\.google\.com\/apikey\) or wait for it to reset\./)
+      assert.doesNotMatch(error.message, /switch.*model|https:\/\/ai\.dev\/ultra|upgrade/i)
+      return true
+    })
+  }
+  assert.deepEqual(adapter.accounts, ['a1', 'a2', 'a2'], 'cooling members are skipped before contacting the adapter')
 })
 
 test('Codex stream overload preserves the reported seconds through pool exhaustion', async t => {

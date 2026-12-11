@@ -121,8 +121,8 @@ export async function unionAccountCatalogs(
 export interface AccountStoreIo<S> {
   list(): Promise<AccountEntry<S>[]>
   get(account?: string): Promise<S | undefined>
-  save(account: string, session: S): Promise<void>
-  remove(account: string): Promise<void>
+  save(account: string, session: S, attempted?: S): Promise<void>
+  remove(account: string, attempted?: S): Promise<void>
   /** Resolve a legacy alias to the canonical account key. */
   resolve?(account: string): Promise<string>
 }
@@ -148,8 +148,12 @@ export class AccountTokenManager<S extends TimedSession> {
     this.io = options.io ?? {
       list: () => listAccounts(provider) as Promise<AccountEntry<S>[]>,
       get: account => getAccountSession(provider, account) as Promise<S | undefined>,
-      save: (account, session) => saveAccountSession(provider, account, session as never),
-      remove: account => deleteAccountSession(provider, account),
+      save: (account, session, attempted) =>
+        saveAccountSession(provider, account, session as never, undefined, provider === 'google-ai-ultra' ? attempted : undefined),
+      remove: (account, attempted) => deleteAccountSession(provider, account, undefined,
+        provider === 'google-ai-ultra' && attempted
+          ? current => current.accessToken === attempted.accessToken && current.refreshToken === attempted.refreshToken
+          : undefined),
       resolve: account => resolveAccountKey(provider, account),
     }
   }
@@ -204,8 +208,8 @@ export class AccountTokenManager<S extends TimedSession> {
         displayName: this.options.displayName,
         ...this.options.makeOptions(account),
         load: () => io.get(boundAccount),
-        save: async session => {
-          await io.save(boundAccount, session)
+        save: async (session, attempted) => {
+          await io.save(boundAccount, session, attempted)
           const canonical = await this.resolveAccount(boundAccount)
           if (canonical !== boundAccount) {
             // Move the binding as well as the cache entry: logout can delete
@@ -216,7 +220,7 @@ export class AccountTokenManager<S extends TimedSession> {
             boundAccount = canonical
           }
         },
-        remove: () => io.remove(boundAccount),
+        remove: attempted => io.remove(boundAccount, attempted),
         onRemoved: () => { this.options.onAccountRemoved?.(boundAccount) },
       })
       this.managers.set(account, manager)

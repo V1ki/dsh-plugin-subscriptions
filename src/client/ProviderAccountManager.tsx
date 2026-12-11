@@ -158,14 +158,13 @@ export function ProviderAccountManager({ provider, name, accountsVersion, rpc, t
       const latest = await callSubscriptionsAuth<Catalog>(rpc, 'providerSettings', { provider })
       if (!alive.current) return
       const base = models.settings === undefined ? latest.settings : mergeLatestAccounts(models.settings, latest.settings)
-      const { displayName: _staleName, promptCacheTtl: _staleTtl, contextWindow: _staleContext, defaultMaxTokens: _staleReserve, enabled: _staleEnabled, ...rest } = mergeAccountChanges(base, changes)
+      const { displayName: _staleName, promptCacheTtl: _staleTtl, contextWindow: _staleContext, defaultMaxTokens: _staleReserve, ...rest } = mergeAccountChanges(base, changes)
       const savedName = nameDirty ? displayName.trim() : latest.settings.displayName
       const savedTtl = cacheTtlDirty ? cacheTtl : latest.settings.promptCacheTtl
       const savedContext = contextDirty ? parseBudget(contextWindow) : latest.settings.contextWindow
       const savedReserve = reserveDirty ? parseBudget(outputReserve) : latest.settings.defaultMaxTokens
       const settings = {
         ...rest,
-        ...(latest.settings.enabled === true ? { enabled: true } : {}),
         ...(savedName ? { displayName: savedName } : {}),
         ...(savedTtl ? { promptCacheTtl: savedTtl } : {}),
         ...(savedContext === undefined ? {} : { contextWindow: savedContext }),
@@ -234,8 +233,8 @@ export function ProviderAccountManager({ provider, name, accountsVersion, rpc, t
           })} />}
         {catalog.accounts.map(account => {
           const preferences = changes[account.key] ?? catalog.settings.accounts?.[account.key] ?? {}
-          const selected = accountPoolSelection(preferences, account.models, provider)
-          const models = accountModelRows(account, preferences, provider).sort((a, b) =>
+          const selected = accountPoolSelection(preferences, account.models)
+          const models = accountModelRows(account, preferences).sort((a, b) =>
             b.name.localeCompare(a.name, undefined, { sensitivity: 'base', numeric: true }) || b.id.localeCompare(a.id))
           return <div key={account.key} role="tabpanel" id={`${tabIdPrefix}-panel-${accountId(account.key)}`}
             aria-labelledby={`${tabIdPrefix}-tab-${accountId(account.key)}`} hidden={activeAccount !== account.key} tabIndex={0}>

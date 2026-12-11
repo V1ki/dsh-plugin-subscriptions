@@ -7,12 +7,12 @@
 import { PROVIDER_IDS, type ProviderId } from '../auth/store.js'
 import type { UsageWindow } from '../providers/common.js'
 
-/** Subscription routes with usage statistics: every provider except Copilot. */
-export type TrackedProvider = Exclude<ProviderId, 'copilot'>
+/** Subscription routes with usage statistics: Codex, Claude, and Grok. */
+export type TrackedProvider = Exclude<ProviderId, 'copilot' | 'google-ai-ultra'>
 
 /** Providers whose usage is tracked; the one list every provider check uses. */
 export const USAGE_TRACKED_PROVIDERS: readonly TrackedProvider[] = PROVIDER_IDS.filter(
-  (provider): provider is TrackedProvider => provider !== 'copilot',
+  (provider): provider is TrackedProvider => provider !== 'copilot' && provider !== 'google-ai-ultra',
 )
 
 /** Window kinds the view can show; `unclassified` stays hidden until its observed length classifies it. */
@@ -48,7 +48,7 @@ export const REPORTED_KIND: Readonly<Record<Exclude<UsageWindow['kind'], 'other'
  * `durationMs` from `currentPeriod.start`, so `resetsAt − durationMs` is the
  * disclosed start (rule 1). Codex reports `limit_window_seconds` (rule 2).
  * Claude sets `durationMs` itself from fixed values, so it is nominal (rule
- * 3) and absent here, as is Antigravity, which sets none.
+ * 3) and absent here.
  */
 export const DISCLOSED_START_SOURCE: Readonly<Partial<Record<TrackedProvider, 'disclosed' | 'length'>>> = {
   grok: 'disclosed',
