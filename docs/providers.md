@@ -153,3 +153,25 @@ To use a custom client, supply the ID and secret in the same layer. The plugin c
 | Gemini Flash-Lite (Latest) | minimal, low, medium, high | low |
 
 The built-in catalog is fixed. Override it with `models.google-ai-ultra`.
+
+---
+
+## Kimi Code
+
+- **Connect**: In **Settings → Subscriptions → Kimi Code**, confirm the device code in the browser. The plugin uses the Kimi Code CLI's OAuth device flow on `auth.kimi.com` and persists each rotated refresh token.
+- **Inference and catalog**: Requests use `https://api.kimi.com/coding/v1/chat/completions`. The account's catalog comes from `GET /coding/v1/models` on the same host, with a built-in fallback. The adapter replays `reasoning_content` on tool-call turns and exposes the model's supported effort levels, such as `low`, `high`, and `max`.
+- **Usage**: The same OAuth token reads `GET /coding/v1/usages`. See [live quota sources](./usage-tracking.md#live-quota-for-kimi-glm-and-qwen).
+
+## GLM Coding Plan
+
+- **Connect**: ZCode browser authorization obtains or reuses the account's `zcode-api-key`. Set [`glm.station`](./configuration-and-storage.md#top-level-options) to `bigmodel` (China, default) or `zai` (international) before signing in. Each saved account keeps its own station for inference, discovery, and quota.
+- **Inference and catalog**: Chat Completions uses `https://open.bigmodel.cn/api/coding/paas/v4` or `https://api.z.ai/api/coding/paas/v4` as its base URL. The plugin reads the account's GLM-5 catalog from the corresponding station root's `/api/paas/v4/models` endpoint and falls back to built-in entries when discovery fails. Compatible models send `thinking: { type: "enabled" }` with `low`, `high`, or `max` effort.
+- **Usage**: Settings shows quota windows and available reset cards when reported by the station. See [live quota sources](./usage-tracking.md#live-quota-for-kimi-glm-and-qwen).
+
+Kimi and GLM depend on their CLIs' authorization flows. Provider changes may affect sign-in. For GLM, verify on the account's billing page that the generated key uses the intended Coding Plan entitlement.
+
+## Qwen 千问AI平台
+
+- **Connect**: Save a [千问AI平台 API key](https://platform.qianwenai.com/home/api-keys) in the Qwen card. Each key has its own account entry. The prefix selects the inference base URL. `sk-sp-` uses the [Token Plan endpoint](https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1), and `sk-ws-` or `sk-` uses the [pay-as-you-go endpoint](https://maas.qianwenaiapi.com/compatible-mode/v1). Use a key issued by 千问AI平台 for this route.
+- **Catalog and quota**: The route starts with the built-in catalog. Select **Log in for quota** on the account's row to link its console session by device code. A valid console session enables account catalog discovery and [quota or balance reads](./usage-tracking.md#live-quota-for-kimi-glm-and-qwen). If authorization expires, sign in again from the same row. The inference key continues to serve model requests.
+- **Models**: Set `models.qwen` to override discovery. Models that advertise effort levels, such as Qwen3.8, expose the supported levels in the picker (for example `low`, `medium`, and `xhigh`).

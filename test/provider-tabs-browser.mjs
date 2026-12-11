@@ -48,7 +48,8 @@ try {
     assert.equal(await page.getByText('Proxy', { exact: true }).isVisible(), true)
     assert.equal(await page.getByRole('button', { name: 'Configure…' }).isVisible(), true)
   }
-  const expected = ['Alpha', 'Zulu', 'GitHub Copilot', 'Google AI Ultra', 'Grok (X Premium)']
+  const expected = ['Alpha', 'Zulu', 'GitHub Copilot', 'GLM Coding Plan', 'Google AI Ultra', 'Grok (X Premium)', 'Kimi Code', 'Qwen 千问AI平台']
+  const lastProvider = expected.at(-1)
   const page = await setup()
   await page.evaluate(() => window.releaseStatus())
   await tab(page, 'Alpha').waitFor()
@@ -155,7 +156,7 @@ try {
   await settingsVisible(page)
   await panel.getByRole('button', { name: 'Log in', exact: true }).click()
   await page.waitForFunction(() => document.querySelector('[role=tab]')?.textContent?.includes('Alpha') && document.querySelectorAll('[role=tab]')[1]?.textContent?.includes('Grok'))
-  assert.deepEqual(await names(page), ['Alpha', 'Grok (X Premium)', 'Zulu', 'GitHub Copilot', 'Google AI Ultra'])
+  assert.deepEqual(await names(page), ['Alpha', 'Grok (X Premium)', 'Zulu', 'GitHub Copilot', 'GLM Coding Plan', 'Google AI Ultra', 'Kimi Code', 'Qwen 千问AI平台'])
   panel = await selected(page, 'Grok (X Premium)')
   const account = panel.getByText('grok@example.test')
   await account.waitFor()
@@ -293,17 +294,17 @@ try {
     'Tab reaches the selected roving tab from the preceding chevron')
   assert.equal(await narrow.getByRole('tab').evaluateAll(els => els.filter(el => el.tabIndex === 0).length), 1)
   await narrow.keyboard.press('End')
-  await fullyVisible('Grok (X Premium)', true)
+  await fullyVisible(lastProvider, true)
   await waitState(true, false)
   await narrow.keyboard.press('ArrowRight')
   await fullyVisible('Alpha', true)
   await narrow.keyboard.press('ArrowLeft')
-  await fullyVisible('Grok (X Premium)', true)
+  await fullyVisible(lastProvider, true)
   await narrow.keyboard.press('Home')
   await fullyVisible('Alpha', true)
   await narrow.keyboard.press('ArrowRight')
   await fullyVisible('Zulu', true)
-  for (const name of ['GitHub Copilot', 'Google AI Ultra', 'Grok (X Premium)']) {
+  for (const name of expected.slice(2)) {
     await narrow.keyboard.press('ArrowRight')
     await fullyVisible(name, true)
   }
@@ -313,18 +314,20 @@ try {
   await settingsVisible(narrow)
 
   // Resize without remounting: controls and selected tab must remain correct.
-  await narrow.setViewportSize({ width: 900, height: 900 })
+  // Use the full width of the fixture to exercise a strip that fits all eight tabs.
+  await narrow.addStyleTag({ content: '.dsh-subscriptions-settings { max-width: none !important; }' })
+  await narrow.setViewportSize({ width: 1400, height: 900 })
   await waitState(false, false)
   assert.equal(await list.evaluate(el => el.scrollWidth <= el.clientWidth + 1), true, 'wide provider strip fits')
   await fullyVisible('Zulu', true)
   // Select the last tab while wide, then shrink so it must scroll back into view.
-  await tab(narrow, 'Grok (X Premium)').click()
+  await tab(narrow, lastProvider).click()
   await narrow.setViewportSize({ width: 280, height: 900 })
   await narrow.waitForFunction(() => {
     const el = document.querySelector('[role="tablist"]')
     return el.scrollWidth > el.clientWidth
   })
-  await fullyVisible('Grok (X Premium)')
+  await fullyVisible(lastProvider)
   // Clicking the right chevron repeatedly from the start must reach the end even when
   // a single tab (e.g. Google AI Ultra) is wider than viewport - 2 * EDGE.
   await scrollToFraction(0)
@@ -343,7 +346,7 @@ try {
     await narrow.waitForFunction(prev => document.querySelector('[role="tablist"]').scrollLeft < prev, scrollLeft)
   }
   await waitState(false, true)
-  // Logging in on a disconnected tab at the far right reorders it into the connected group;
+  // Logging in on a disconnected tab reorders it into the connected group;
   // the tab strip must keep the active tab visible without manual scrolling.
   await tab(narrow, 'Grok (X Premium)').click()
   await fullyVisible('Grok (X Premium)')

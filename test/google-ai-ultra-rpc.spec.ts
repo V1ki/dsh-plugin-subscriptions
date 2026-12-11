@@ -98,7 +98,10 @@ test('usageDashboard keeps tracking Codex, Claude, and Grok after a legacy clear
   const dashboard = await controller.usageDashboard({})
   assert.equal(dashboard.trackingStartedAt, trackingStartedAt)
   assert.deepEqual(dashboard.providers.map(({ provider, totalTokens, clearedAt }) => ({ provider, totalTokens, clearedAt })),
-    Object.entries(tracked).map(([provider, clearedAt]) => ({ provider, totalTokens: 15, clearedAt })))
+    [
+      ...Object.entries(tracked).map(([provider, clearedAt]) => ({ provider, totalTokens: 15, clearedAt })),
+      ...['kimi', 'glm', 'qwen'].map(provider => ({ provider, totalTokens: 0, clearedAt: undefined })),
+    ])
   assert.equal(dashboard.summary.totalTokens, 45)
   assert.deepEqual(dashboard.errors, [])
   assert.deepEqual(warnings, [])
@@ -140,7 +143,7 @@ test('the mounted Google AI Ultra route supports write-only settings, login, loc
   for (let i = 0; i < 100 && !fake.registered(); i++) await wait(5)
   if (!fake.registered()) await runtime
   assert.ok(fake.registered())
-  assert.deepEqual(PROVIDER_IDS, ['codex', 'claude', 'grok', 'copilot', provider])
+  assert.deepEqual(PROVIDER_IDS, ['codex', 'claude', 'grok', 'copilot', provider, 'kimi', 'glm', 'qwen'])
   assert.deepEqual(llm.listProviders(), [{ id: provider, name: 'Google AI Ultra' }])
   const rpc = (endpoint: string, payload = {}) => fake.handler(endpoint, payload, new AbortController().signal)
   const value = async <T = Record<string, unknown>>(endpoint: string, payload = {}) => {

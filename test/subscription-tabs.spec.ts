@@ -15,18 +15,18 @@ const ids = (statuses: Parameters<typeof sortedSubscriptionProviders>[0]) =>
   sortedSubscriptionProviders(statuses).map(provider => provider.id)
 
 test('tabs are alphabetic when no account is connected', () => {
-  assert.deepEqual(ids({}), ['claude', 'codex', 'copilot', 'google-ai-ultra', 'grok'])
+  assert.deepEqual(ids({}), ['claude', 'codex', 'copilot', 'glm', 'google-ai-ultra', 'grok', 'kimi', 'qwen'])
 })
 
 test('connected tabs precede disconnected tabs and sort by displayed name', () => {
   assert.deepEqual(ids({
     grok: connected(), copilot: connected('Alpha'), claude: disconnected('Zulu'), codex: disconnected(),
-  }), ['copilot', 'grok', 'codex', 'google-ai-ultra', 'claude'])
+  }), ['copilot', 'grok', 'codex', 'glm', 'google-ai-ultra', 'kimi', 'qwen', 'claude'])
 })
 
 test('busy without an account remains disconnected; an empty alias uses the brand name', () => {
   assert.deepEqual(ids({ grok: { ...disconnected(''), busy: true }, 'google-ai-ultra': connected() }),
-    ['google-ai-ultra', 'claude', 'codex', 'copilot', 'grok'])
+    ['google-ai-ultra', 'claude', 'codex', 'copilot', 'glm', 'grok', 'kimi', 'qwen'])
 })
 
 test('tab list has localized accessible labels', () => {

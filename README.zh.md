@@ -2,11 +2,11 @@
 
 [English](README.md) | 中文
 
-把你的 **ChatGPT (Codex)**、**Claude**、**Grok (X Premium)**、**GitHub Copilot** 和 **Google AI Ultra** 订阅当作 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的 LLM provider 使用 —— 无需 API key。Codex、Grok 和 Google AI Ultra 在 DSH Web 界面（**设置 → 订阅**）通过浏览器 OAuth 登录；Copilot 使用 GitHub OAuth 设备码流程；Claude 在本机已有 Claude Code 会话时直接导入凭据（macOS Keychain 或 `~/.claude/.credentials.json`），否则回退到同样的浏览器 OAuth 流程，因此不要求安装 Claude Code CLI。Token 保存在 `~/.dsh/plugins/subscriptions/auth.json`（权限 `0600`），过期自动刷新。
+把你的 **ChatGPT (Codex)**、**Claude**、**Grok (X Premium)**、**GitHub Copilot**、**Google AI Ultra**、**Kimi Code**、**GLM Coding Plan** 和 **Qwen 千问AI平台** 订阅当作 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的 LLM provider 使用。Codex、Grok 和 Google AI Ultra 在 DSH Web 界面（**设置 → 订阅**）通过浏览器 OAuth 登录；Copilot 使用 GitHub OAuth 设备码流程；Claude 在本机已有 Claude Code 会话时直接导入凭据（macOS Keychain 或 `~/.claude/.credentials.json`），否则回退到同样的浏览器 OAuth 流程，因此不要求安装 Claude Code CLI。Kimi 使用 OAuth 设备码，GLM 通过 ZCode 浏览器授权签发套餐 Key，Qwen 使用千问AI平台 API Key。凭据保存在 `~/.dsh/plugins/subscriptions/auth.json`（权限 `0600`），支持刷新的凭据会自动续期。
 
 ### 核心特性
 
-- **五大订阅服务商，零 API key** —— 实时模型目录、视觉输入、原生推理强度选择器以及 Codex 快速模式（`/fast`）。
+- **八个订阅路由** —— 实时模型目录、视觉输入、原生推理强度选择器以及 Codex 快速模式（`/fast`）。
 - **多账号模型池与限流韧性** —— 同服务商自动故障转移（`quota_aware`、`quota_normalized` 或 `priority`）、Codex 已购 credits 兜底，以及配合 [`@deepseek-ai/dsh-llm-retry`](https://www.npmjs.com/package/@deepseek-ai/dsh-llm-retry) 自动等待 429 限流窗口重开。
 - **内置订阅工具** —— Codex `web_search`、Grok `x_search`、GPT/Grok `image_generate`（文生图与图生图编辑）以及 Grok `video_generate`。
 - **实时额度徽标与用量看板** —— 输入框状态栏订阅额度胶囊，以及侧边栏 **订阅 → 用量** 看板（26 周热力图、每日趋势与额度周期双轴图）。
@@ -14,7 +14,7 @@
 
 ## 演示
 
-**设置 → 订阅** 统一管理各服务商的登录/退出、实时额度窗口与客户端版本信息，无需 API key（设置页截图使用演示账号与目录数据）：
+**设置 → 订阅** 统一管理各服务商的登录/退出、实时额度窗口与客户端版本信息（设置页截图使用演示账号与目录数据）：
 
 ![订阅设置页](https://raw.githubusercontent.com/V1ki/dsh-plugin-subscriptions/main/docs/images/subscriptions.png)
 
@@ -42,7 +42,7 @@
 
 ![订阅用量胶囊展开后显示所有服务商与账号](https://raw.githubusercontent.com/V1ki/dsh-plugin-subscriptions/main/docs/images/usage-badge.png)
 
-点击 DSH 左侧边栏的 **订阅** 进入统一的 **用量**（默认）与 **设置** 标签页（无侧边栏的旧版宿主、以及隐藏了侧边栏入口的浏览器，可用 **设置 → 订阅 → 打开用量看板** 进入）。**用量看板**跨 **Codex**、**Claude** 和 **Grok** 聚合记录输入、输出（推理 token 已包含在输出中，不重复计数）、缓存读取与缓存写入 token（Copilot 和 Google AI Ultra 暂不纳入统计），支持按服务商、账号（含已退出历史账号）及时间范围（`7 天`、`30 天`、`90 天`、`全部`）筛选：
+点击 DSH 左侧边栏的 **订阅** 进入统一的 **用量**（默认）与 **设置** 标签页（无侧边栏的旧版宿主、以及隐藏了侧边栏入口的浏览器，可用 **设置 → 订阅 → 打开用量看板** 进入）。**用量看板**跨 **Codex**、**Claude**、**Grok**、**Kimi**、**GLM** 与 **Qwen** 聚合记录输入、输出（推理 token 已包含在输出中，不重复计数）、缓存读取与缓存写入 token（Copilot 和 Google AI Ultra 暂不纳入统计），支持按服务商、账号（含已退出历史账号）及时间范围（`7 天`、`30 天`、`90 天`、`全部`）筛选：
 
 - **总览与趋势** —— KPI 汇总卡片、**26 周 UTC 日历热力图**（点击任意日期下钻查看模型与服务商明细）、每日 Token 堆叠柱状趋势图，以及 **按模型 / 按服务商** 分布视图。
 - **额度周期统计** —— 双轴组合图同屏对比每个 5 小时 / 每周周期的 Token 消耗与额度利用率百分比，附带进行中周期快捷胶囊与行内详情卡。
@@ -74,6 +74,9 @@
 | `grok` | X Premium (xAI) | 从 `api.x.ai/v1/models` 实时获取对话模型 + Grok CLI 推理档与上下文档位；浏览器 OAuth | 共享每周额度与订阅档位（`cli-chat-proxy.grok.com/v1/billing`） |
 | `copilot` | GitHub Copilot | 从 `api.githubcopilot.com/models` 实时获取（`/chat/completions` 与 `/responses` 双协议）；GitHub OAuth 设备码 | Copilot 未提供用量接口 |
 | `google-ai-ultra` | Google AI Ultra | 固定 Gemini 目录，使用 Interactions API 和浏览器 OAuth | 无用量查询接口 |
+| `kimi` | Kimi Code | OAuth 设备码；在线目录失败时使用内置清单 | 5 小时、旧套餐每周、共享月度池与 Extra Usage 钱包 |
+| `glm` | GLM Coding Plan | ZCode 浏览器授权；目录跟随账号站点 | 5 小时、每周与 MCP 月度额度；可用重置卡 |
+| `qwen` | Qwen 千问AI平台 | 平台 API Key；可选登录控制台读取账号目录 | 登录控制台后读取 Token Plan 额度或按量余额 |
 
 > Google AI Ultra 可使用内置桌面应用 OAuth 客户端直接登录。自定义凭据按以下顺序查找：**设置 → 订阅 → Google AI Ultra → 编辑 OAuth 覆盖设置**、`config.googleAiUltra`、环境变量 `GOOGLE_AI_ULTRA_CLIENT_ID` 和 `GOOGLE_AI_ULTRA_CLIENT_SECRET`，最后使用内置客户端。每个覆盖层都必须同时提供客户端 ID 和密钥。清除界面中的覆盖设置后，会使用下一层已配置的凭据或内置客户端。详见[配置与存储](docs/configuration-and-storage.zh.md#googleaiultra-配置项)。
 
@@ -147,6 +150,9 @@ dsh plugin --profile web update --latest dsh-plugin-subscriptions
    - **Claude**：若曾登录过 Claude Code 会立即导入凭据；否则走浏览器 OAuth。
    - **Codex** 和 **Grok** 使用浏览器 OAuth，可手动粘贴回调 URL 或授权码。**Google AI Ultra** 使用浏览器 OAuth，手动完成时需粘贴带状态参数的完整回调 URL。
    - **Copilot**：按提示在 `github.com/login/device` 输入设备码。
+   - **Kimi**：在浏览器中确认设备码。
+   - **GLM**：按配置的站点打开 ZCode 授权并获取账号套餐 Key。
+   - **Qwen**：使用千问AI平台 API Key。要查看额度，请在该账号行点击**登录查询额度**。
 3. 在任意会话中打开模型选择器（`/model`）选用已连接订阅下的模型。未登录的服务商不会出现在选择器中，直接请求会清晰返回 `MISSING_CREDENTIAL`。
 
 ### 多账号与模型池
@@ -168,7 +174,7 @@ dsh plugin --profile web update --latest dsh-plugin-subscriptions
 
 - **输入框胶囊** —— 单账号服务商显示最多两个百分比（5 小时在前、每周在后），多账号显示已登录账号数；点击展开所有服务商、账号明细、重置时间与 Codex credits 余额。
 - **显示偏好** —— **设置 → 订阅 → 状态栏额度显示**（仅显示当前订阅 / 不显示）、**额度百分比**（已用 / 剩余）与 **左侧边栏入口**（显示 / 不显示）保存在浏览器本地并在标签页间同步，不影响账号路由与耗尽保护。隐藏入口不会注销看板页面；停留在看板时关闭入口会自动切回对话。
-- **用量看板** —— 点击侧边栏**订阅**查看跨 Codex、Claude 和 Grok 的 KPI、26 周热力图、每日趋势与 5 小时/每周额度周期图，或清空插件本地历史。详见 [用量追踪与看板](docs/usage-tracking.zh.md)。
+- **用量看板** —— 点击侧边栏**订阅**查看跨 Codex、Claude、Grok、Kimi、GLM 和 Qwen 的 KPI、26 周热力图、每日趋势与额度周期图，或清空插件本地历史。详见 [用量追踪与看板](docs/usage-tracking.zh.md)。
 
 ## 配置
 
@@ -178,7 +184,9 @@ DSH profile 中的核心插件配置示例：
 - id: llm-subscriptions
   name: dsh-plugin-subscriptions
   config:
-    providers: [codex, claude]        # 子集；默认启用全部五项
+    providers: [codex, claude]        # 子集；默认启用全部八项
+    # glm:
+    #   station: bigmodel            # 国内（默认）或 zai（国际）
     streamIdleTimeoutMs: 300000
     claudePromptCacheTtl: 5m          # Claude 提示缓存时长：5m（默认）或 1h（亦可在管理面板免重启切换）
     claudeDeferTools: []              # Claude：发送 defer_loading 的字面工具名或 prefix* 模式列表
@@ -216,7 +224,7 @@ DSH profile 中的核心插件配置示例：
 
 - **完整 YAML Schema、环境变量与 `~/.dsh/plugins/subscriptions/` 本地存储布局** → [配置与存储参考](docs/configuration-and-storage.zh.md)
 - **模型池策略（`priority`、`quota_aware`、`quota_normalized`）、Codex credits 兜底、冷却分类、429 等待与 Codex 重置卡** → [模型池与限流机制](docs/pool-and-rate-limits.zh.md)
-- **服务商专属选项与协议细节**（`claudePromptCacheTtl` —— 亦可在 **设置 → 订阅 → Claude → 管理 → 提示缓存时长** 中免重启修改、`claudeDeferTools`、Claude 扩展思考回放、Copilot `wire`、`codexClientVersion`、Google AI Ultra OAuth）→ [服务商指南](docs/providers.zh.md)
+- **服务商专属选项与协议细节**（`claudePromptCacheTtl` —— 亦可在 **设置 → 订阅 → Claude → 管理 → 提示缓存时长** 中免重启修改、`claudeDeferTools`、Claude 扩展思考回放、Copilot `wire`、`codexClientVersion`、Google AI Ultra OAuth、Kimi、GLM 与 Qwen）→ [服务商指南](docs/providers.zh.md)
 
 ### 代理
 
@@ -229,7 +237,7 @@ DSH profile 中的核心插件配置示例：
 - [文档索引](docs/README.zh.md) —— 全部技术与使用文档导览
 - [账号与模型管理](docs/account-management.zh.md) —— 多账号管理面板、别名、Pool 白名单、独立模型入口、显示名与 Claude 缓存时长切换
 - [配置与存储参考](docs/configuration-and-storage.zh.md) —— 完整 YAML 配置项、环境变量与 `~/.dsh/plugins/subscriptions/` 本地文件布局
-- [服务商指南](docs/providers.zh.md) —— Codex、Claude、Grok、Copilot 与 Google AI Ultra 的协议细节、目录/版本发现、特性与高级选项
+- [服务商指南](docs/providers.zh.md) —— 各服务商的认证流程、目录发现、协议细节与高级选项
 - [模型池与限流机制](docs/pool-and-rate-limits.zh.md) —— 调度策略（`priority`、`quota_aware`、`quota_normalized`）、credits 兜底、冷却规则、429 等待与 Codex 重置卡
 - [用量追踪与看板](docs/usage-tracking.zh.md) —— 用量看板本地存储、额度周期追踪、状态栏缓存与多进程持久化
 - [图片账号调度](docs/image-account-pool.zh.md) —— `image_generate`（生图与改图）的多账号故障转移机制

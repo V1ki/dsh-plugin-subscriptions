@@ -6,7 +6,7 @@ This document describes the architecture behind the **Usage Dashboard** (`src/us
 
 ## Scope and Privacy Boundary
 
-- **Tracked providers**: `codex`, `claude`, and `grok` (`USAGE_TRACKED_PROVIDERS` in `src/usage/constants.ts`).
+- **Tracked providers**: `codex`, `claude`, `grok`, `kimi`, `glm`, and `qwen` (`USAGE_TRACKED_PROVIDERS` in `src/usage/constants.ts`).
 - **Copilot** and **Google AI Ultra** are excluded from the Usage Dashboard because they expose no subscription usage endpoint.
 - **Privacy boundary**: the plugin stores only aggregate token counts per model and UTC day, observed quota percentages (`quotaUsedPercent`, `quotaPeakPercent`), and window boundary metadata under `~/.dsh/plugins/subscriptions/usage/`. It **never** writes prompts, responses, credentials, or per-request logs there, and opening the dashboard makes no extra upstream quota requests and estimates no dollar cost.
 
@@ -18,7 +18,7 @@ All usage files live under `~/.dsh/plugins/subscriptions/usage/` (mode `0600` on
 ~/.dsh/plugins/subscriptions/usage/
 ├── meta.json                  # Tracking start timestamp & per-provider clear cut-offs
 ├── meta.lock                  # Transient lock for meta.json updates
-└── <provider>/                # codex | claude | grok
+└── <provider>/                # codex | claude | grok | kimi | glm | qwen
     ├── open.json              # Currently open window entries across accounts
     ├── closed-YYYY.jsonl      # Append-only closed/ended-early window entries by UTC year
     ├── pre-tracking.json      # One-time per-provider UTC daily totals (v2) of DSH session history before trackingStartedAt
@@ -58,6 +58,16 @@ Damaged files or malformed JSONL lines are skipped and surfaced in `errors[]` ra
 - **Crash recovery ("closed wins on load")**: when a window closes, it is appended to `closed-YYYY.jsonl` **before** `open.json` is rewritten. If a crash occurs between the two writes, the same window ID appears in both files and the closed copy wins on load.
 - **Clearing history (`clearProvider`)**: writes a monotonic `clearedAt` cut-off marker into `meta.json` before purging provider files. Even if another process holds unflushed in-memory entries or a purge partially fails, entries with `countedFrom < clearedAt` are immediately hidden and the purge retries cleanly.
 - **One-time pre-tracking history fold (`src/usage/pre-tracking.ts`)**: when a host `sessionQuery` service is available, a background scan folds DSH session history prior to `trackingStartedAt` once into `<provider>/pre-tracking.json` (`v2`) as per-provider UTC daily buckets (`days`, deriving per-model `models` on read so they cannot disagree; disjoint buckets only, deduplicated per `(turn, step)` slot, with no account/session identity or Claude `5m`/`1h` cache-write split). Those daily buckets merge into the dashboard's **All accounts** view (KPIs, 26-week heatmap, daily trend, model/provider distribution, and provider pills), while per-account views and quota cycles stay ledger-only. Legacy `v1` files (per-model totals without `days`) stay readable and automatically upgrade to `v2` via a background re-scan; events with missing or unusable timestamps are skipped, and stored pre-tracking days for cleared providers are ignored. Once `v2` is stored (or cleared), reading usage status never re-scans DSH sessions.
+
+## Live quota for Kimi, GLM, and Qwen
+
+| Provider | Source | What the account card shows |
+| --- | --- | --- |
+| Kimi Code | `GET /coding/v1/usages` and `GET /coding/v1/me` | 5-hour, legacy weekly, and shared monthly windows, the Code share, Extra Usage wallet balance, and plan tier. |
+| GLM Coding Plan | The account station's `GET /api/monitor/usage/quota/limit` and `GET /api/biz/customer-package-reset/list` | 5-hour and weekly credits, monthly MCP quota, and any available reset cards with expiry times. |
+| Qwen 千问AI平台 | Console gateway after **Log in for quota** | Monthly or legacy weekly Token Plan usage, reset time, and remaining credits when known. Pay-as-you-go accounts show a cash balance. |
+
+Qwen sends the inference key for model requests and uses the console session linked to that account for quota. Reauthorize from the same account row when the console session expires.
 
 ## Live Quota Badge and Settings Cache Behavior
 
