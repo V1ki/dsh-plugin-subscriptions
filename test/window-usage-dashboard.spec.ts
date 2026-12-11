@@ -144,11 +144,11 @@ test('buildUsageDashboard deduplicates overlapping 5h, weekly, and scoped window
     }),
   ]
 
-  // Antigravity uses disjoint model-family scopes — both must contribute without loss.
-  const agEntries: WindowUsageEntry[] = [
+  // Disjoint model scopes both contribute to the provider total.
+  const scopedEntries: WindowUsageEntry[] = [
     makeEntry({
       id: 'ag-gemini',
-      provider: 'antigravity',
+      provider: 'grok',
       account: 'acct-ag',
       kind: 'weekly',
       scope: 'gemini-pro',
@@ -159,7 +159,7 @@ test('buildUsageDashboard deduplicates overlapping 5h, weekly, and scoped window
     }),
     makeEntry({
       id: 'ag-claude',
-      provider: 'antigravity',
+      provider: 'grok',
       account: 'acct-ag',
       kind: 'weekly',
       scope: 'claude',
@@ -176,15 +176,14 @@ test('buildUsageDashboard deduplicates overlapping 5h, weekly, and scoped window
     providers: [
       { provider: 'codex', entries: codexEntries, loggedIn: [{ key: 'acct-1', label: 'a1@test.dev' }], observed: () => [], preTracking: { state: 'unavailable' }, errors: [] },
       { provider: 'claude', entries: claudeEntries, loggedIn: [{ key: 'acct-c1', label: 'c1@test.dev' }], observed: () => [], preTracking: { state: 'unavailable' }, errors: [] },
-      { provider: 'grok', entries: [], loggedIn: [], observed: () => [], preTracking: { state: 'unavailable' }, errors: [] },
-      { provider: 'antigravity', entries: agEntries, loggedIn: [{ key: 'acct-ag', label: 'ag@test.dev' }], observed: () => [], preTracking: { state: 'unavailable' }, errors: [] },
+      { provider: 'grok', entries: scopedEntries, loggedIn: [{ key: 'acct-ag', label: 'ag@test.dev' }], observed: () => [], preTracking: { state: 'unavailable' }, errors: [] },
     ],
   }, { range: '7d' })
 
   // Expected deduplicated totals:
   // Codex: acct-1 (1000+300+150=1450, reasoning 75) + acct-2 (500+100=600) = 2050
   // Claude: opus (200+100+50+25=375, reasoning 40) + sonnet (300+100=400) = 775
-  // Antigravity: gemini (700+300=1000, reasoning 100) + sonnet (250+50=300) = 1300
+  // Grok: gemini (700+300=1000, reasoning 100) + sonnet (250+50=300) = 1300
   // Grand total = 2050 + 775 + 1300 = 4125 (reasoning = 215, NOT added to totalTokens!)
   assert.equal(res.summary.totalTokens, 4125)
   assert.equal(res.summary.inputTokens, 1000 + 500 + 200 + 300 + 700 + 250)
@@ -201,7 +200,7 @@ test('buildUsageDashboard deduplicates overlapping 5h, weekly, and scoped window
   const bucket = res.daily.find(d => d.date === day)
   assert.ok(bucket)
   assert.equal(bucket.totalTokens, 4125)
-  assert.deepEqual(bucket.byProvider, { codex: 2050, claude: 775, antigravity: 1300 })
+  assert.deepEqual(bucket.byProvider, { codex: 2050, claude: 775, grok: 1300 })
 
   // Models sorted descending by totalTokens; shares sum to 1.
   assert.equal(res.models[0]?.model, 'gpt-5.4')
@@ -211,7 +210,7 @@ test('buildUsageDashboard deduplicates overlapping 5h, weekly, and scoped window
   // Provider breakdown sorted descending.
   assert.deepEqual(res.providerBreakdown.map(p => [p.provider, p.totalTokens]), [
     ['codex', 2050],
-    ['antigravity', 1300],
+    ['grok', 1300],
     ['claude', 775],
   ])
 

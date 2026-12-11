@@ -263,7 +263,9 @@ export function parseMeta(value: unknown): UsageMeta | undefined {
   if (!isObject(value) || value.v !== 1 || !isInstant(value.trackingStartedAt) || !isObject(value.clearedAt)) return undefined
   const clearedAt: Partial<Record<TrackedProvider, number>> = {}
   for (const [provider, at] of Object.entries(value.clearedAt)) {
-    if (!isTrackedProvider(provider) || !isInstant(at)) return undefined
+    if (!isInstant(at)) return undefined
+    if (provider === 'antigravity') continue
+    if (!isTrackedProvider(provider)) return undefined
     clearedAt[provider] = at
   }
   return { v: 1, trackingStartedAt: value.trackingStartedAt, clearedAt }

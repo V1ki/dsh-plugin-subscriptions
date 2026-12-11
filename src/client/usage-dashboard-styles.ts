@@ -18,7 +18,6 @@ export const usageDashboardCss = `
   --dsh-provider-codex: #10a37f;
   --dsh-provider-claude: #d97757;
   --dsh-provider-grok: #7c6cff;
-  --dsh-provider-antigravity: #3b82f6;
 
   box-sizing: border-box;
   width: 100%;

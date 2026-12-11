@@ -19,14 +19,14 @@ const code = result.output.find(file => file.type === 'chunk').code
 const browser = await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE } : {}) })
 try {
   const errors = []
-  async function setup(width = 900, reducedMotion = 'reduce') {
+  async function setup(width = 900, reducedMotion = 'reduce', lang = 'en') {
     const page = await browser.newPage({ viewport: { width, height: 900 }, reducedMotion })
     page.setDefaultTimeout(5000)
     page.on('pageerror', error => errors.push(error.message))
     await page.route('**/*', route => route.abort())
     await page.route('https://subscriptions.example.test/', route => route.fulfill({
       contentType: 'text/html',
-      body: '<meta charset="utf-8"><style>body{margin:0;font:14px system-ui;--dsw-alias-label-primary:#111;--dsw-alias-bg-layer-3:#ddd;--dsw-alias-state-business-primary:#2455aa;--dsw-focus-ring-color:#2455aa}</style><div id="root"></div>',
+      body: `<html lang="${lang}"><meta charset="utf-8"><style>body{margin:0;font:14px system-ui;--dsw-alias-label-primary:#111;--dsw-alias-bg-layer-3:#ddd;--dsw-alias-state-business-primary:#2455aa;--dsw-focus-ring-color:#2455aa}</style><div id="root"></div></html>`,
     }))
     await page.goto('https://subscriptions.example.test/')
     await page.addScriptTag({ content: code })
@@ -53,7 +53,7 @@ try {
     assert.equal(await page.getByText('Proxy', { exact: true }).isVisible(), true)
     assert.equal(await page.getByRole('button', { name: 'Configure…' }).isVisible(), true)
   }
-  const expected = ['Alpha', 'Zulu', 'GitHub Copilot', 'Google Antigravity', 'Grok (X Premium)']
+  const expected = ['Alpha', 'Zulu', 'GitHub Copilot', 'Google AI Ultra', 'Grok (X Premium)']
   const reopen = await setup()
   await reopen.evaluate(() => window.releaseStatus())
   const savedAccount = reopen.getByText('claude@example.test', { exact: true })
@@ -68,10 +68,10 @@ try {
   await toggle.click()
   await reopen.getByRole('tablist').waitFor()
   assert.equal(await savedAccount.isVisible(), true, 'previous account is visible while status refreshes')
-  const configure = reopen.getByRole('button', { name: 'Configure…' })
+  const previewConfigure = reopen.getByRole('button', { name: 'Configure…' })
   const previewManage = reopen.getByRole('button', { name: 'Manage', exact: true })
   assert.equal(await previewManage.isDisabled(), true)
-  assert.equal(await configure.isDisabled(), true)
+  assert.equal(await previewConfigure.isDisabled(), true)
   assert.equal(await reopen.getByText(/Plugin proxy disabled/).isVisible(), true)
   await reopen.evaluate(() => window.finishReopen())
   await reopen.getByText('updated@example.test', { exact: true }).waitFor()
@@ -121,6 +121,61 @@ try {
     return !!(tabs && quota && proxy && (tabs.compareDocumentPosition(quota) & Node.DOCUMENT_POSITION_FOLLOWING) && (quota.compareDocumentPosition(proxy) & Node.DOCUMENT_POSITION_FOLLOWING))
   })
   assert.equal(order, true, 'providers and accounts precede quota preferences; proxy is last')
+  await tab(page, 'Google AI Ultra').click()
+  const google = await selected(page, 'Google AI Ultra')
+  assert.equal(await google.getByRole('link', { name: 'Google AI Ultra plans' }).getAttribute('href'), 'https://ai.dev/ultra')
+  assert.equal(await google.getByRole('link', { name: 'Gemini API Unpaid Services Terms (18+)' }).getAttribute('href'),
+    'https://ai.google.dev/gemini-api/terms#unpaid-services')
+  const defaultSource = google.getByText('OAuth source: built-in default')
+  await defaultSource.waitFor()
+  const googleLogin = google.getByRole('button', { name: 'Log in', exact: true })
+  assert.ok(await googleLogin.isEnabled())
+  const configure = google.getByRole('button', { name: 'Edit OAuth override' })
+  const oauthDialog = google.getByRole('dialog', { name: 'Google AI Ultra OAuth' })
+  const clientId = oauthDialog.getByLabel('OAuth Client ID')
+  const secret = oauthDialog.getByLabel('OAuth Client Secret')
+  await configure.click()
+  await oauthDialog.waitFor()
+  assert.ok(await oauthDialog.getByText(/To use your own approved Desktop OAuth client/).isVisible())
+  assert.equal(await secret.getAttribute('type'), 'password')
+  assert.equal(await clientId.inputValue(), '')
+  assert.equal(await secret.inputValue(), '')
+  await clientId.fill('desktop-client.example.invalid')
+  await secret.fill('browser-fixture-secret')
+  await oauthDialog.getByRole('button', { name: 'Save credentials' }).click()
+  await google.getByText('OAuth source: Settings override').waitFor()
+  assert.deepEqual(await page.evaluate(() => window.oauthWrite), { clientId: 'desktop-client.example.invalid', secretSupplied: true, clear: undefined })
+  await configure.click()
+  await oauthDialog.waitFor()
+  assert.equal(await clientId.inputValue(), 'desktop-client.example.invalid')
+  assert.equal(await secret.inputValue(), '')
+  await oauthDialog.getByRole('button', { name: 'Save credentials' }).click()
+  await oauthDialog.waitFor({ state: 'hidden' })
+  assert.equal(await page.evaluate(() => window.oauthWrite.secretSupplied), false)
+  await configure.click()
+  await oauthDialog.getByRole('button', { name: 'Clear Settings override' }).click()
+  await defaultSource.waitFor()
+  await googleLogin.click()
+  await google.getByText('google-ai-ultra@example.test').waitFor()
+  assert.ok(await google.getByRole('button', { name: 'Log out', exact: true }).isVisible())
+  page.once('dialog', dialog => dialog.accept())
+  await google.getByRole('button', { name: 'Disconnect', exact: true }).click()
+  await google.getByText('google-ai-ultra@example.test').waitFor({ state: 'hidden' })
+  assert.deepEqual(await page.evaluate(() => window.logoutPayload), { provider: 'google-ai-ultra', account: 'google-ai-ultra', revoke: true })
+  assert.equal(await page.evaluate(() => window.googleUsageCalls), undefined)
+  const chinese = await setup(390, 'reduce', 'zh')
+  await chinese.evaluate(() => window.releaseStatus())
+  await tab(chinese, 'Google AI Ultra').click()
+  const googleZh = await selected(chinese, 'Google AI Ultra')
+  await googleZh.getByText('OAuth 来源：内置默认客户端').waitFor()
+  assert.ok(await googleZh.getByRole('button', { name: '登录', exact: true }).isEnabled())
+  await googleZh.getByRole('button', { name: '编辑 OAuth 覆盖设置' }).click()
+  const dialogZh = googleZh.getByRole('dialog', { name: 'Google AI Ultra OAuth' })
+  assert.ok(await dialogZh.getByText(/如需使用自己的 Google 批准的桌面应用 OAuth 客户端/).isVisible())
+  assert.equal(await dialogZh.getByLabel('OAuth 客户端 ID').inputValue(), '')
+  assert.equal(await dialogZh.getByLabel('OAuth 客户端密钥').getAttribute('type'), 'password')
+  assert.equal(await dialogZh.getByLabel('OAuth 客户端密钥').inputValue(), '')
+  await chinese.close()
   await tab(page, 'Zulu').click()
   const codex = await selected(page, 'Zulu')
   const balance = codex.getByText('Credits: 12.5', { exact: true })
@@ -159,7 +214,7 @@ try {
   await settingsVisible(page)
   await panel.getByRole('button', { name: 'Log in', exact: true }).click()
   await page.waitForFunction(() => document.querySelector('[role=tab]')?.textContent?.includes('Alpha') && document.querySelectorAll('[role=tab]')[1]?.textContent?.includes('Grok'))
-  assert.deepEqual(await names(page), ['Alpha', 'Grok (X Premium)', 'Zulu', 'GitHub Copilot', 'Google Antigravity'])
+  assert.deepEqual(await names(page), ['Alpha', 'Grok (X Premium)', 'Zulu', 'GitHub Copilot', 'Google AI Ultra'])
   panel = await selected(page, 'Grok (X Premium)')
   const account = panel.getByText('grok@example.test')
   await account.waitFor()
@@ -307,7 +362,7 @@ try {
   await fullyVisible('Alpha', true)
   await narrow.keyboard.press('ArrowRight')
   await fullyVisible('Zulu', true)
-  for (const name of ['GitHub Copilot', 'Google Antigravity', 'Grok (X Premium)']) {
+  for (const name of ['GitHub Copilot', 'Google AI Ultra', 'Grok (X Premium)']) {
     await narrow.keyboard.press('ArrowRight')
     await fullyVisible(name, true)
   }
@@ -330,7 +385,7 @@ try {
   })
   await fullyVisible('Grok (X Premium)')
   // Clicking the right chevron repeatedly from the start must reach the end even when
-  // a single tab (e.g. Google Antigravity) is wider than viewport - 2 * EDGE.
+  // a single tab (e.g. Google AI Ultra) is wider than viewport - 2 * EDGE.
   await scrollToFraction(0)
   await waitState(false, true)
   for (let steps = 0; steps < 10; steps++) {

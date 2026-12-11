@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-subscriptions",
-  "version": "0.9.17",
-  "description": "Use ChatGPT (Codex), Claude, Grok (X Premium), GitHub Copilot, and Google Antigravity subscriptions as DeepSeek Harness LLM providers, with OAuth login from the web Settings page",
+  "version": "0.10.0",
+  "description": "Use ChatGPT (Codex), Claude, Grok (X Premium), GitHub Copilot, and Google AI Ultra subscriptions as DeepSeek Harness LLM providers, with OAuth login from the web Settings page",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -17,7 +17,7 @@
     "claude",
     "grok",
     "github-copilot",
-    "google-antigravity"
+    "google-ai-ultra"
   ],
   "type": "module",
   "packageManager": "pnpm@10.26.2",
@@ -52,8 +52,8 @@
     }
   },
   "scripts": {
-    "build": "tsc && tsdown",
-    "test": "tsc -p tsconfig.test.json && node --test \"lib-test/test/**/*.spec.js\"",
+    "build": "node -e \"require('node:fs').rmSync('lib', { recursive: true, force: true })\" && tsc && tsdown",
+    "test": "node -e \"require('node:fs').rmSync('lib-test', { recursive: true, force: true })\" && tsc -p tsconfig.test.json && node --test \"lib-test/test/**/*.spec.js\"",
     "prepare": "tsdown -c tsdown.prepare.config.ts",
     "prepublishOnly": "pnpm build && pnpm test"
   },

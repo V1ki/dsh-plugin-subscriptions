@@ -19,8 +19,8 @@
 
 ```sh
 pnpm install        # 安装依赖（CI 中使用：pnpm install --frozen-lockfile）
-pnpm build          # tsc && tsdown（类型检查 src/ 并打包 lib/index.js 与 lib/client.js）
-pnpm test           # tsc -p tsconfig.test.json && node --test "lib-test/test/**/*.spec.js"
+pnpm build          # 从源码重新生成 lib/
+pnpm test           # 重新生成 lib-test/ 并运行测试
 ```
 
 `package.json` 中的其他生命周期脚本：
@@ -59,13 +59,10 @@ PLAYWRIGHT_PATH=/path/to/playwright node test/settings-help-browser.mjs
 # 7. 状态栏用量徽章显示模式、本地存储异常容错、中英双语设置与窄屏布局
 PLAYWRIGHT_PATH=/path/to/playwright node test/subscription-usage-browser.mjs
 
-# 8. 服务商自定义配额分组（如 Antigravity）、剩余指示器与可见性即时更新
-PLAYWRIGHT_PATH=/path/to/playwright node test/usage-window-filter-browser.mjs
 ```
 
 ## 隔离宿主兼容性检查与手动探针
 
-- **Antigravity 输出图片宿主检查（`scripts/verify-antigravity-images-host.mjs`）**：在临时 npm 前缀与临时 DSH 主目录中针对已发布的 `@deepseek-ai/dsh-attachment-local`、`@deepseek-ai/dsh-client-ui-attachment`、`@deepseek-ai/dsh-client-ui-chat` 与 `@deepseek-ai/dsh-llm`（`0.2.3-alpha.2`）运行端到端校验，不改动项目依赖。完整命令见[Antigravity 输出图片](./antigravity-output-images.zh.md)。
 - **Copilot 回放探针（`scripts/manual/real-copilot-replay-probe.mjs`）**：用于针对真实端点手动验证 Copilot Responses 加密推理回放行为的诊断脚本。
 
 ## 发布流程
@@ -94,7 +91,6 @@ PLAYWRIGHT_PATH=/path/to/playwright node test/usage-window-filter-browser.mjs
 ├── .github/workflows/release.yml    # 基于标签与 OIDC 的 npm / GitHub 自动发布工作流
 ├── docs/                            # 中英双语文档目录、技术参考与界面截图
 ├── scripts/
-│   ├── verify-antigravity-images-host.mjs   # 隔离宿主附件与画廊兼容性检查
 │   └── manual/real-copilot-replay-probe.mjs # 手动 Copilot Responses 推理回放探针
 ├── src/
 │   ├── index.ts                     # Cordis 插件入口、Config Schema、RPC 与工具注册
@@ -103,11 +99,10 @@ PLAYWRIGHT_PATH=/path/to/playwright node test/usage-window-filter-browser.mjs
 │   ├── model-defaults.ts            # 按模型默认推理档位（model-defaults.json）
 │   ├── model-speeds.ts              # Codex 输入框速度偏好持久化（model-speeds.json）
 │   ├── codex-budget-defaults.ts     # Codex 默认上下文窗口与本地输出预留常量
-│   ├── antigravity-model-id.ts      # Antigravity 模型分组 ID 与配额作用域辅助函数
 │   ├── compat.ts / json-text.ts     # 跨宿主类型与 BOM 兼容辅助
 │   ├── auth/                        # auth.json 存储、OAuth PKCE / 设备流、Claude 钥匙串同步与 RPC
 │   ├── providers/                   # 各服务商适配器、令牌管理、账号池、健康度、用量与重置卡
-│   ├── translate/                   # Anthropic、Responses、Chat Completions、Antigravity 与图片转换器
+│   ├── translate/                   # Anthropic、Responses、Chat Completions、Google Interactions 与图片转换器
 │   ├── tools/                       # image_generate、video_generate、x_search 与别名注册
 │   ├── usage/                       # 本地用量窗口追踪、历史预折叠、看板聚合与 RPC
 │   └── client/                      # Web 设置界面、额度徽章、模型/账号编辑器与用量看板

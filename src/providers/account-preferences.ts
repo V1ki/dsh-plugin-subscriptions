@@ -6,7 +6,6 @@ import type { AccountAwareAdapter } from './accounts.js'
 import { DISCOVERY_TIMEOUT_MS, withAbortSignal, withTimeout } from './common.js'
 import type { PoolAdapter } from './pool.js'
 import { streamAccountWithReplay, type RequestEndObserver } from './replay.js'
-import { antigravityModelId, antigravitySelectionId } from '../antigravity-model-id.js'
 
 /** Reserved namespace, recognized even when malformed or no longer enabled. */
 export const ACCOUNT_MODEL_PREFIX = '~account:'
@@ -24,18 +23,8 @@ export function parseAccountModelId(id: string): { account: string; model: strin
     return { account, model }
   } catch { throw new LlmError('Invalid independent account model id', 'NO_ADAPTER') }
 }
-export function accountAllowsPool(preferences: AccountPreferences | undefined, model: string, provider?: ProviderId, models: readonly { id: string }[] = []): boolean {
-  if (preferences?.poolEnabled === false) return false
-  const selected = preferences?.poolModels
-  if (selected === undefined || selected.includes(model)) return true
-  return provider === 'antigravity' && selected.some(id => antigravitySelectionId(id, models) === model)
-}
-/** Cheap pre-discovery filter: skips accounts whose allowlist cannot match even after legacy family mapping. */
-function mayAllowPool(preferences: AccountPreferences | undefined, model: string, provider: ProviderId): boolean {
-  if (preferences?.poolEnabled === false) return false
-  const selected = preferences?.poolModels
-  if (selected === undefined || selected.includes(model)) return true
-  return provider === 'antigravity' && selected.some(id => antigravityModelId(id) === model)
+export function accountAllowsPool(preferences: AccountPreferences | undefined, model: string): boolean {
+  return preferences?.poolEnabled !== false && (preferences?.poolModels?.includes(model) ?? true)
 }
 interface Options {
   provider: ProviderId
@@ -47,17 +36,11 @@ interface Options {
   discoveryTimeoutMs?: number
   /** Usage tracking: told about every request this route serves on one account (pool requests report through the pool). */
   onRequestEnd?: RequestEndObserver
-  /** Opt-in gate (Antigravity): false hides models and refuses dispatch without touching upstream. */
-  enabled?: () => boolean
 }
 
 /** Keeps the registered route separate from raw adapters and pool member seams. */
 export class AccountPreferencesAdapter extends LlmAdapter {
   constructor(private readonly options: Options) { super() }
-  private isEnabled(): boolean { return this.options.enabled?.() !== false }
-  private disabledError(): LlmError {
-    return new LlmError(`Provider ${this.options.provider} is disabled. Enable it manually in Settings > Subscriptions first.`, 'NO_ADAPTER')
-  }
   override providerInfo(provider: string): LlmProviderInfo {
     const info = this.options.adapter.providerInfo(provider)
     // Native model groups read provider metadata, separately from model names.
@@ -83,12 +66,12 @@ export class AccountPreferencesAdapter extends LlmAdapter {
     const preferences = this.preference(account)
     if (!accounts.some(entry => entry.key === account)
       || (independent ? preferences?.independentEntry !== true
-        : !mayAllowPool(preferences, model, this.options.provider))) {
+        : !accountAllowsPool(preferences, model))) {
       throw new LlmError(`Account route unavailable: ${this.options.provider}/${account}/${model}`, 'NO_ADAPTER')
     }
     const models = await this.models(account, signal)
     if (!models.some(entry => entry.id === model)
-      || (independent ? this.preference(account)?.independentEntry !== true : !accountAllowsPool(this.preference(account), model, this.options.provider, models))) {
+      || (independent ? this.preference(account)?.independentEntry !== true : !accountAllowsPool(this.preference(account), model))) {
       throw new LlmError(`Account route unavailable: ${this.options.provider}/${account}/${model}`, 'NO_ADAPTER')
     }
   }
@@ -102,7 +85,6 @@ export class AccountPreferencesAdapter extends LlmAdapter {
   poolMember(): AccountAwareAdapter {
     const raw = this.options.adapter
     const keyFor = async (account: string | undefined, model: string, signal?: AbortSignal): Promise<string> => {
-      if (!this.isEnabled()) throw this.disabledError()
       if (model.startsWith(ACCOUNT_MODEL_PREFIX)) throw new LlmError('Independent entries cannot be pool members', 'NO_ADAPTER')
       const key = account ?? (await withAbortSignal(this.options.accounts, signal))[0]?.key
       if (!key) throw new LlmError('No account available', 'NO_ADAPTER')
@@ -127,14 +109,13 @@ export class AccountPreferencesAdapter extends LlmAdapter {
     } })
   }
   override async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
-    if (!this.isEnabled()) return []
     const result = new Map<string, LlmModelInfo>()
     const catalogs = await Promise.all((await this.options.accounts()).map(async account => ({ ...account, models: await this.models(account.key).catch(() => []) })))
     for (const { key, label, models } of catalogs) {
       const preferences = this.preference(key)
       for (const model of models) {
         if (model.id.startsWith(ACCOUNT_MODEL_PREFIX)) continue
-        if (accountAllowsPool(preferences, model.id, this.options.provider, models) && this.options.settings.visible(this.options.provider, model.id) && !result.has(model.id)) result.set(model.id, model)
+        if (accountAllowsPool(preferences, model.id) && this.options.settings.visible(this.options.provider, model.id) && !result.has(model.id)) result.set(model.id, model)
         if (preferences?.independentEntry === true && this.options.settings.visible(this.options.provider, model.id)) {
           const id = accountModelId(key, model.id)
           result.set(id, { ...model, id, name: `${preferences.alias || label} · ${this.options.settings.modelName(this.options.provider, model.id, model.name)}` })
@@ -155,7 +136,6 @@ export class AccountPreferencesAdapter extends LlmAdapter {
   }
   override async prepareCall(provider: string, id: string, signal?: AbortSignal): Promise<PreparedAdapterCall> {
     signal?.throwIfAborted()
-    if (!this.isEnabled()) throw this.disabledError()
     const independent = parseAccountModelId(id)
     const pool = this.options.pool()
     if (!independent && pool && await withAbortSignal(() => pool.owns(this.options.provider, id), signal)) {
@@ -172,7 +152,6 @@ export class AccountPreferencesAdapter extends LlmAdapter {
     return {
       model: independent ? { ...named, id, name: `${this.preference(account)?.alias || label} · ${named.name}` } : named,
       async *stream(options) {
-        if (!owner.isEnabled()) throw owner.disabledError()
         // Keep the capability-bearing account; revoked permission must fail instead of rerouting.
         await owner.requireAccount(account, model, independent !== undefined, options.signal)
         options.signal?.throwIfAborted()
@@ -185,7 +164,6 @@ export class AccountPreferencesAdapter extends LlmAdapter {
     return { ...info, name: this.options.settings.modelName(this.options.provider, id, info.name) }
   }
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    if (!this.isEnabled()) throw this.disabledError()
     const independent = parseAccountModelId(options.model)
     if (independent) {
       await this.requireAccount(independent.account, independent.model, true, options.signal)

@@ -6,8 +6,8 @@ This document describes the architecture behind the **Usage Dashboard** (`src/us
 
 ## Scope and Privacy Boundary
 
-- **Tracked providers**: `codex`, `claude`, `grok`, and `antigravity` (`USAGE_TRACKED_PROVIDERS` in `src/usage/constants.ts`).
-- **Excluded provider**: **Copilot** exposes no subscription usage/quota window endpoint and is excluded from the Usage Dashboard.
+- **Tracked providers**: `codex`, `claude`, and `grok` (`USAGE_TRACKED_PROVIDERS` in `src/usage/constants.ts`).
+- **Copilot** and **Google AI Ultra** are excluded from the Usage Dashboard because they expose no subscription usage endpoint.
 - **Privacy boundary**: the plugin stores only aggregate token counts per model and UTC day, observed quota percentages (`quotaUsedPercent`, `quotaPeakPercent`), and window boundary metadata under `~/.dsh/plugins/subscriptions/usage/`. It **never** writes prompts, responses, credentials, or per-request logs there, and opening the dashboard makes no extra upstream quota requests and estimates no dollar cost.
 
 ## On-Disk Storage Layout
@@ -18,7 +18,7 @@ All usage files live under `~/.dsh/plugins/subscriptions/usage/` (mode `0600` on
 ~/.dsh/plugins/subscriptions/usage/
 ├── meta.json                  # Tracking start timestamp & per-provider clear cut-offs
 ├── meta.lock                  # Transient lock for meta.json updates
-└── <provider>/                # codex | claude | grok | antigravity
+└── <provider>/                # codex | claude | grok
     ├── open.json              # Currently open window entries across accounts
     ├── closed-YYYY.jsonl      # Append-only closed/ended-early window entries by UTC year
     ├── pre-tracking.json      # One-time per-provider UTC daily totals (v2) of DSH session history before trackingStartedAt
@@ -47,7 +47,7 @@ Damaged files or malformed JSONL lines are skipped and surfaced in `errors[]` ra
 
 - Each model sum tracks five disjoint buckets (`inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `reasoningTokens`). **Reasoning tokens are a subset of `outputTokens`** and are never double-counted in `totalTokens` (`input + output + cacheRead + cacheWrite`).
 - For **Claude** only, `cacheWriteTokens` also stores `cacheWrite5mTokens` and `cacheWrite1hTokens` subsets.
-- **Cross-window deduplication (`src/usage/usage-dashboard.ts`)**: a single request can be counted simultaneously in an account's `5h` window, its `weekly` window, and a model-scoped window. To prevent double-counting in daily trends, heatmaps, and KPI totals, the aggregator selects one canonical series per `(provider, account, day, model)` — choosing the highest token total and breaking ties by `weekly > 5h > monthly > pending` (unscoped preferred) — while keeping disjoint model-family scopes (such as Antigravity's Gemini vs Claude/GPT pools) separate.
+- **Cross-window deduplication (`src/usage/usage-dashboard.ts`)**: a single request can be counted simultaneously in an account's `5h` window, its `weekly` window, and a model-scoped window. To prevent double-counting in daily trends, heatmaps, and KPI totals, the aggregator selects one canonical series per `(provider, account, day, model)` — choosing the highest token total and breaking ties by `weekly > 5h > monthly > pending` (unscoped preferred) — while keeping disjoint model-family scopes separate.
 
 ## Multi-Process Concurrency and Durability
 
