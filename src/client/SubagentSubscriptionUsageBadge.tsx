@@ -1,10 +1,9 @@
 import type { PropsRuntime, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
-import type { SubscriptionUsageBadgeInjected } from './SubscriptionUsageBadge.js'
+import type { ModelSelection, SubscriptionUsageBadgeInjected } from './SubscriptionUsageBadge.js'
 import { SubscriptionUsageBadge } from './SubscriptionUsageBadge.js'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 
-type Model = { provider: string; model: string }
 type TurnNode = {
   kind: string
   anchorSeq: number
@@ -13,18 +12,17 @@ type TurnNode = {
 type ChatView = { nodes: { values: () => readonly TurnNode[] } }
 
 /**
- * Child session model directories are unavailable by design. Only claim quota
- * ownership when a completed child's billed request records a route from the
- * subscription provider itself. The final route wins if a turn retries.
+ * Use the last route reported in the latest turn-tail's tokenUsage.routes.
+ * Chat omits routes if any attempt lacks a route. Never fall back to an older turn.
  */
-export function latestSubagentSubscriptionModel(chat: unknown): Model | undefined {
+export function latestSubagentSubscriptionModel(chat: unknown): ModelSelection | undefined {
   if (typeof chat !== 'object' || chat === null || !('nodes' in chat)) return undefined
   const nodes = (chat as ChatView).nodes
   if (!nodes || typeof nodes.values !== 'function') return undefined
-  const turnTails = nodes.values()
-    .filter(node => node.kind === 'turn-tail')
-    .sort((left, right) => right.anchorSeq - left.anchorSeq)
-  const latest = turnTails[0]
+  let latest: TurnNode | undefined
+  for (const node of nodes.values()) {
+    if (node.kind === 'turn-tail' && (!latest || node.anchorSeq > latest.anchorSeq)) latest = node
+  }
   if (!latest || typeof latest.data !== 'object' || latest.data === null
     || !('tokenUsage' in latest.data)) return undefined
   const usage = latest.data.tokenUsage
@@ -34,27 +32,34 @@ export function latestSubagentSubscriptionModel(chat: unknown): Model | undefine
   const route = routes.at(-1)
   if (!route || typeof route !== 'object' || !('provider' in route)
     || !('model' in route) || typeof route.provider !== 'string'
-    || typeof route.model !== 'string') return undefined
+    || route.provider.length === 0 || typeof route.model !== 'string' || route.model.length === 0) return undefined
   return { provider: route.provider, model: route.model }
 }
 
-/** Read-only child sessions have no composer dock; put their true provider's quota in the header. */
-export function SubagentSubscriptionUsageBadge({
-  sessionId, useSession, useSessions, useConversation, rpc, t,
-}: PropsRuntime<'conversation.session.header.utilities'>
-  & Partial<SubscriptionUsageBadgeInjected>
-  & Partial<PropsLocale<'settings.subscriptions'>>) {
-  const addressedChild = useSession(snapshot => snapshot.subagent !== null)
+type HeaderProps = PropsRuntime<'conversation.session.header.utilities'>
+  & Partial<Pick<SubscriptionUsageBadgeInjected, 'rpc'>>
+  & Partial<PropsLocale<'settings.subscriptions'>>
+
+/** Only addressed or listed subagents need a chat subscription, whether one-shot or continuable. */
+export function SubagentSubscriptionUsageBadge(props: HeaderProps) {
+  const { sessionId, useSession, useSessions } = props
+  const addressedChild = useSession(snapshot => snapshot.subagent != null)
   const listedChild = useSessions(state => state.byId[sessionId]?.origin === 'subagent')
-  // Chat's completed turn tail contains the actual billed route, unlike
-  // a model directory which intentionally rejects subagent sessions.
-  const chat = useConversation(state =>
-    (state.views as unknown as { get: (target: string) => unknown }).get('chat'))
-  const model = latestSubagentSubscriptionModel(chat)
   if (!addressedChild && !listedChild) return null
+  return <SubagentUsage {...props} />
+}
+
+function SubagentUsage({ useConversation, rpc, t }: HeaderProps) {
+  // A primitive selector result stays equal across streaming updates to the same route.
+  const key = useConversation(state => {
+    const chat = (state.views as unknown as { get: (target: string) => unknown }).get('chat')
+    const model = latestSubagentSubscriptionModel(chat)
+    return model === undefined ? undefined : JSON.stringify(model)
+  })
+  const selectedModel = key === undefined ? undefined : JSON.parse(key) as ModelSelection
   return <SubscriptionUsageBadge
     {...(rpc === undefined ? {} : { rpc })}
-    currentModel={async () => model}
+    selectedModel={selectedModel}
     {...(t === undefined ? {} : { t })}
     headerPlacement
   />

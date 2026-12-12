@@ -239,9 +239,9 @@ export function apply(ctx: ClientContext): void {
     }),
   }, SubscriptionUsageBadge))
 
-  // One-shot child sessions replace the ordinary composer with a read-only
-  // panel, so their composer dock is absent. Render the same usage badge in
-  // the child header; root sessions keep the existing composer badge.
+  // modelDirectories rejects addressed subagents, even continuable ones.
+  // Use the header for one-shot and continuable sessions identified by the
+  // session snapshot or session list. Root sessions keep the composer badge.
   ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
     name: 'conversation.session.header.utilities',
     id: 'subagent-subscription-usage',

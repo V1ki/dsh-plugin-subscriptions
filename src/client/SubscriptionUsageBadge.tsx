@@ -9,9 +9,9 @@
  * a provider.
  *
  * Usage rides the `subscriptions-auth` `status` + `usage` endpoints on a slow
- * poll (the server shares its cache across UI surfaces); the current model
- * comes from ui-model-selection's `modelDirectories` service on a quicker
- * poll, since the host pushes nothing on a model switch. Renders nothing when
+ * poll (the server shares its cache across UI surfaces). The composer polls
+ * `modelDirectories` more often to detect model switches. Subagent headers
+ * receive the route directly from chat history. Renders nothing when
  * the selected provider has no logged-in accounts. Unknown quotas stay explicit.
  *
  * The collapsed pill summarizes signed-in accounts, never an aggregate pool
@@ -65,18 +65,26 @@ const PANEL_GAP = 8
 /** Distance kept between the dialog and each viewport edge. */
 const PANEL_MARGIN = 12
 
+export type ModelSelection = { provider: string; model: string }
+
 /** Injected dependencies (slot `inject`, session-bound). */
 export interface SubscriptionUsageBadgeInjected {
   /** Connection RPC caller to reach the `subscriptions-auth` endpoints. */
   rpc: ConnectionHandle['rpc']
   /** Resolve the session's effective provider and model together. */
-  currentModel: () => Promise<{ provider: string; model: string } | undefined>
+  currentModel: () => Promise<ModelSelection | undefined>
 }
 
 /** Props delivered by the slot outlet + inject + the locale seat. */
 export type SubscriptionUsageBadgeProps = PropsRuntime<'conversation.composer.dock'>
   & Partial<SubscriptionUsageBadgeInjected>
   & Partial<PropsLocale<'settings.subscriptions'>>
+
+type BadgeProps = Pick<SubscriptionUsageBadgeProps, 'rpc' | 'currentModel' | 't'> & {
+  headerPlacement?: boolean
+  /** Reactive selection when no model reader is supplied. */
+  selectedModel?: ModelSelection | undefined
+}
 
 /** One logged-in account's usage windows, as listed in the expanded dialog. */
 export interface AccountUsageDisplay {
@@ -246,8 +254,6 @@ export function compactSegment(d: ProviderUsageDisplay, t: Translate = fallbackT
   return `${d.name} · ${compactPercentages(windows, t, mode)}`
 }
 
-type ModelSelection = { provider: string; model: string }
-
 /**
  * Remember the most recent subscription in this view, including its model
  * scope, and drop it as soon as the session settles on a provider that is not
@@ -303,10 +309,14 @@ type Translate = (key: SubscriptionsKey, params?: Record<string, unknown>) => st
  * for the current model's provider, opening a dialog with every provider's
  * accounts and their windows, including unavailable telemetry.
  */
-export function SubscriptionUsageBadge({ rpc, currentModel, t, headerPlacement = false }: Pick<SubscriptionUsageBadgeProps, 'rpc' | 'currentModel' | 't'> & { headerPlacement?: boolean }) {
+export function SubscriptionUsageBadge({
+  rpc, currentModel, selectedModel, t, headerPlacement = false,
+}: BadgeProps) {
   const translate: Translate = t ?? fallbackTranslate
   const [displays, setDisplays] = useState<ProviderUsageDisplay[]>([])
-  const [selection, setSelection] = useState<ModelSelection | undefined>(undefined)
+  const [polledModel, setPolledModel] = useState<ModelSelection | undefined>(undefined)
+  const pollModel = currentModel !== undefined
+  const selection = pollModel ? polledModel : selectedModel
   const [lastSubscription, setLastSubscription] = useState<ModelSelection | undefined>(undefined)
   const displayMode = useUsageBadgeMode()
   const quotaMode = useQuotaDisplayMode()
@@ -473,7 +483,7 @@ export function SubscriptionUsageBadge({ rpc, currentModel, t, headerPlacement =
   }, [refresh, displayMode])
 
   useEffect(() => {
-    if (currentRef.current === undefined) return
+    if (!pollModel) return
     let cancelled = false
     let inflight = false
     const reload = (): void => {
@@ -484,7 +494,7 @@ export function SubscriptionUsageBadge({ rpc, currentModel, t, headerPlacement =
         (model) => {
           if (cancelled) return
           setLastSubscription(previous => retainSubscriptionSelection(previous, model))
-          setSelection(model)
+          setPolledModel(model)
         },
         () => { /* keep the last known provider; the next tick retries */ },
       ).finally(() => { inflight = false })
@@ -495,7 +505,7 @@ export function SubscriptionUsageBadge({ rpc, currentModel, t, headerPlacement =
       cancelled = true
       clearInterval(timer)
     }
-  }, [])
+  }, [pollModel])
 
   const pos = useBadgePosition(open, rootRef, panelRef, PANEL_GAP, PANEL_MARGIN)
   useDismissOnOutsidePointer(rootRef, open, setOpen, panelRef)
@@ -528,7 +538,7 @@ export function SubscriptionUsageBadge({ rpc, currentModel, t, headerPlacement =
     return () => { observer.disconnect() }
   }, [headerPlacement])
 
-  const seat = <span ref={seatRef} style={styles.seat} aria-hidden />
+  const seat = headerPlacement ? null : <span ref={seatRef} style={styles.seat} aria-hidden />
   const collapsed = collapsedDisplays(displays, badgeSelection?.provider)
   const visible = displayMode !== 'hidden' && collapsed.length > 0
 
@@ -620,6 +630,7 @@ export function SubscriptionUsageBadge({ rpc, currentModel, t, headerPlacement =
     </span>
   )
 
+  if (headerPlacement) return pill
   return (
     <>
       {seat}

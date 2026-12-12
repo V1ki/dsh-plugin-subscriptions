@@ -12,9 +12,11 @@ const css = registerHooks({ load(url, context, nextLoad) {
     : nextLoad(url, context)
 } })
 const { AccountUsageDetails, AccountWindows, CodexExhaustionNotice, compactSegment, createCurrentModelReader, enabledBadgeRoster, previewWindows,
-  collapsedDisplays, expandedDisplays, retainSubscriptionSelection, usageBadgeIcon } = await import('../src/client/SubscriptionUsageBadge.js')
+  collapsedDisplays, expandedDisplays, retainSubscriptionSelection, SubscriptionUsageBadge, usageBadgeIcon } = await import('../src/client/SubscriptionUsageBadge.js')
 const { ImageGenerateToolview } = await import('../src/client/ImageGenerateToolview.js')
 const { VideoGenerateToolview } = await import('../src/client/VideoGenerateToolview.js')
+const { latestSubagentSubscriptionModel, SubagentSubscriptionUsageBadge } =
+  await import('../src/client/SubagentSubscriptionUsageBadge.js')
 css.deregister()
 import type { ProviderUsageDisplay } from '../src/client/SubscriptionUsageBadge.js'
 import type { UsageWindow } from '../src/client/SubscriptionsSection.js'
@@ -238,20 +240,63 @@ test('the compact readout keeps the percentage mode and unknown values, and leav
   assert.match(compactSegment(d), /2 signed-in accounts/)
   assert.doesNotMatch(compactSegment(d), /%/)
 })
-test('subagent badge uses only the actual latest completed request route', async () => {
-  const { latestSubagentSubscriptionModel } = await import('../src/client/SubagentSubscriptionUsageBadge.js')
+
+function turnTail(anchorSeq: number, routes: { provider: string; model: string }[] | undefined) {
+  return { kind: 'turn-tail', anchorSeq, data: { tokenUsage: { routes } } }
+}
+
+const previousRoute = { provider: 'claude', model: 'claude-opus-5-5' }
+const latestRoute = { provider: 'dsh-opencode-go', model: 'deepseek-v4.1-flash' }
+
+test('subagent badge uses the last route of the highest-sequence turn-tail regardless of node order', () => {
   const nodes = [
-    { kind: 'turn-tail', anchorSeq: 100, data: { tokenUsage: { routes: [{ provider: 'claude', model: 'claude-opus-5-5' }] } } },
-    { kind: 'turn-tail', anchorSeq: 200, data: { tokenUsage: { routes: [
-      { provider: 'claude', model: 'claude-opus-5-5' },
-      { provider: 'dsh-opencode-go', model: 'deepseek-v4.1-flash' },
-    ] } } },
+    turnTail(200, [previousRoute, latestRoute]),
+    { ...turnTail(300, [previousRoute]), kind: 'message' },
+    turnTail(100, [previousRoute]),
   ]
-  const chat = { nodes: { values: () => nodes } }
-  assert.deepEqual(latestSubagentSubscriptionModel(chat),
-    { provider: 'dsh-opencode-go', model: 'deepseek-v4.1-flash' })
+  assert.deepEqual(latestSubagentSubscriptionModel({ nodes: { values: () => nodes } }), latestRoute)
+})
+
+test('missing or empty route fields never fall back to an earlier route or turn', () => {
   assert.equal(latestSubagentSubscriptionModel(null), undefined)
-  assert.equal(latestSubagentSubscriptionModel({ nodes: { values: () => [
-    { kind: 'turn-tail', anchorSeq: 9, data: { tokenUsage: { routes: undefined } } },
-  ] } }), undefined)
+  for (const routes of [undefined, [], [previousRoute, { ...latestRoute, provider: '' }],
+    [previousRoute, { ...latestRoute, model: '' }]]) {
+    const nodes = [turnTail(1, [previousRoute]), turnTail(2, routes)]
+    assert.equal(latestSubagentSubscriptionModel({ nodes: { values: () => nodes } }), undefined)
+  }
+})
+
+function renderHeader(subagent: object | null | undefined, origin: string) {
+  const selections: unknown[] = []
+  const props = {
+    sessionId: 'session',
+    useSession: (select: (snapshot: unknown) => unknown) => select({ subagent }),
+    useSessions: (select: (state: unknown) => unknown) => select({ byId: { session: { origin } } }),
+    useConversation: (select: (state: unknown) => unknown) => {
+      const chat = { nodes: { values: () => [turnTail(1, [previousRoute])] } }
+      const key = select({ views: new Map([['chat', chat]]) })
+      selections.push(key)
+      return key
+    },
+  } as unknown as Parameters<typeof SubagentSubscriptionUsageBadge>[0]
+  const html = renderToStaticMarkup(createElement(SubagentSubscriptionUsageBadge, props))
+  return { html, selections }
+}
+
+test('root headers skip the conversation hook on current and older hosts', () => {
+  for (const subagent of [null, undefined]) {
+    assert.deepEqual(renderHeader(subagent, 'root'), { html: '', selections: [] })
+  }
+})
+
+test('addressed and listed subagents mount the inner badge with a primitive route selector', () => {
+  for (const { selections } of [renderHeader({}, 'root'), renderHeader(undefined, 'subagent')]) {
+    assert.equal(selections.length, 1)
+    assert.equal(typeof selections[0], 'string')
+  }
+})
+
+test('an invisible badge reserves a seat only in the composer dock', () => {
+  assert.equal(renderToStaticMarkup(createElement(SubscriptionUsageBadge, { headerPlacement: true })), '')
+  assert.match(renderToStaticMarkup(createElement(SubscriptionUsageBadge, {})), /<span[^>]*aria-hidden/)
 })
