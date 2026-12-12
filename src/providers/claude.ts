@@ -180,6 +180,44 @@ export const CLAUDE_BETA_FALLBACK = [
 
 const CLAUDE_BETA_FLAGS = CLAUDE_BETA_FALLBACK
 
+/**
+ * Beta that some models need before the API accepts `speed`. Claude Code sends
+ * it with every fast request, and it is harmless on models that do not need it.
+ * https://platform.claude.com/docs/en/build-with-claude/fast-mode
+ */
+export const CLAUDE_FAST_MODE_BETA = 'fast-mode-2026-02-01'
+
+/**
+ * Models that accept `speed: "fast"` on the Anthropic API. `/v1/models` does
+ * not advertise the capability, so the list follows the fast mode docs.
+ * https://platform.claude.com/docs/en/build-with-claude/fast-mode#feature-availability
+ */
+export const CLAUDE_FAST_MODELS: readonly string[] = [
+  'claude-opus-5-5',
+  'claude-fable-5-2',
+  'claude-mythos-5-2',
+  'claude-opus-5',
+]
+
+/** Whether a concrete Claude model accepts fast mode. */
+export function claudeSupportsFastMode(model: string): boolean {
+  return CLAUDE_FAST_MODELS.includes(model)
+}
+
+/**
+ * Whether a failed fast request should be sent again at standard speed. The
+ * API answers fast rate limits and capacity limits with 429 or 529, and
+ * refuses fast mode itself (no usage credits, disabled by the organization,
+ * unsupported model) with a 4xx error that names it. A standard retry is what
+ * Claude Code does in both cases.
+ */
+export function isFastModeRefusal(error: LlmError): boolean {
+  const status = error.failure.status
+  if (status === 429 || status === 529) return true
+  return (status === 400 || status === 403)
+    && /fast[ _-]?mode|\bspeed\b|usage credits|extra usage/i.test(error.message)
+}
+
 /** Static claude flow facts for the OAuth flow engine. */
 export const claudeFlow: FlowSpec = {
   callbackPath: CLAUDE_CALLBACK_PATH,
@@ -578,6 +616,13 @@ export interface ClaudeAdapterOptions {
    * value; `apply` passes the configured list, which changes with a config reload.
    */
   deferToolPatterns?: () => readonly string[]
+  /**
+   * Whether this request runs in fast mode (`speed: "fast"`), read per request
+   * so a composer change applies to the next turn. Only models in
+   * {@link CLAUDE_FAST_MODELS} are ever sent fast, and requests with a
+   * `purpose` never are; absent means standard speed.
+   */
+  speedFor?: (sessionId: string | undefined, model: string) => Promise<boolean> | boolean
 }
 
 /**
@@ -868,6 +913,16 @@ export class ClaudeAdapter extends LlmAdapter {
     }
   }
 
+  /**
+   * Catalog ids that accept fast mode (the Speed toggle's visibility list):
+   * the union of every account, or one account when named. Logged out means
+   * none, so the toggle hides after logout.
+   */
+  async fastCapableModels(account?: string): Promise<string[]> {
+    const models = await this.listOwnModels('claude', account, undefined, true).catch(() => [])
+    return [...new Set(models.map(model => model.id).filter(claudeSupportsFastMode))]
+  }
+
   override async resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
     const pool = this.options.pool?.()
     if (pool !== undefined && await pool.owns(provider as ProviderId, model)) {
@@ -918,13 +973,20 @@ export class ClaudeAdapter extends LlmAdapter {
         sent = await this.request(options, session, watchdog.signal)
       }
       let failure = sent.response.ok ? undefined : await this.failure(sent.response)
+      if (failure !== undefined && sent.fast && isFastModeRefusal(failure)) {
+        // Fast mode has its own rate limits and needs usage credits. When the
+        // API refuses it, the turn continues at standard speed and pricing.
+        this.options.onWarn?.(`claude: fast mode was refused; retrying at standard speed (${failure.message.slice(0, 200)})`)
+        sent = await this.request(options, session, watchdog.signal, true, false)
+        failure = sent.response.ok ? undefined : await this.failure(sent.response)
+      }
       if (failure !== undefined && sent.replayedThinking > 0 && isRefusedThinkingError(failure)) {
         // The API refused a replayed thinking block (an invalid signature, or a
         // prefix it no longer matches). Resending the same body fails the same
         // way, so send the turn once without replayed thinking; the response
         // records the refusal, so no thinking from before it is sent again.
         this.options.onWarn?.(`claude: replayed thinking was refused; retrying without it (${failure.message.slice(0, 200)})`)
-        sent = await this.request(options, session, watchdog.signal, false)
+        sent = await this.request(options, session, watchdog.signal, false, sent.fast)
         failure = sent.response.ok ? undefined : await this.failure(sent.response)
       }
       if (failure !== undefined) throw failure
@@ -968,7 +1030,8 @@ export class ClaudeAdapter extends LlmAdapter {
     session: ClaudeSession,
     signal: AbortSignal,
     replayThinking = true,
-  ): Promise<{ response: Response; binding: ThinkingBinding; replayedThinking: number }> {
+    allowFast = true,
+  ): Promise<{ response: Response; binding: ThinkingBinding; replayedThinking: number; fast: boolean }> {
     const messages = await resolveImages(
       options.messages, this.options.resolveAttachments?.(), signal, CLAUDE_IMAGE_LIMIT, this.options.resolveHostPathMapper?.(),
     )
@@ -996,23 +1059,33 @@ export class ClaudeAdapter extends LlmAdapter {
       options, messages, maxTokens, thinking, effort, cacheTtl, replayThinking, this.options.deferToolPatterns?.() ?? [],
     )
     const bound = (built.body.thinking as Record<string, unknown> | undefined)?.block_binding !== undefined
+    // Auxiliary requests (compaction, session titles) stay at standard speed:
+    // fast mode bills usage credits and they gain nothing from it.
+    const fast = allowFast
+      && options.purpose === undefined
+      && claudeSupportsFastMode(options.model)
+      && this.options.speedFor !== undefined
+      && await this.options.speedFor(options.sessionId, options.model)
+    const betas = [CLAUDE_BETA_FLAGS]
+    // `block_binding` is only accepted alongside its beta.
+    if (bound) betas.push(CLAUDE_THINKING_BINDING_BETA)
+    if (fast) betas.push(CLAUDE_FAST_MODE_BETA)
     const cliVersion = await (this.options.resolveCliVersion ?? localClaudeCliVersion)()
     const response = await proxiedFetch(CLAUDE_API_URL, {
       method: 'POST',
       headers: {
         'authorization': `Bearer ${session.accessToken}`,
         'anthropic-version': '2023-06-01',
-        // `block_binding` is only accepted alongside its beta.
-        'anthropic-beta': bound ? `${CLAUDE_BETA_FLAGS},${CLAUDE_THINKING_BINDING_BETA}` : CLAUDE_BETA_FLAGS,
+        'anthropic-beta': betas.join(','),
         'user-agent': claudeCliUserAgent(cliVersion),
         'x-app': 'cli',
         'anthropic-dangerous-direct-browser-access': 'true',
         'accept': 'text/event-stream',
         'content-type': 'application/json',
       },
-      body: JSON.stringify(built.body),
+      body: JSON.stringify(fast ? { ...built.body, speed: 'fast' } : built.body),
       signal,
     })
-    return { response, binding: built.binding, replayedThinking: built.replayedThinking }
+    return { response, binding: built.binding, replayedThinking: built.replayedThinking, fast }
   }
 }
