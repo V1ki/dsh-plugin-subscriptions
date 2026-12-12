@@ -1844,13 +1844,16 @@ export function apply(ctx: Context, config: Config): void {
     async setSpeed(sessionId, tier, model) {
       if (model === undefined) {
         speedBySession.set(sessionId, tier)
+        if (tier === 'fast') claudeAdapter?.clearFastCooldown()
         return
       }
-      model = parseAccountModelId(model)?.model ?? model
+      const parsed = parseAccountModelId(model)
+      model = parsed?.model ?? model
       await modelSpeeds.set(model, tier)
       const choices = speedBySessionModel.get(sessionId) ?? new Map<string, SpeedTier>()
       choices.set(model, tier)
       speedBySessionModel.set(sessionId, choices)
+      if (tier === 'fast') claudeAdapter?.clearFastCooldown(parsed?.account, model)
     },
   }
   // Per-model default effort overrides (the Settings page's model pickers).

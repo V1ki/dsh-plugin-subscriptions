@@ -34,7 +34,7 @@ Models advertising reasoning levels get a native **Effort** selector in the same
 
 ![Reasoning effort selector](https://raw.githubusercontent.com/V1ki/dsh-plugin-subscriptions/main/docs/images/model-effort.png)
 
-Codex models advertising the fast tier get a composer **Speed** toggle (Standard / Fast, `service_tier: priority`) and the `/fast` slash command. Claude Opus 5.5, Fable 5.2 and Opus 5 get the same toggle for Claude fast mode (`speed: "fast"`), which bills usage credits. Choices are remembered per model across switches and restarts, while subagents follow their own per-model **Subagent default speed** setting unless overridden in that child session:
+Codex models advertising the fast tier get a composer **Speed** toggle (Standard / Fast, `service_tier: priority`) and the `/fast` slash command. Claude Opus 5.5, Fable 5.2, Mythos 5.2 and Opus 5 get the same toggle for Claude fast mode (`speed: "fast"`), which bills usage credits. Choices are remembered per model across switches and restarts, while Codex subagents follow their own per-model **Subagent default speed** setting (and Claude subagents stay at standard speed) unless overridden in that child session:
 
 ![Speed toggle with the Standard/Fast menu open](https://raw.githubusercontent.com/V1ki/dsh-plugin-subscriptions/main/docs/images/speed-toggle.png)
 

@@ -65,11 +65,11 @@ Per-provider authentication, upstream endpoints, wire quirks, and advanced optio
 
 ### Fast mode (`speed: "fast"`)
 
-- **Models**: Claude Opus 5.5, Fable 5.2, Mythos 5.2 and Opus 5 (`CLAUDE_FAST_MODELS`, from the [fast mode docs](https://platform.claude.com/docs/en/build-with-claude/fast-mode#feature-availability); `/v1/models` does not advertise the capability). These models get the same composer **Speed** toggle and `/fast` command as Codex.
+- **Models**: Claude Opus 5.5, Fable 5.2, Mythos 5.2 and Opus 5 (`CLAUDE_FAST_MODELS`, matching bare aliases and `-YYYYMMDD` snapshots, from the [fast mode docs](https://platform.claude.com/docs/en/build-with-claude/fast-mode#feature-availability); `/v1/models` does not advertise the capability). These models get the same composer **Speed** toggle and `/fast` command as Codex.
 - **Wire**: a fast request adds `speed: "fast"` to the body and `fast-mode-2026-02-01` to `anthropic-beta`. Standard requests are unchanged. Auxiliary requests that carry a `purpose` (compaction, session titles) always run at standard speed.
 - **Billing**: on Pro, Max and Ultra plans, fast mode is paid from usage credits only, even with plan usage left. Turning it on mid-conversation bills the whole context once more at the uncached fast price.
-- **Fallback**: when the API refuses a fast request (HTTP 429 or 529, or a 400/403 that names fast mode, speed or usage credits), the plugin warns and sends the turn once more at standard speed.
-- **Persistence**: choices share `model-speeds.json` with Codex, keyed by the underlying model id. Subagent default speeds remain Codex-only.
+- **Fallback**: when the API refuses a fast request (HTTP 429 or 529, or a 400/402/403 that names fast mode, speed, usage credits or extra usage), the plugin warns, sends the turn once more at standard speed, and briefly cools down fast mode for that account and model so subsequent turns avoid repeated doomed fast attempts (cleared on auth change or explicitly selecting Fast again).
+- **Persistence**: choices share `model-speeds.json` with Codex, keyed by the underlying model id. Subagent default speeds remain Codex-only (Claude subagents stay at standard speed unless overridden in that child session).
 
 ### Deferred tools (`claudeDeferTools`)
 

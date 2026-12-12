@@ -5,6 +5,8 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Context } from '@deepseek-ai/cordis'
+import AgentRegistry from '@deepseek-ai/dsh-agent'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
 import type { AccountAwareAdapter } from '../src/providers/accounts.js'
 import { accountModelId } from '../src/providers/account-preferences.js'
@@ -42,6 +44,7 @@ test('Claude Speed choices list fast models, persist per model and reach the req
       accessToken: `synthetic-${account}`, refreshToken: 'synthetic-refresh', expiresAt: Date.now() + 86400000, scopes: 'scope',
     })
     const ctx = new Context()
+    const agents = new AgentRegistry(ctx)
     const adapters = new Map<string, AccountAwareAdapter>()
     ctx.provide('llm', { registerAdapter: (routes: string[], adapter: AccountAwareAdapter) => {
       for (const route of routes) adapters.set(route, adapter)
@@ -51,11 +54,12 @@ test('Claude Speed choices list fast models, persist per model and reach the req
     ctx.provide('connection', connection.connection)
     runtime = ctx.plugin(plugin, { providers: ['claude'], pool: { enabled: false } })
     await new Promise(resolve => setTimeout(resolve, 50))
+    agents.enter({ id: 'child', ctx, options: { provider: 'claude' }, session: { id: 'child', header: { id: 'child', origin: 'subagent', parentSession: 'main' } } } as unknown as Agent)
     const call = (endpoint: string, payload: unknown) => connection.handler(endpoint, payload, new AbortController().signal)
-    const stream = async (model: string): Promise<unknown> => {
+    const stream = async (model: string, sessionId = 'main'): Promise<unknown> => {
       const before = requests.length
       for await (const chunk of adapters.get('claude')!.stream({
-        provider: 'claude', model, messages: [], sessionId: 'main' as NonNullable<GenerateOptions['sessionId']>,
+        provider: 'claude', model, messages: [], sessionId: sessionId as NonNullable<GenerateOptions['sessionId']>,
       })) void chunk
       assert.equal(requests.length, before + 1)
       return requests.at(-1)!.speed
@@ -71,17 +75,22 @@ test('Claude Speed choices list fast models, persist per model and reach the req
     assert.equal(await stream('claude-opus-5-5'), 'fast')
     // A fresh session remembers the per-model choice.
     assert.equal((await call('speed', { sessionId: 'fresh', model: 'claude-opus-5-5' }) as { value: { tier: string } }).value.tier, 'fast')
-    // A model without fast mode stays standard even with a stale session choice.
-    assert.equal((await call('setSpeed', { sessionId: 'main', tier: 'fast' })).ok, true)
-    assert.equal(await stream('claude-sonnet-5-5'), undefined)
+    // Claude subagents stay at standard speed rather than inheriting model-speeds.json.
+    assert.equal((await call('speed', { sessionId: 'child', model: 'claude-opus-5-5' }) as { value: { tier: string } }).value.tier, 'standard')
+    assert.equal(await stream('claude-opus-5-5', 'child'), undefined)
 
-    // Independent account entries carry their own Speed toggle.
+    // Independent account entries carry their own Speed toggle and inherit the underlying model's persisted choice.
     assert.equal((await call('setProviderSettings', { provider: 'claude', settings: {
       accounts: { a: { independentEntry: true } },
     } })).ok, true)
-    const listed = await call('speed', { sessionId: 'main', model: accountModelId('a', 'claude-opus-5-5') }) as { value: { fastModels: string[] } }
+    const listed = await call('speed', { sessionId: 'fresh', model: accountModelId('a', 'claude-opus-5-5') }) as { value: { tier: string; fastModels: string[] } }
+    assert.equal(listed.value.tier, 'fast')
     assert.deepEqual(listed.value.fastModels, ['claude-opus-5-5', accountModelId('a', 'claude-opus-5-5')])
-    assert.equal(await stream(accountModelId('a', 'claude-opus-5-5')), 'fast')
+    assert.equal(await stream(accountModelId('a', 'claude-opus-5-5'), 'fresh'), 'fast')
+
+    // A model without fast mode stays standard even with a stale session choice.
+    assert.equal((await call('setSpeed', { sessionId: 'main', tier: 'fast' })).ok, true)
+    assert.equal(await stream('claude-sonnet-5-5'), undefined)
 
     assert.equal((await call('setSpeed', { sessionId: 'main', model: 'claude-opus-5-5', tier: 'standard' })).ok, true)
     assert.equal(await stream('claude-opus-5-5'), undefined)

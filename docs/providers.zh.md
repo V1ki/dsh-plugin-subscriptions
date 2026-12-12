@@ -65,11 +65,11 @@
 
 ### 快速模式（`speed: "fast"`）
 
-- **模型**：Claude Opus 5.5、Fable 5.2、Mythos 5.2 与 Opus 5（`CLAUDE_FAST_MODELS`，依据 [fast mode 文档](https://platform.claude.com/docs/en/build-with-claude/fast-mode#feature-availability)；`/v1/models` 不声明该能力）。这些模型与 Codex 一样提供输入框**速度**开关和 `/fast` 命令。
+- **模型**：Claude Opus 5.5、Fable 5.2、Mythos 5.2 与 Opus 5（`CLAUDE_FAST_MODELS`，同时兼容 `-YYYYMMDD` 日期快照后缀，依据 [fast mode 文档](https://platform.claude.com/docs/en/build-with-claude/fast-mode#feature-availability)；`/v1/models` 不声明该能力）。这些模型与 Codex 一样提供输入框**速度**开关和 `/fast` 命令。
 - **协议**：快速请求在请求体中加入 `speed: "fast"`，并在 `anthropic-beta` 中加入 `fast-mode-2026-02-01`。标准请求不变。带 `purpose` 的辅助请求（压缩、会话标题）始终使用标准速度。
 - **计费**：Pro、Max、Ultra 套餐下，快速模式只从 usage credits 扣费，即使套餐额度仍有剩余。对话中途开启时，整段上下文会按未缓存的快速价格再计费一次。
-- **回退**：API 拒绝快速请求时（HTTP 429 或 529，或提到 fast mode、speed、usage credits 的 400/403），插件发出警告，并以标准速度重发该轮一次。
-- **持久化**：选择与 Codex 共用 `model-speeds.json`，按底层模型 ID 记录。子代理默认速度仍仅适用于 Codex。
+- **回退**：API 拒绝快速请求时（HTTP 429 或 529，或提到 fast mode、speed、usage credits、extra usage 的 400/402/403），插件发出警告，以标准速度重发该轮一次，并对该账号+模型的快速模式施加短时冷却，避免后续轮次反复发起必然失败的快速请求（重新登录或手动重新开启快速模式会立即清除冷却）。
+- **持久化**：选择与 Codex 共用 `model-speeds.json`，按底层模型 ID 记录。子代理默认速度仍仅适用于 Codex（Claude 子代理默认保持标准速度，除非在该子会话内显式覆盖）。
 
 ### 延迟加载工具（`claudeDeferTools`）
 
