@@ -81,3 +81,47 @@ export function subscribeQuotaDisplayMode(notify: () => void): () => void {
 export function useQuotaDisplayMode(): QuotaDisplayMode {
   return useSyncExternalStore(subscribeQuotaDisplayMode, readQuotaDisplayMode, () => 'used')
 }
+
+/**
+ * Sidebar launcher visibility. Hiding removes only the sidebar row: the page
+ * stays registered and Settings → Subscriptions can still open it.
+ */
+export type SidebarEntryMode = 'shown' | 'hidden'
+const SIDEBAR_KEY = 'dsh.subscriptions.sidebarEntry'
+const SIDEBAR_EVENT = 'dsh:subscriptions:sidebar-entry'
+
+/** Read the browser preference; blocked storage keeps the default launcher. */
+export function readSidebarEntry(): SidebarEntryMode {
+  if (typeof window === 'undefined') return 'shown'
+  try {
+    return window.localStorage.getItem(SIDEBAR_KEY) === 'hidden' ? 'hidden' : 'shown'
+  } catch (error) {
+    if (!(error instanceof DOMException) || error.name !== 'SecurityError') throw error
+    return 'shown'
+  }
+}
+
+/** Save first, then notify; the settings control reports a rejected write. */
+export function setSidebarEntry(mode: SidebarEntryMode): void {
+  if (mode !== 'shown' && mode !== 'hidden') throw new TypeError('Invalid subscription sidebar entry mode')
+  window.localStorage.setItem(SIDEBAR_KEY, mode)
+  window.dispatchEvent(new Event(SIDEBAR_EVENT))
+}
+
+/** Same-tab writes need a custom event; other tabs use the storage event. */
+export function subscribeSidebarEntry(notify: () => void): () => void {
+  const onStorage = (event: StorageEvent): void => {
+    if (event.key === SIDEBAR_KEY || event.key === null) notify()
+  }
+  window.addEventListener(SIDEBAR_EVENT, notify)
+  window.addEventListener('storage', onStorage)
+  return () => {
+    window.removeEventListener(SIDEBAR_EVENT, notify)
+    window.removeEventListener('storage', onStorage)
+  }
+}
+
+/** Shared React snapshot used by the settings control. */
+export function useSidebarEntry(): SidebarEntryMode {
+  return useSyncExternalStore(subscribeSidebarEntry, readSidebarEntry, () => 'shown')
+}

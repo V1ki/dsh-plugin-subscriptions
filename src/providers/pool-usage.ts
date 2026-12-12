@@ -10,7 +10,6 @@
  * `quota_aware` strategy therefore prefers the highest-urgency member, which
  * over time converges on every window hitting zero right at its reset.
  */
-import { antigravityQuotaApplies } from '../antigravity-model-id.js'
 
 import { isMissingOrInvalidCredential, OAuthEndpointError } from './common.js'
 import type { ProviderUsage, UsageWindow } from './common.js'
@@ -341,7 +340,6 @@ function cooldownFor(error: unknown, defaultTtlMs: number): number {
  */
 export function windowApplies(window: Pick<UsageWindow, 'scope'>, model: string, provider: ProviderId): boolean {
   if (window.scope === undefined) return true
-  if (provider === 'antigravity' && antigravityQuotaApplies(window.scope, model)) return true
   return model.toLowerCase().includes(window.scope.toLowerCase())
 }
 

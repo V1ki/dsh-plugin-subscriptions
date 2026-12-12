@@ -352,7 +352,7 @@ test('redacted thinking goes back verbatim and takes part in the run', () => {
 
 test('thinking from another model or route is never sent', () => {
   const { history } = toolLoop(2)
-  for (const shape of [{ model: 'claude-sonnet-5-5' }, { provider: 'antigravity' }] satisfies Shape[]) {
+  for (const shape of [{ model: 'claude-sonnet-5-5' }, { provider: 'google-ai-ultra' }] satisfies Shape[]) {
     const body = build(history, shape).body
     assert.deepEqual(sentThinking(body), [], JSON.stringify(shape))
     assert.ok(wireOf(body).flatMap(message => message.content).some(block => block.type === 'tool_use'))
@@ -367,7 +367,7 @@ test('history from earlier builds (no binding) and foreign envelopes replay noth
   }
   const foreign: Message = {
     ...legacy, id: MessageId('foreign'),
-    source: { kind: 'model', provider: 'claude', model: MODEL, replayState: { response: { kind: 'antigravity', version: 1 }, blocks: [{ signature: 's' }, {}] } },
+    source: { kind: 'model', provider: 'claude', model: MODEL, replayState: { response: { kind: 'google-ai-ultra', version: 1 }, blocks: [{ signature: 's' }, {}] } },
   }
   const misaligned: Message = {
     ...legacy, id: MessageId('misaligned'),

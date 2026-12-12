@@ -16,7 +16,7 @@ import {
   type Translate,
 } from './usage-format.js'
 
-export type CycleKindFilter = 'all' | '5h' | 'weekly'
+export type CycleKindFilter = 'all' | '5h' | 'weekly' | 'monthly'
 
 interface Props {
   windows: readonly DashboardActiveWindow[]
@@ -76,9 +76,8 @@ function cycleKey(win: DashboardActiveWindow, fallbackIndex: number): string {
 }
 
 function shortKindTag(win: DashboardActiveWindow, t: Translate): string {
-  if (win.kind === '5h') return win.scope ? `5h · ${win.scope}` : '5h'
-  if (win.kind === 'weekly') return win.scope ? `${t('usageWeekly')} · ${win.scope}` : t('usageWeekly')
-  return kindLabel(t, win.scope === undefined ? { kind: win.kind } : { kind: win.kind, scope: win.scope })
+  if (win.kind === '5h') return ['5h', win.scope, win.label].filter(Boolean).join(' · ')
+  return kindLabel(t, win)
 }
 
 /**
@@ -93,22 +92,16 @@ export function ActiveWindowsPanel({ windows, now = Date.now(), initialKind = 'a
   const [selectedId, setSelectedId] = useState<string | undefined>(initialSelectedId)
 
   const kindCounts = useMemo(() => {
-    let count5h = 0
-    let countWeekly = 0
+    const counts = { all: windows.length, '5h': 0, weekly: 0, monthly: 0 }
     for (const win of windows) {
-      if (win.kind === '5h') count5h += 1
-      else if (win.kind === 'weekly') countWeekly += 1
+      if (win.kind !== 'pending') counts[win.kind] += 1
     }
-    return { all: windows.length, '5h': count5h, weekly: countWeekly }
+    return counts
   }, [windows])
 
   // Keep up to MAX_CHART_CYCLES most recent cycles, ordered chronologically oldest -> newest (left -> right).
   const chartCycles = useMemo(() => {
-    const matching = windows.filter(win => {
-      if (kindFilter === '5h') return win.kind === '5h'
-      if (kindFilter === 'weekly') return win.kind === 'weekly'
-      return true
-    })
+    const matching = windows.filter(win => kindFilter === 'all' || win.kind === kindFilter)
     const recent = matching.slice(0, MAX_CHART_CYCLES)
     return [...recent].sort((a, b) => {
       const ta = a.startsAt ?? a.countedFrom
@@ -216,6 +209,15 @@ export function ActiveWindowsPanel({ windows, now = Date.now(), initialKind = 'a
                 onClick={() => setKindFilter('weekly')}
               >
                 {t('usageCyclesKindWeekly', { count: kindCounts.weekly })}
+              </button>
+              <button
+                type="button"
+                className="dsh-usage-pill"
+                aria-pressed={kindFilter === 'monthly'}
+                disabled={kindCounts.monthly === 0}
+                onClick={() => setKindFilter('monthly')}
+              >
+                {t('usageCyclesKindMonthly', { count: kindCounts.monthly })}
               </button>
             </div>
           </div>
@@ -591,7 +593,7 @@ export function ActiveWindowsPanel({ windows, now = Date.now(), initialKind = 'a
               const accountText = hoveredCycle.loggedIn
                 ? hoveredCycle.accountLabel ?? hoveredCycle.account
                 : t('usageAccountLoggedOut', { account: hoveredCycle.accountLabel ?? hoveredCycle.account })
-              const label = kindLabel(t, hoveredCycle.scope === undefined ? { kind: hoveredCycle.kind } : { kind: hoveredCycle.kind, scope: hoveredCycle.scope })
+              const label = kindLabel(t, hoveredCycle)
               return (
                 <div
                   className="dsh-usage-tooltip"
@@ -643,7 +645,7 @@ export function ActiveWindowsPanel({ windows, now = Date.now(), initialKind = 'a
 
           {/* Click-to-Pin Inline Cycle Inspector Strip */}
           {selectedCycle !== undefined ? (() => {
-            const label = kindLabel(t, selectedCycle.scope === undefined ? { kind: selectedCycle.kind } : { kind: selectedCycle.kind, scope: selectedCycle.scope })
+            const label = kindLabel(t, selectedCycle)
             const accountText = selectedCycle.loggedIn
               ? selectedCycle.accountLabel ?? selectedCycle.account
               : t('usageAccountLoggedOut', { account: selectedCycle.accountLabel ?? selectedCycle.account })

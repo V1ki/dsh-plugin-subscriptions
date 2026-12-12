@@ -38,7 +38,7 @@ try {
     await page.waitForFunction(({ reads, provider }) => Number(document.documentElement.dataset.modelReads) > reads && document.documentElement.dataset.lastRead === provider, { reads, provider })
   }
   for (const [name, provider, expected] of [
-    ['codex', 'codex', 'Codex'], ['grok', 'grok', 'Grok'], ['antigravity', 'antigravity', 'Antigravity'],
+    ['codex', 'codex', 'Codex'], ['grok', 'grok', 'Grok'],
   ]) {
     await choose(name, provider)
     await badge.waitFor()
@@ -72,64 +72,12 @@ try {
   await page.keyboard.press('Escape')
   await page.getByRole('button', { name: 'Reset Grok', exact: true }).click()
   assert.match(await badge.innerText(), /^Grok /)
-  await choose('antigravity', 'antigravity')
-  console.log('40%: single-provider selection and non-subscription hiding verified')
+  await choose('ultra', 'google-ai-ultra')
+  await badge.waitFor({ state: 'detached' })
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.googleUsageRequested), undefined)
+  await choose('grok', 'grok')
   await badge.click()
   await panel.waitFor()
-  const anti = panel.locator('section').filter({ hasText: 'Antigravity' })
-  // The dialog follows the subscription the badge shows: first, with its model previewed.
-  assert.match(await panel.locator('section').first().innerText(), /^Antigravity/)
-  assert.equal(await anti.getByText('current', { exact: true }).count(), 1)
-  assert.equal(await anti.locator('dt:visible').count(), 1)
-  assert.match(await anti.locator('dt:visible').innerText(), /gemini-model-29/)
-  await anti.locator('summary').click()
-  assert.equal(await anti.locator('dt:visible').count(), 30)
-  await page.keyboard.press('Escape')
-  await panel.waitFor({ state: 'detached' })
-  await badge.click()
-  await panel.waitFor()
-  assert.equal(await anti.locator('dt:visible').count(), 1)
-  assert.match(await anti.locator('dt:visible').innerText(), /gemini-model-29/)
-  // Opening the dialog rereads visibility; both accounts and disclosure counts
-  // must use filtered windows, even when quota requests fall back to cached data.
-  const reopenAfter = async name => {
-    await page.keyboard.press('Escape')
-    await panel.waitFor({ state: 'detached' })
-    await page.getByRole('button', { name, exact: true }).click()
-    await badge.click()
-    await panel.waitFor()
-  }
-  const waitGoogleRows = async count => {
-    await page.waitForFunction(count => {
-      const section = [...document.querySelectorAll('[role="dialog"] section')].find(node => node.textContent.startsWith('Antigravity'))
-      return section?.querySelectorAll('dt').length === count
-    }, count)
-  }
-  await reopenAfter('Select Google models')
-  await waitGoogleRows(4)
-  assert.equal(await anti.locator('dt:visible').count(), 2, 'each account previews only the selected current model')
-  assert.equal(await anti.locator('summary').count(), 2)
-  for (const summary of await anti.locator('summary').all()) await summary.click()
-  assert.equal(await anti.locator('dt:visible').count(), 4)
-  assert.ok((await anti.locator('dt').allTextContents()).every(text => /gemini-model-(29|2)(?: ·|$)/.test(text)))
-  assert.equal(await panel.locator('section').filter({ hasText: 'Codex' }).locator('dt').count(), 1)
-  await reopenAfter('Hide current Google model')
-  await waitGoogleRows(2)
-  assert.equal(await anti.locator('dt:visible').count(), 0, 'hidden current model must not bypass the filter')
-  assert.match(await badge.innerText(), /2 signed-in accounts/)
-  await reopenAfter('Clear Google models')
-  await waitGoogleRows(0)
-  assert.equal(await anti.getByText('No quota windows match the selected models.', { exact: true }).count(), 2)
-  assert.equal(await anti.locator('summary').count(), 0)
-  await page.keyboard.press('Escape')
-  await page.getByRole('button', { name: 'Fail Google usage', exact: true }).click()
-  await page.getByRole('button', { name: 'Show all Google models', exact: true }).click()
-  await badge.click()
-  await waitGoogleRows(60)
-  assert.match(await badge.innerText(), /2 signed-in accounts/)
-  assert.match(await anti.innerText(), /29% used/, 'raw cached quotas survive hiding and can be restored after a failed fetch')
-  assert.match(await anti.innerText(), /Last known usage; refresh unavailable/)
-  console.log('Google visibility: previews, expanded counts, multiple accounts, empty selection and raw-cache recovery verified')
   // Change the preference from a second tab while the quota dialog is open.
   const other = await context.newPage()
   await other.goto('http://subscription-usage.test/')
@@ -149,7 +97,7 @@ try {
   await badge.waitFor()
   assert.equal(await page.getByRole('dialog').count(), 0, 'unhiding does not reopen the previous dialog')
   await page.waitForFunction(() => localStorage.getItem('dsh.subscriptions.usageBadgeMode') === 'recent')
-  console.log('70%: compact Antigravity, cross-tab hiding and persisted preference verified')
+  console.log('70%: Google AI Ultra usage exclusion, cross-tab hiding and persisted preference verified')
   await page.evaluate(() => {
     window.savedSetItem = Storage.prototype.setItem
     Storage.prototype.setItem = function (key, value) {

@@ -14,6 +14,7 @@ import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { PROVIDER_IDS, type ProviderId } from './store.js'
 import type { ProviderUsage } from '../providers/common.js'
+import type { GoogleAiUltraCredentials } from '../providers/google-ai-ultra-oauth.js'
 import type { ProxyConfigView, ProxyDraft, ProxyInput, ProxyTestResult } from '../http.js'
 import type { CliVersion } from '../providers/npm-cli-version.js'
 import type { TrackedProvider } from '../usage/constants.js'
@@ -48,8 +49,8 @@ export const SUBSCRIPTIONS_AUTH_PREFIX = 'subscriptions-auth.'
  * Kept in one place so the route table and the switch cannot drift apart.
  */
 export const SUBSCRIPTIONS_AUTH_ENDPOINTS = [
-  'providerSettings', 'setProviderSettings', 'setProviderEnabled',
-  'status', 'login', 'manual', 'cancel', 'logout', 'setDefault', 'usage',
+  'providerSettings', 'setProviderSettings', 'setGoogleOAuth',
+  'status', 'login', 'saveKey', 'manual', 'cancel', 'logout', 'setDefault', 'usage',
   'image', 'video', 'prepareReset', 'consumeReset',
   'speed', 'setSpeed',
   'proxyGet', 'proxySet', 'proxyTest',
@@ -106,6 +107,8 @@ export interface AccountStatus {
   plan?: string
   /** Whether direct (non-pool) routes serve this account. */
   isDefault: boolean
+  /** Qwen only: whether a live console session for quota reads is linked. */
+  quotaLinked?: boolean
 }
 
 /** Login state of one provider, as rendered by the Settings page. */
@@ -113,14 +116,20 @@ export interface ProviderStatus {
   /** Saved picker visibility, attached by the status RPC from local preferences. */
   visibleModels?: string[]
   displayName?: string
-  /** False when the provider is disabled by default and requires manual opt-in. */
-  enabled?: boolean
+  /** Saved Settings override fields. The secret itself is write-only. */
+  oauthClientId?: string
+  oauthClientSecretSet?: boolean
+  oauthConfigured?: boolean
+  oauthSource?: GoogleAiUltraCredentials['source']
+  oauthError?: string
   /** Whether a login attempt is currently waiting for its code. */
   busy: boolean
   /** Logged-in accounts, default first. */
   accounts: AccountStatus[]
   /** The last login error, shown until the next success. */
   detail?: string
+  /** Qwen only: whether a console session for quota reads is linked. */
+  quotaLinked?: boolean
   /** The CLI version this route presents (Codex, Claude), and where it came from. */
   clientVersion?: CliVersion
 }
@@ -168,15 +177,15 @@ export interface ProviderAccountCatalog {
 }
 
 /** Provider and account preference operations behind providerSettings/setProviderSettings. */
+export type GoogleOAuthView = Pick<ProviderStatus, 'oauthClientId' | 'oauthClientSecretSet' | 'oauthConfigured' | 'oauthSource' | 'oauthError'>
+
 export interface ProviderSettingsController {
   /** Local preferences only: status must not fetch a model catalog. */
   displayName?(provider: ProviderId): string | undefined
   /** Local picker selection, without triggering model discovery. */
   visibleModels?(provider: ProviderId): string[] | undefined
-  /** Local opt-in gate (Antigravity defaults to false). */
-  enabled?(provider: ProviderId): boolean
-  /** Persist only the opt-in gate without overwriting other provider settings. */
-  setEnabled?(provider: ProviderId, enabled: boolean): Promise<void>
+  googleOAuth?(): GoogleOAuthView
+  setGoogleOAuth?(input: { clientId?: string; clientSecret?: string; clear?: boolean }): Promise<void>
   get(provider: ProviderId, force: boolean): Promise<unknown>
   set(provider: ProviderId, settings: unknown): Promise<void>
 }
@@ -204,7 +213,13 @@ export interface AuthController {
    *   (copilot) also return the `userCode` the user types at that URL.
    * @throws when an attempt is already running for this provider.
    */
-  login(provider: ProviderId, method?: LoginMethod): Promise<{ authorizeUrl: string; userCode?: string }>
+  login(provider: ProviderId, method?: LoginMethod, account?: string): Promise<{ authorizeUrl: string; userCode?: string }>
+  /**
+   * Store one provider API key (Qwen 千问AI平台 has no OAuth). Other providers
+   * reject the call: their credentials come from the browser flow.
+   * @throws when the provider or key is not accepted.
+   */
+  saveKey(provider: ProviderId, key: string): Promise<void>
   /**
    * Feed a pasted callback URL or bare code into the pending attempt.
    * @throws when no attempt is pending or the input is unusable.
@@ -213,7 +228,7 @@ export interface AuthController {
   /** Abort the pending attempt; a no-op when none is pending. */
   cancel(provider: ProviderId): Promise<void>
   /** Delete one account's stored session. */
-  logout(provider: ProviderId, account: string): Promise<void>
+  logout(provider: ProviderId, account: string, revoke?: boolean): Promise<void | string>
   /** Pin the account direct (non-pool) routes serve. */
   setDefault(provider: ProviderId, account: string): Promise<void>
   /**
@@ -361,30 +376,33 @@ function readProvider(payload: unknown): ProviderId {
   return provider as ProviderId
 }
 
-/** A subscription provider with usage statistics; Copilot is a provider without them. */
+/** A subscription provider with usage statistics. */
 function readUsageProvider(payload: unknown): TrackedProvider {
   const provider = readProvider(payload)
   if (!isTrackedProvider(provider)) throw new Unsupported(`usage statistics are not supported for ${provider}`)
   return provider
 }
 
-/** Validate the `accountUsage` payload's shape; the kind and scope are checked against the account's report later. */
+/** Validate the `accountUsage` payload before checking it against the account's windows. */
 function readAccountUsage(payload: unknown): AccountUsagePayload {
   const provider = readUsageProvider(payload)
   const record = payload as Record<string, unknown>
-  const { account, kind, scope, at } = record
+  const { account, kind, scope, label, at } = record
   if (account !== undefined && (typeof account !== 'string' || account.length === 0)) throw new BadRequest('payload.account must be a non-empty string when present')
   if (kind !== undefined && (typeof kind !== 'string' || !USAGE_QUERY_KINDS.includes(kind))) {
     throw new BadRequest(`payload.kind must be one of ${USAGE_QUERY_KINDS.join(', ')} when present`)
   }
   if (scope !== undefined && (typeof scope !== 'string' || scope.length === 0)) throw new BadRequest('payload.scope must be a non-empty string when present')
   if (scope !== undefined && kind === undefined) throw new BadRequest('payload.scope needs payload.kind')
+  if (label !== undefined && (typeof label !== 'string' || label.length === 0)) throw new BadRequest('payload.label must be a non-empty string when present')
+  if (label !== undefined && kind === undefined) throw new BadRequest('payload.label needs payload.kind')
   if (at !== undefined && (typeof at !== 'number' || !Number.isFinite(at))) throw new BadRequest('payload.at must be a finite number when present')
   return {
     provider,
     ...account === undefined ? {} : { account: account as string },
     ...kind === undefined ? {} : { kind: kind as NonNullable<AccountUsagePayload['kind']> },
     ...scope === undefined ? {} : { scope: scope as string },
+    ...label === undefined ? {} : { label: label as string },
     ...at === undefined ? {} : { at: at as number },
   }
 }
@@ -420,6 +438,15 @@ function readClearUsage(payload: unknown): TrackedProvider | 'all' {
   const provider = record.provider === 'all' ? 'all' : readUsageProvider(payload)
   if (record.confirm !== true) throw new BadRequest('payload.confirm must be true')
   return provider
+}
+
+function readOptionalString(payload: unknown, field: string): string | undefined {
+  const value = (payload as Record<string, unknown>)[field]
+  if (value === undefined) return undefined
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new BadRequest(`payload.${field} must be a non-empty string when present`)
+  }
+  return value
 }
 
 function readString(payload: unknown, field: string): string {
@@ -644,13 +671,21 @@ async function dispatch(
       await providerSettings.set(provider, (payload as Record<string, unknown>).settings)
       return ok({ ok: true })
     }
-    case 'setProviderEnabled': {
-      if (!providerSettings?.setEnabled) throw new BadRequest('provider settings are unavailable')
-      const provider = readProvider(payload)
-      const enabled = (payload as Record<string, unknown>).enabled
-      if (typeof enabled !== 'boolean') throw new BadRequest('payload.enabled must be a boolean')
-      await providerSettings.setEnabled(provider, enabled)
-      return ok({ ok: true })
+    case 'setGoogleOAuth': {
+      if (!providerSettings?.setGoogleOAuth) throw new BadRequest('Google AI Ultra OAuth settings are unavailable')
+      if (readProvider(payload) !== 'google-ai-ultra') throw new BadRequest('Google AI Ultra OAuth settings require provider google-ai-ultra')
+      const { clientId, clientSecret, clear } = payload as Record<string, unknown>
+      if ((clear !== undefined && typeof clear !== 'boolean')
+        || (clientId !== undefined && typeof clientId !== 'string')
+        || (clientSecret !== undefined && typeof clientSecret !== 'string')) {
+        throw new BadRequest('Invalid Google AI Ultra OAuth settings')
+      }
+      await providerSettings.setGoogleOAuth({
+        ...(typeof clientId === 'string' ? { clientId } : {}),
+        ...(typeof clientSecret === 'string' ? { clientSecret } : {}),
+        ...(clear === true ? { clear } : {}),
+      })
+      return ok(providerSettings.googleOAuth?.() ?? {})
     }
     case 'status': {
       // One provider's failure (a corrupt store entry, a broken flow) must not
@@ -666,15 +701,19 @@ async function dispatch(
       return ok({ providers: Object.fromEntries(entries.map(([provider, status]) => {
         const displayName = providerSettings?.displayName?.(provider)
         const visibleModels = providerSettings?.visibleModels?.(provider)
-        const enabled = providerSettings?.enabled?.(provider)
         return [provider, { ...status, ...(displayName ? { displayName } : {}),
           ...(visibleModels === undefined ? {} : { visibleModels }),
-          ...(enabled === false ? { enabled: false } : {}) }]
+          ...(provider === 'google-ai-ultra' ? providerSettings?.googleOAuth?.() : {}) }]
       })) })
     }
     case 'login': {
       const provider = readProvider(payload)
-      return ok(await controller.login(provider, readLoginMethod(payload, provider)))
+      return ok(await controller.login(provider, readLoginMethod(payload, provider), readOptionalString(payload, 'account')))
+    }
+    case 'saveKey': {
+      const provider = readProvider(payload)
+      await controller.saveKey(provider, readString(payload, 'key'))
+      return ok({ ok: true })
     }
     case 'manual': {
       const provider = readProvider(payload)
@@ -686,8 +725,10 @@ async function dispatch(
       return ok({ ok: true })
     case 'logout': {
       const provider = readProvider(payload)
-      await controller.logout(provider, readString(payload, 'account'))
-      return ok({ ok: true })
+      const revoke = (payload as Record<string, unknown>).revoke
+      if (revoke !== undefined && typeof revoke !== 'boolean') throw new BadRequest('payload.revoke must be a boolean')
+      const warning = await controller.logout(provider, readString(payload, 'account'), provider === 'google-ai-ultra' && revoke === true)
+      return ok({ ok: true, ...(warning ? { warning } : {}) })
     }
     case 'setDefault': {
       const provider = readProvider(payload)

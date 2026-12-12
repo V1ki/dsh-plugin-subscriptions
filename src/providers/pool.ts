@@ -28,6 +28,7 @@ import { poolKey } from './pool-family.js'
 import { accountKey, classifyPoolFailure, memberKey, PoolHealthRegistry } from './pool-health.js'
 import type { MemberQuota, PoolUsageTracker } from './pool-usage.js'
 import { llmErrorFromFailure, withAbortSignal } from './common.js'
+import { allowanceDecision, GOOGLE_ALLOWANCE_LIMIT_CODE } from './google-ai-ultra-errors.js'
 import { streamAccountWithReplay, type RequestEndObserver } from './replay.js'
 
 /** Member-selection strategy: plain priority failover or quota-aware scheduling. */
@@ -438,17 +439,28 @@ export class PoolAdapter extends LlmAdapter {
    */
   private exhausted(model: string, pool: ConcretePoolMember[], last?: MemberFailure, tried = 0, retryNow = false): LlmError {
     const keys = new Set<string>()
+    const accounts = new Set<string>()
     for (const member of pool) {
+      const account = accountKey(member.provider, member.account)
+      accounts.add(account)
       keys.add(memberKey(member.provider, member.account, member.model))
-      keys.add(accountKey(member.provider, member.account))
+      keys.add(account)
     }
     const now = Date.now()
-    const cooling = retryNow ? undefined : this.options.health.earliestRecoveryRecord(keys, now)
+    const health = this.options.health
+    const allAtAllowanceLimit = !retryNow && accounts.size > 0
+      && [...accounts].every(key => health.coolingRecord(key, now)?.reason === GOOGLE_ALLOWANCE_LIMIT_CODE)
+    const cooling = retryNow ? undefined : health.earliestRecoveryRecord(allAtAllowanceLimit ? accounts : keys, now)
     const retryAfterMs = cooling === undefined ? undefined : Math.max(cooling.unavailableUntil - now, 1)
     const recovers = retryAfterMs === undefined ? '' : ` recovers in ${formatDuration(retryAfterMs)}`
+    const allowance = allAtAllowanceLimit && retryAfterMs !== undefined
+      ? allowanceDecision(retryAfterMs / 1000) : undefined
     let message: string
     let code: string
-    if (last !== undefined) {
+    if (allowance !== undefined) {
+      code = allowance.code
+      message = `pool "${model}" exhausted. ${allowance.message}`
+    } else if (last !== undefined) {
       const { member, error } = last
       code = error instanceof LlmError ? error.code : 'TRANSPORT'
       message = `pool "${model}" exhausted: ${tried} of ${pool.length} member(s) failed;`
@@ -463,10 +475,11 @@ export class PoolAdapter extends LlmAdapter {
       message = `pool "${model}" exhausted: no usable member`
     }
     const failure = last?.error instanceof LlmError ? last.error.failure : undefined
+    const status = failure?.status ?? allowance?.status
     this.options.onWarn(message)
     return llmErrorFromFailure({ message, code,
       ...retryAfterMs === undefined ? {} : { providerRetryAfterMs: retryAfterMs },
-      ...failure?.status === undefined ? {} : { status: failure.status },
+      ...status === undefined ? {} : { status },
       ...failure?.requestId === undefined ? {} : { requestId: failure.requestId },
     }, last === undefined ? undefined : { cause: last.error })
   }

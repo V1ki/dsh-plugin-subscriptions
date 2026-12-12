@@ -145,6 +145,7 @@ export function sanitizeEntry(provider: TrackedProvider, value: unknown): Window
   const optional: [string, (field: unknown) => boolean][] = [
     ['window0', field => oneOf(field, WINDOW0_REASONS)],
     ['scope', field => typeof field === 'string'],
+    ['label', field => typeof field === 'string'],
     ['startsAt', isInstant],
     ['resetsAt', isInstant],
     ['resetRange', isResetRange],
@@ -179,6 +180,7 @@ function sanitizeSeries(provider: TrackedProvider, value: unknown): SeriesState 
   }
   const optional: [string, (field: unknown) => boolean][] = [
     ['scope', field => typeof field === 'string'],
+    ['label', field => typeof field === 'string'],
     ['lengthMs', field => isInstant(field) && field > 0],
     ['lastReset', isInstant],
     ['pendingR1', isInstant],
@@ -263,7 +265,9 @@ export function parseMeta(value: unknown): UsageMeta | undefined {
   if (!isObject(value) || value.v !== 1 || !isInstant(value.trackingStartedAt) || !isObject(value.clearedAt)) return undefined
   const clearedAt: Partial<Record<TrackedProvider, number>> = {}
   for (const [provider, at] of Object.entries(value.clearedAt)) {
-    if (!isTrackedProvider(provider) || !isInstant(at)) return undefined
+    if (!isInstant(at)) return undefined
+    if (provider === 'antigravity') continue
+    if (!isTrackedProvider(provider)) return undefined
     clearedAt[provider] = at
   }
   return { v: 1, trackingStartedAt: value.trackingStartedAt, clearedAt }

@@ -142,37 +142,44 @@ Per-provider authentication, upstream endpoints, wire quirks, and advanced optio
 
 ---
 
-## Google Antigravity
+## Google AI Ultra
 
-### Disabled by default (opt-in risk notice)
+Sign in with an eligible plan under **Settings → Subscriptions → Google AI Ultra**. The built-in Desktop OAuth client works without configuration. Requests are subject to the Gemini API Unpaid Services Terms, which require API users to be at least 18. [Google AI Ultra plans](https://ai.dev/ultra) · [Gemini API Unpaid Services Terms](https://ai.google.dev/gemini-api/terms#unpaid-services)
 
-- **Opt-in gate**: Google Antigravity is **disabled by default** (`ProviderSettingsStore.providerEnabled('antigravity')` returns `false` until enabled in **Settings → Subscriptions → Google Antigravity → Enable manually** with explicit risk confirmation).
-- **Why**: Direct access to upstream private endpoints carries a high risk of account suspension (ToS), and upstream currently rejects native DSH chat requests with HTTP 429. Because this plugin does not ship client-identity workarounds, manually enabling Antigravity is currently limited to inspecting account usage rather than running chat models. While disabled, saved local accounts are preserved untouched while routes, logins, background catalog refreshes, and usage calls are blocked.
+To use a custom client, supply the ID and secret in the same layer. The plugin checks the Settings override first, then plugin config (`config.googleAiUltra`), then `GOOGLE_AI_ULTRA_CLIENT_ID` and `GOOGLE_AI_ULTRA_CLIENT_SECRET`, and finally the built-in client. Clearing the Settings override restores this fallback. [Configuration and storage](./configuration-and-storage.md#googleaiultra-options)
 
-### OAuth client precedence and endpoint fallback
+- **Sign-in and refresh** use PKCE, an OIDC nonce, and a per-account ES256 DPoP key. The callback listens on an ephemeral `127.0.0.1` port at `/oauth2callback` for up to ten minutes. Paste the full callback URL if completing sign-in manually. Access tokens refresh five minutes early. The Google grant defaults to a seven-day sign-in window.
+- **Inference** uses `POST /v1beta/interactions:createPerUserQuota`. Each request sends typed conversation steps with `store: false`. User and tool-result images, function tools, and thought signatures from the same account and model are supported. Output is capped at 65,536 tokens per request.
+- **Allowance** is shared across all models on one account. The plugin cannot poll that allowance. A reset delay of five minutes or more pauses requests for the account across all models. A pool can switch to another account.
 
-- **OAuth client resolution (`resolveAntigravityOAuthConfig`)**:
-  1. Plugin YAML config: `antigravity.clientId` (+ optional `antigravity.clientSecret`).
-  2. Environment variables: `ANTIGRAVITY_CLIENT_ID` (+ optional `ANTIGRAVITY_CLIENT_SECRET`).
-  3. Bundled public Antigravity desktop OAuth client (`src/providers/antigravity-oauth-client.ts`).
-  - Specifying a secret without its matching client ID throws an error so a custom PKCE-only client never inherits another client's secret.
-  - Loopback PKCE listens on `localhost:51121/oauth-callback` (falling back to an ephemeral port) with a 5-minute timeout.
-- **Daily → production fallback**: `v1internal` requests target `https://daily-cloudcode-pa.googleapis.com` first and fall back to `https://cloudcode-pa.googleapis.com` on transport failures or HTTP `404`/`502`/`503`/`504`. Setting `antigravity.baseURL` (must be an `https://` origin with no path, query, fragment, or credentials) pins that single origin without fallback; `onboardUser` also never repeats across endpoints.
-- **Project discovery & onboarding**: Login calls `loadCodeAssist` to read `cloudaicompanionProject`. If none exists and `antigravity.onboard !== false`, it polls `onboardUser` up to 10 times (1 s apart).
+| Model | Reasoning levels | Default |
+| --- | --- | --- |
+| Gemini 4 Hydrogen | low, medium, high, xhigh | high |
+| Gemini 4 Neon | low, medium, high, xhigh | high |
+| Gemini 4 Carbon | low, medium, high | medium |
+| Gemini 3.5 Flash-Lite | minimal, low, medium, high | low |
+| Gemini Flash-Lite (Latest) | minimal, low, medium, high | low |
 
-### Model grouping (`agentModelSorts` vs `tieredModelIds`) and quota
+The built-in catalog is fixed. Override it with `models.google-ai-ultra`.
 
-- **Catalog visibility & grouping**:
-  - `fetchAvailableModels` treats `agentModelSorts` — not `tieredModelIds`, which contains category-only routes such as `pro` and `flashLite` — as the native picker inventory, while excluding `tabModelIds`, `imageGenerationModelIds`, internal/disabled/non-selectable entries, and non-chat IDs.
-  - `groupAntigravityModels` merges `-low`, `-medium`, `-high`, and `-xhigh` variants into a single model family with a reasoning-effort picker (defaulting to `high` when present, never inventing missing tiers, taking the minimum `contextWindow`/`maxOutputTokens` across variants). Legacy concrete IDs remain directly callable.
-- **Usage & quota (`retrieveUserQuotaSummary` + `loadCodeAssist`)**:
-  - `fetchAntigravityUsage` fetches shared quota windows from `retrieveUserQuotaSummary` and plan/credit info from `loadCodeAssist` in parallel.
-  - When shared quota groups do not cover every selectable model (for example, model-specific lanes), it supplements from `fetchAvailableModels`'s per-model `quotaInfo`/`weeklyQuotaInfo`. Auth, `ACCOUNT_SUSPENDED`, and `RATE_LIMIT` errors propagate immediately without extra supplemental calls.
+---
 
-### Tool-schema translation and output images
+## Kimi Code
 
-- **Tool-schema translation (`src/translate/antigravity-schema.ts`, `src/translate/antigravity.ts`)**:
-  - Resolves local `#/...` JSON Schema `$ref` pointers (rejecting cycles and remote references) and strips `$schema`, `$id`, `$defs`, and `definitions`.
-  - Gemini routes receive `parametersJsonSchema`; Claude and GPT-OSS routes behind Antigravity (`^(claude-|gpt-oss-)`) receive legacy `parameters` reduced to `{type, description, properties, required, items, enum}` by merging `allOf`, widening `anyOf`/`oneOf` unions without narrowing valid calls, and stripping nullable array types.
-  - Non-object JSON tool results (arrays or primitives) are wrapped in `{ output: ... }` because Antigravity's `FunctionResponse.response` maps to a protobuf `Struct`.
-- **Output images**: Antigravity `inlineData` image responses are stored as durable DSH image attachments across both SSE and JSON transports; see [Antigravity output images](antigravity-output-images.md).
+- **Connect**: In **Settings → Subscriptions → Kimi Code**, confirm the device code in the browser. The plugin uses the Kimi Code CLI's OAuth device flow on `auth.kimi.com` and persists each rotated refresh token.
+- **Inference and catalog**: Requests use `https://api.kimi.com/coding/v1/chat/completions`. The account's catalog comes from `GET /coding/v1/models` on the same host, with a built-in fallback. The adapter replays `reasoning_content` on tool-call turns and exposes the model's supported effort levels, such as `low`, `high`, and `max`.
+- **Usage**: The same OAuth token reads `GET /coding/v1/usages`. See [live quota sources](./usage-tracking.md#live-quota-for-kimi-glm-and-qwen).
+
+## GLM Coding Plan
+
+- **Connect**: ZCode browser authorization obtains or reuses the account's `zcode-api-key`. Set [`glm.station`](./configuration-and-storage.md#top-level-options) to `bigmodel` (China, default) or `zai` (international) before signing in. Each saved account keeps its own station for inference, discovery, and quota.
+- **Inference and catalog**: Chat Completions uses `https://open.bigmodel.cn/api/coding/paas/v4` or `https://api.z.ai/api/coding/paas/v4` as its base URL. The plugin reads the account's GLM-5 catalog from the corresponding station root's `/api/paas/v4/models` endpoint and falls back to built-in entries when discovery fails. Compatible models send `thinking: { type: "enabled" }` with `low`, `high`, or `max` effort.
+- **Usage**: Settings shows quota windows and available reset cards when reported by the station. See [live quota sources](./usage-tracking.md#live-quota-for-kimi-glm-and-qwen).
+
+Kimi and GLM depend on their CLIs' authorization flows. Provider changes may affect sign-in. For GLM, verify on the account's billing page that the generated key uses the intended Coding Plan entitlement.
+
+## Qwen 千问AI平台
+
+- **Connect**: Save a [千问AI平台 API key](https://platform.qianwenai.com/home/api-keys) in the Qwen card. Each key has its own account entry. The prefix selects the inference base URL. `sk-sp-` uses the [Token Plan endpoint](https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1), and `sk-ws-` or `sk-` uses the [pay-as-you-go endpoint](https://maas.qianwenaiapi.com/compatible-mode/v1). Use a key issued by 千问AI平台 for this route.
+- **Catalog and quota**: The route starts with the built-in catalog. Select **Log in for quota** on the account's row to link its console session by device code. A valid console session enables account catalog discovery and [quota or balance reads](./usage-tracking.md#live-quota-for-kimi-glm-and-qwen). If authorization expires, sign in again from the same row. The inference key continues to serve model requests.
+- **Models**: Set `models.qwen` to override discovery. Models that advertise effort levels, such as Qwen3.8, expose the supported levels in the picker (for example `low`, `medium`, and `xhigh`).

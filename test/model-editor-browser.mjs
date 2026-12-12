@@ -1,20 +1,19 @@
 // PLAYWRIGHT_PATH=/path/to/playwright node test/model-editor-browser.mjs
 import assert from 'node:assert/strict'
-import { readdir, readFile } from 'node:fs/promises'
+import { readdir } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 const dependencies = await readdir('node_modules/.pnpm')
 const packagePath = name => resolve('node_modules/.pnpm', dependencies.find(entry => entry.startsWith(`${name}@`)), 'node_modules', name)
 const { build } = await import(pathToFileURL(`${packagePath('rolldown')}/dist/index.mjs`))
 const { chromium } = await import(pathToFileURL(`${process.env.PLAYWRIGHT_PATH}/index.mjs`))
-const bundle = await build({ input: 'test/model-editor-browser.fixture.tsx', plugins: [{ name: 'test-css', load(id) { return id.endsWith('Tooltip.module.css') ? 'export default { bubble: "bubble", label: "label" }' : id.endsWith('.css') ? 'export default {}' : null } }], resolve: { alias: { 'react-dom/client': `${packagePath('react-dom')}/client.js` } }, transform: { define: { 'process.env.NODE_ENV': '"production"' } }, output: { format: 'iife' }, write: false })
+const bundle = await build({ input: 'test/model-editor-browser.fixture.tsx', plugins: [{ name: 'test-css', load(id) { return id.endsWith('Tooltip.module.css') ? 'export default { bubble: "bubble", label: "label" }' : id.endsWith('.css') ? 'export default {}' : null } }], resolve: { alias: { 'react-dom/client': `${packagePath('react-dom')}/client.js` } }, transform: { define: { 'process.env.NODE_ENV': '"production"', 'import.meta.env': '{}' } }, output: { format: 'iife' }, write: false })
 const browser = await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE } : {}) })
 try {
   const page = await browser.newPage()
   const errors = []
   page.on('pageerror', error => errors.push(error.message))
   await page.setContent('<div id="root"></div>')
-  await page.addStyleTag({ content: await readFile('node_modules/@deepseek-ai/dsh-client-ui-primitives/lib/Tooltip.module.css', 'utf8') })
   await page.addScriptTag({ content: bundle.output.find(file => file.type === 'chunk').code })
   const heading = page.getByRole('heading', { name: 'Edit model list' })
   const refresh = page.getByRole('button', { name: 'Refresh', exact: true })

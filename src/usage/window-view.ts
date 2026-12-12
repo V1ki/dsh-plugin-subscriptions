@@ -18,6 +18,7 @@ export type ViewKind = Exclude<WindowKind, 'unclassified'> | 'pending'
 export interface KindOption {
   kind: ViewKind
   scope?: string
+  label?: string
 }
 
 /** Marker ids, in display order. There is no "estimated" marker and no rolling period. */
@@ -35,9 +36,7 @@ export const VIEW_MARKERS = [
 ] as const
 export type ViewMarker = typeof VIEW_MARKERS[number]
 
-export interface ViewWindow {
-  kind: ViewKind
-  scope?: string
+export interface ViewWindow extends KindOption {
   window0: boolean
   /** Absent on Window 0. */
   startsAt?: number
@@ -75,9 +74,7 @@ export interface ViewInput {
   preTracking: PreTrackingStatus
 }
 
-export interface ViewQuery {
-  kind?: ViewKind
-  scope?: string
+export interface ViewQuery extends Partial<KindOption> {
   /** "The window containing this instant". Omitted: the current window. */
   at?: number
 }
@@ -121,12 +118,12 @@ interface Group {
   status: WindowUsageEntry['status']
 }
 
-function optionKey(option: KindOption): string {
-  return `${option.kind}\u0000${option.scope ?? ''}`
+export function windowOptionKey({ kind, scope, label }: KindOption): string {
+  return `${kind}\u0000${scope ?? ''}${label === undefined ? '' : `\u0000${label}`}`
 }
 
 function sameOption(entry: WindowUsageEntry | ObservedWindow, option: KindOption): boolean {
-  return entry.kind === option.kind && entry.scope === option.scope
+  return entry.kind === option.kind && entry.scope === option.scope && entry.label === option.label
 }
 
 function isWindow0(entry: WindowUsageEntry): boolean {
@@ -151,15 +148,16 @@ function visibleEntries(input: ViewInput): WindowUsageEntry[] {
 
 function kindOptions(entries: readonly WindowUsageEntry[], observed: readonly ObservedWindow[]): KindOption[] {
   const options = new Map<string, KindOption>()
-  for (const { kind, scope } of [...entries, ...observed]) {
+  for (const { kind, scope, label } of [...entries, ...observed]) {
     if (kind === 'unclassified') continue
-    const option: KindOption = scope === undefined ? { kind } : { kind, scope }
-    options.set(optionKey(option), option)
+    const option: KindOption = { kind, ...scope === undefined ? {} : { scope }, ...label === undefined ? {} : { label } }
+    options.set(windowOptionKey(option), option)
   }
   return [...options.values()].sort((a, b) =>
     VIEW_KINDS.indexOf(a.kind) - VIEW_KINDS.indexOf(b.kind)
     || Number(a.scope !== undefined) - Number(b.scope !== undefined)
-    || (a.scope ?? '').localeCompare(b.scope ?? ''))
+    || (a.scope ?? '').localeCompare(b.scope ?? '')
+    || (a.label ?? '').localeCompare(b.label ?? ''))
 }
 
 function groupOf(entry: WindowUsageEntry): Group {
@@ -383,18 +381,19 @@ function emptyState(input: ViewInput): UsageView['empty'] {
 export function buildUsageView(input: ViewInput, query: ViewQuery = {}): UsageView {
   const entries = visibleEntries(input)
   const kinds = kindOptions(entries, input.observed)
-  const byOption = new Map(kinds.map(option => [optionKey(option), windowsOf(entries, option)]))
+  const byOption = new Map(kinds.map(option => [windowOptionKey(option), windowsOf(entries, option)]))
   // The first snapshot may reclassify the formerly pending window between
   // reads. Only that transient selection can follow the new reported kind.
-  const pendingTransition = query.kind === 'pending' && query.scope === undefined
+  const pendingTransition = query.kind === 'pending' && query.scope === undefined && query.label === undefined
     && !kinds.some(option => option.kind === 'pending')
   const newlyReported = pendingTransition
     ? kinds.find(option => input.observed.some(window => sameOption(window, option)))
     : undefined
   const selected: KindOption | undefined = query.kind !== undefined && !pendingTransition
-    ? { kind: query.kind, ...query.scope === undefined ? {} : { scope: query.scope } }
-    : newlyReported ?? kinds.find(option => (byOption.get(optionKey(option))?.length ?? 0) > 0) ?? kinds[0]
-  const groups = selected === undefined ? [] : byOption.get(optionKey(selected)) ?? []
+    ? { kind: query.kind, ...query.scope === undefined ? {} : { scope: query.scope },
+      ...query.label === undefined ? {} : { label: query.label } }
+    : newlyReported ?? kinds.find(option => (byOption.get(windowOptionKey(option))?.length ?? 0) > 0) ?? kinds[0]
+  const groups = selected === undefined ? [] : byOption.get(windowOptionKey(selected)) ?? []
   const index = query.at === undefined || pendingTransition
     ? groups.length - 1 : groups.findLastIndex(group => contains(group, query.at!))
   const group = index < 0 ? undefined : groups[index]

@@ -432,7 +432,7 @@ test('usage(): a manual (forced) refresh is the "retry now" that clears the acco
   const poolUsage = new PoolUsageTracker(() => () => Promise.resolve({ supported: true, windows: [] }))
   const controller = new SubscriptionsAuthController(
     new OAuthFlowManager(), new DeviceFlowManager(), () => {}, () => undefined,
-    { codex: unreachableFetcher }, undefined, poolUsage, {}, {}, undefined,
+    { codex: unreachableFetcher }, undefined, poolUsage, undefined, {}, undefined,
     (provider, account) => { recovered.push(`${provider}/${account}`) },
   )
   await controller.usage('codex', 'a1', new AbortController().signal)

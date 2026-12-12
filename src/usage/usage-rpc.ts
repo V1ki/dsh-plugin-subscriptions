@@ -71,6 +71,7 @@ export interface AccountUsagePayload {
   account?: string
   kind?: ViewKind
   scope?: string
+  label?: string
   at?: number
 }
 
@@ -107,6 +108,9 @@ const REJECTIONS = {
   scope: (kind: string, scope: string | undefined) => scope === undefined
     ? `kind "${kind}" is reported only with a scope; name one`
     : `scope "${scope}" is not reported for kind "${kind}"`,
+  label: (kind: string, label: string | undefined) => label === undefined
+    ? `kind "${kind}" is reported only with a label; name one`
+    : `label "${label}" is not reported for kind "${kind}"`,
 } as const
 
 /** The dialog's account list: logged-in first, in the card's order, then stored-only accounts in key order. */
@@ -132,11 +136,14 @@ function checkReported(view: UsageView, payload: AccountUsagePayload): void {
   if (payload.kind === undefined) return
   // An open pending dialog can retry after the first snapshot classifies
   // its usage. The view has already selected a currently valid kind.
-  if (payload.kind === 'pending' && payload.scope === undefined
+  if (payload.kind === 'pending' && payload.scope === undefined && payload.label === undefined
       && !view.kinds.some(option => option.kind === 'pending')) return
   if (!view.kinds.some(option => option.kind === payload.kind)) throw new UsageQueryRejected(REJECTIONS.kind(payload.kind))
   if (!view.kinds.some(option => option.kind === payload.kind && option.scope === payload.scope)) {
     throw new UsageQueryRejected(REJECTIONS.scope(payload.kind, payload.scope))
+  }
+  if (!view.kinds.some(option => option.kind === payload.kind && option.scope === payload.scope && option.label === payload.label)) {
+    throw new UsageQueryRejected(REJECTIONS.label(payload.kind, payload.label))
   }
 }
 
@@ -209,6 +216,7 @@ export function createUsageHistoryController(
         }, {
           ...payload.kind === undefined ? {} : { kind: payload.kind },
           ...payload.scope === undefined ? {} : { scope: payload.scope },
+          ...payload.label === undefined ? {} : { label: payload.label },
           ...payload.at === undefined ? {} : { at: payload.at },
         })
         checkReported(view, payload)
@@ -232,6 +240,7 @@ export function createUsageHistoryController(
         account: account ?? NO_ACCOUNT,
         ...payload.kind === undefined ? {} : { kind: payload.kind },
         ...payload.scope === undefined ? {} : { scope: payload.scope },
+        ...payload.label === undefined ? {} : { label: payload.label },
         ...payload.at === undefined ? {} : { at: payload.at },
       }
       const [{ view, errors }, stored] = await Promise.all([service.read(query), service.summary(payload.provider)])

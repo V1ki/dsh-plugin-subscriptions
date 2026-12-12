@@ -316,26 +316,25 @@ try {
   await editor.getByRole('textbox', { name: 'Filter models' }).fill('absent-model')
   await editor.getByText('No model matches “absent-model”.', { exact: true }).waitFor()
   await close()
-  // Legacy Antigravity effort selections follow an actually discovered family.
+  // Google AI Ultra allowlists keep fixed model IDs.
   await page.evaluate(() => {
-    window.provider = 'antigravity'
-    window.models = [{ id: 'claude-sonnet-5-5', name: 'Sonnet' }]
+    window.provider = 'google-ai-ultra'
+    window.models = [{ id: 'gemini-4-hydrogen', name: 'Hydrogen' }]
     window.accounts = [{ key: 'primary', label: 'Primary', models: window.models }]
-    window.settings = { accounts: { primary: { poolModels: ['claude-sonnet-5-5-low', 'claude-sonnet-5-5-high'] } } }
+    window.settings = { accounts: { primary: { poolModels: ['gemini-4-hydrogen'] } } }
   })
   await open()
   const primary = page.getByRole('group', { name: 'Primary', exact: true })
   assert.match(await primary.locator('summary').textContent(), /1 selected/)
   await primary.locator('summary').click()
-  assert.equal(await primary.getByLabel('Sonnet', { exact: true }).isChecked(), true)
-  assert.equal(await primary.getByText('claude-sonnet-5-5-low', { exact: false }).count(), 0)
-  await primary.getByLabel('Sonnet', { exact: true }).uncheck()
+  assert.equal(await primary.getByLabel('Hydrogen', { exact: true }).isChecked(), true)
+  await primary.getByLabel('Hydrogen', { exact: true }).uncheck()
   await page.getByRole('button', { name: 'Save changes', exact: true }).click()
   await page.getByRole('dialog').waitFor({ state: 'detached' })
   assert.deepEqual(await page.evaluate(() => window.settings.accounts.primary.poolModels), [])
   await open()
   await primary.locator('summary').click()
-  assert.equal(await primary.getByLabel('Sonnet', { exact: true }).isChecked(), false)
+  assert.equal(await primary.getByLabel('Hydrogen', { exact: true }).isChecked(), false)
   await close()
   await page.evaluate(settings => {
     delete window.models; delete window.accounts; delete window.provider; window.settings = settings

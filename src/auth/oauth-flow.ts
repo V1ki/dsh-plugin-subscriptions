@@ -26,7 +26,7 @@ export interface AuthorizeInput {
   redirectUri: string
   state: string
   pkce: PkcePair
-  /** Random hex nonce; only providers that require one use it. */
+  /** Random nonce; only providers that require one use it. */
   nonce: string
 }
 
@@ -36,6 +36,8 @@ export interface FlowSpec {
   callbackPath: string
   listen: ListenSpec
   timeoutMs?: number
+  /** Require a pasted callback with matching state for this flow. */
+  requireCallbackState?: boolean
   /**
    * Build the provider authorize URL for one attempt.
    * @param input - redirect URI, state, PKCE pair, and nonce minted for this attempt.
@@ -54,6 +56,7 @@ export interface OAuthAttempt {
   readonly pkce: PkcePair
   /** State parameter minted for this attempt (some providers echo it at exchange). */
   readonly state: string
+  readonly nonce: string
   /**
    * Wait for the authorization code from the browser callback or `manual`.
    * @returns the authorization code; rejects on timeout, provider error, or cancel.
@@ -189,7 +192,7 @@ export class OAuthFlowManager {
       redirectUri: '',
       state: randomToken(32),
       pkce: createPkce(),
-      nonce: randomHex(8),
+      nonce: randomHex(32),
     }
     const timeoutMs = spec.timeoutMs ?? DEFAULT_FLOW_TIMEOUT_MS
 
@@ -210,14 +213,21 @@ export class OAuthFlowManager {
         response.end('not found')
         return
       }
-      const errorDescription = url.searchParams.get('error_description') ?? url.searchParams.get('error')
-      if (errorDescription !== null) {
-        response.writeHead(200, { 'content-type': 'text/html' })
-        response.end(failurePage(errorDescription))
-        settle(new Error(`authorization failed: ${errorDescription}`))
+      const matchingState = url.searchParams.get('state') === input.state
+      if (!matchingState && spec.requireCallbackState) {
+        response.writeHead(400, { 'content-type': 'text/plain' })
+        response.end('state mismatch')
         return
       }
-      if (url.searchParams.get('state') !== input.state) {
+      const errorDescription = url.searchParams.get('error_description') ?? url.searchParams.get('error')
+      if (errorDescription !== null) {
+        const detail = spec.requireCallbackState ? 'Google sign-in was denied or cancelled. Start sign-in again.' : errorDescription
+        response.writeHead(200, { 'content-type': 'text/html' })
+        response.end(failurePage(detail))
+        settle(new Error(`authorization failed: ${detail}`))
+        return
+      }
+      if (!matchingState) {
         // A stray or replayed redirect must not kill the real attempt.
         response.writeHead(400, { 'content-type': 'text/plain' })
         response.end('state mismatch')
@@ -261,6 +271,7 @@ export class OAuthFlowManager {
       redirectUri: input.redirectUri,
       pkce: input.pkce,
       state: input.state,
+      nonce: input.nonce,
       waitCode: () => codePromise,
       manual(rawInput: string) {
         if (settled) throw new Error(`the ${provider} login attempt already finished`)
@@ -269,9 +280,12 @@ export class OAuthFlowManager {
         let pastedState: string | undefined
         if (/^https?:\/\//i.test(trimmed)) {
           const url = new URL(trimmed)
+          if (spec.requireCallbackState && url.origin + url.pathname !== input.redirectUri) {
+            throw new Error('Paste the full callback URL for this sign-in attempt')
+          }
           code = url.searchParams.get('code') ?? undefined
           pastedState = url.searchParams.get('state') ?? undefined
-        } else if (trimmed.includes('code=')) {
+        } else if (!spec.requireCallbackState && trimmed.includes('code=')) {
           const params = new URLSearchParams(trimmed)
           code = params.get('code') ?? undefined
           pastedState = params.get('state') ?? undefined
@@ -281,7 +295,7 @@ export class OAuthFlowManager {
         if (code === undefined || code.length === 0) {
           throw new Error('no authorization code found in the pasted input')
         }
-        if (pastedState !== undefined && pastedState !== input.state) {
+        if ((spec.requireCallbackState || pastedState !== undefined) && pastedState !== input.state) {
           throw new Error('state mismatch: the pasted URL belongs to a different login attempt')
         }
         settle(undefined, code)

@@ -1,3 +1,5 @@
+import { LlmError } from '@deepseek-ai/dsh-llm'
+import { isEcPrivateJwk, type EcPrivateJwk } from '../providers/google-ai-ultra-dpop.js'
 /**
  * On-disk OAuth session store at `~/.dsh/plugins/subscriptions/auth.json`.
  *
@@ -21,10 +23,12 @@ import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { parseJsonText } from '../json-text.js'
 
 /** Provider routes this plugin can serve. */
-export type ProviderId = 'codex' | 'claude' | 'grok' | 'copilot' | 'antigravity'
+export type ProviderId = 'codex' | 'claude' | 'grok' | 'copilot' | 'google-ai-ultra' | 'kimi' | 'glm' | 'qwen'
 
 /** Every provider route, in display order. */
-export const PROVIDER_IDS: readonly ProviderId[] = ['codex', 'claude', 'grok', 'copilot', 'antigravity']
+export const PROVIDER_IDS: readonly ProviderId[] = [
+  'codex', 'claude', 'grok', 'copilot', 'google-ai-ultra', 'kimi', 'glm', 'qwen',
+]
 
 /** Stored ChatGPT/Codex subscription session. */
 export interface CodexSession {
@@ -89,19 +93,82 @@ export interface CopilotSession {
   account?: string
 }
 
-/** Stored Google OAuth session for the Antigravity v1internal API. */
-export interface AntigravitySession {
+/**
+ * Stored Kimi Code session. The device-code grant returns both tokens in one
+ * step; the access token is the Bearer credential for `api.kimi.com/coding/v1`
+ * and the refresh token rotates on every refresh.
+ */
+export interface KimiSession {
   accessToken: string
   refreshToken: string
-  /** Epoch milliseconds at which the Google access token expires. */
+  /** Epoch milliseconds at which the access token expires. */
   expiresAt: number
-  /** Cloud AI Companion project required by Antigravity request envelopes. */
-  projectId: string
-  /** Google account email, for the status display. */
+  /** Kimi account identity from the token or account profile. */
   account?: string
-  /** Subscription tier observed during project discovery. */
+}
+
+/**
+ * Stored Qwen 千问AI平台 credential. The platform has no OAuth for model
+ * calls, so `accessToken` is the paste-once API key and `refreshToken` mirrors
+ * it to satisfy the shared session shape; `expiresAt` is far in the future and
+ * the Settings card hides it.
+ */
+export interface QwenSession {
+  accessToken: string
+  refreshToken: string
+  /** Epoch milliseconds; a static key has no real expiry. */
+  expiresAt: number
+  /** Product label ("Token Plan" / "按量计费"). */
+  account?: string
+  /** Product label, shown as the plan. */
   plan?: string
-  /** Granted Google OAuth scopes, when the token endpoint returned them. */
+  /** OpenAI-compatible base URL the key belongs to. */
+  baseURL?: string
+  /**
+   * Optional console login used ONLY to read quota. The platform exposes
+   * account quota to a signed-in console session, never to an inference key.
+   */
+  console?: {
+    accessToken: string
+    refreshToken?: string
+    expiresAt: number
+    /** Cached gateway token exchanged from `accessToken`. */
+    cliAccessToken?: string
+    user?: string
+  }
+}
+
+/**
+ * Stored GLM Coding Plan session. Login mints a long-lived coding-plan key
+ * (`<id>.<secret>`) through the official ZCode authorization chain; the
+ * business token that minted it is kept so a refresh can re-mint the key
+ * without another browser round trip.
+ */
+export interface GlmSession {
+  /** The minted `<apiKey>.<secretKey>` plan credential. */
+  accessToken: string
+  /** Business token (zai) or account access token (bigmodel) used to re-mint. */
+  refreshToken: string
+  /** Epoch milliseconds at which the stored key is re-minted or re-login is required. */
+  expiresAt: number
+  /** Which ZCode station minted the key. */
+  station: 'bigmodel' | 'zai'
+  /** Account email / display name, when the login response carried it. */
+  account?: string
+}
+
+/** OAuth session for Google AI Ultra's Interactions API. */
+export interface GoogleAiUltraSession {
+  accessToken: string
+  refreshToken: string
+  expiresAt: number
+  /** Advisory grant expiry reported by Google, in epoch milliseconds. */
+  refreshTokenExpiresAt?: number
+  dpopKey: EcPrivateJwk
+  dpopNonce?: string
+  sub: string
+  account?: string
+  name?: string
   scopes?: string
 }
 
@@ -120,11 +187,15 @@ export interface SessionMap {
   claude?: ProviderAccounts<ClaudeSession>
   grok?: ProviderAccounts<GrokSession>
   copilot?: ProviderAccounts<CopilotSession>
-  antigravity?: ProviderAccounts<AntigravitySession>
+  'google-ai-ultra'?: ProviderAccounts<GoogleAiUltraSession>
+  kimi?: ProviderAccounts<KimiSession>
+  glm?: ProviderAccounts<GlmSession>
+  qwen?: ProviderAccounts<QwenSession>
 }
 
 /** Any stored session, for provider-agnostic plumbing. */
-export type StoredSession = CodexSession | ClaudeSession | GrokSession | CopilotSession | AntigravitySession
+export type StoredSession = CodexSession | ClaudeSession | GrokSession | CopilotSession | GoogleAiUltraSession
+  | KimiSession | GlmSession | QwenSession
 
 /** The session type one provider stores. */
 export type SessionOf<K extends ProviderId> = NonNullable<SessionMap[K]>['accounts'][string]
@@ -166,10 +237,21 @@ export function accountKeyOf(provider: ProviderId, session: StoredSession): stri
       return (session as ClaudeSession).emailAddress ?? tokenHash(session.refreshToken)
     case 'grok':
       return (session as GrokSession).account ?? tokenHash(session.refreshToken)
-    case 'antigravity':
-      return (session as AntigravitySession).account ?? tokenHash(session.refreshToken)
+    case 'google-ai-ultra':
+      return (session as GoogleAiUltraSession).account ?? (session as GoogleAiUltraSession).sub ?? tokenHash(session.refreshToken)
     case 'copilot':
       return (session as CopilotSession).account ?? tokenHash(session.refreshToken)
+    case 'kimi':
+      return (session as KimiSession).account ?? tokenHash(session.refreshToken)
+    case 'qwen':
+      return (session as QwenSession).account ?? tokenHash(session.refreshToken)
+    case 'glm': {
+      // The same email can exist on both stations; the key must distinguish them.
+      const glm = session as GlmSession
+      return glm.account === undefined
+        ? tokenHash(session.refreshToken)
+        : JSON.stringify([glm.station, glm.account])
+    }
   }
 }
 
@@ -308,11 +390,8 @@ function assertSessionShape(provider: ProviderId, account: string, value: unknow
       `subscriptions auth store: entry "${provider}/${account}" is missing accessToken/refreshToken/expiresAt; fix or delete the store file`,
     )
   }
-  if (provider === 'antigravity'
-    && (typeof entry.projectId !== 'string' || entry.projectId.length === 0)) {
-    throw new Error(
-      'subscriptions auth store: entry "antigravity" is missing projectId; log out and complete Antigravity login again',
-    )
+  if (provider === 'google-ai-ultra' && !validGoogleSession(entry)) {
+    throw new Error('Invalid Google AI Ultra session; sign in again')
   }
 }
 
@@ -377,7 +456,7 @@ function parseStore(text: string, path: string): SessionMap {
     const record = entry as Record<string, unknown>
     if (typeof record.accessToken === 'string') {
       // Single-account format: wrap the bare session, preserving every field.
-      if (!isValidSessionShape(record)) {
+      if (!isValidSessionShape(record) || (provider === 'google-ai-ultra' && !validGoogleSession(record))) {
         console.warn(`subscriptions auth store: legacy entry "${provider}" has no usable tokens; skipped`)
         continue
       }
@@ -397,7 +476,7 @@ function parseStore(text: string, path: string): SessionMap {
     }
     const kept: Record<string, StoredSession> = {}
     for (const [account, session] of Object.entries(accounts)) {
-      if (isValidSessionShape(session)) {
+      if (isValidSessionShape(session) && (provider !== 'google-ai-ultra' || validGoogleSession(session))) {
         kept[account] = session as StoredSession
       } else {
         console.warn(
@@ -416,6 +495,15 @@ function parseStore(text: string, path: string): SessionMap {
 }
 
 /** Whether a value carries the fields every stored session needs (non-empty tokens). */
+function validGoogleSession(value: unknown): boolean {
+  const entry = value as Record<string, unknown>
+  return isEcPrivateJwk(entry.dpopKey)
+    && typeof entry.sub === 'string' && entry.sub.trim().length > 0
+    && (entry.refreshTokenExpiresAt === undefined
+      || (typeof entry.refreshTokenExpiresAt === 'number' && Number.isFinite(entry.refreshTokenExpiresAt)))
+    && ['account', 'name', 'scopes', 'dpopNonce'].every(field => entry[field] === undefined || typeof entry[field] === 'string')
+}
+
 function isValidSessionShape(value: unknown): boolean {
   if (typeof value !== 'object' || value === null) return false
   const entry = value as Record<string, unknown>
@@ -526,6 +614,7 @@ export async function saveAccountSession<K extends ProviderId>(
   account: string,
   session: SessionOf<K>,
   path = authFilePath(),
+  expected?: { accessToken: string; refreshToken: string },
 ): Promise<void> {
   assertSessionShape(provider, account, session)
   return serialize(path, async () => {
@@ -540,12 +629,56 @@ export async function saveAccountSession<K extends ProviderId>(
         ) ?? accountKeyOf('codex', session as unknown as CodexSession)
       }
     }
+    if (expected !== undefined) {
+      const current = entry?.accounts[account] as StoredSession | undefined
+      if (current?.accessToken !== expected.accessToken || current.refreshToken !== expected.refreshToken) {
+        throw new LlmError('Google AI Ultra sign-in changed during token refresh. Retry with the current account.', 'MISSING_CREDENTIAL')
+      }
+    }
     ;(store as Record<string, unknown>)[provider] = {
       ...entry,
       default: entry?.default ?? account,
       accounts: { ...entry?.accounts, [account]: session },
     } satisfies ProviderAccounts<SessionOf<K>>
     await writeStore(store, path)
+  })
+}
+
+/**
+ * Conditionally rewrite one account's session inside the store's write lock.
+ *
+ * A background refresh (quota reads, token refresh) holds a session snapshot
+ * across an await. Writing that snapshot back unconditionally would recreate a
+ * removed account or overwrite a replacement key. The mutator runs against the
+ * CURRENT stored session under the same lock as logout and save: returning
+ * `undefined` cancels the write, which is how a stale read is discarded.
+ * @param provider - the provider route.
+ * @param account - the account key.
+ * @param mutate - builds the next session from the current one, or undefined to skip.
+ * @param path - store file path; defaults to {@link authFilePath}.
+ * @returns true when a session was written.
+ */
+export async function updateAccountSession<K extends ProviderId>(
+  provider: K,
+  account: string,
+  mutate: (current: SessionOf<K>) => SessionOf<K> | undefined,
+  path = authFilePath(),
+): Promise<boolean> {
+  return serialize(path, async () => {
+    const store = await loadStore(path)
+    const entry = store[provider] as ProviderAccounts<SessionOf<K>> | undefined
+    if (entry === undefined) return false
+    const key = resolveAccount(entry as ProviderAccounts<StoredSession>, account)
+    if (!Object.hasOwn(entry.accounts, key)) return false
+    const next = mutate(entry.accounts[key])
+    if (next === undefined) return false
+    assertSessionShape(provider, key, next as StoredSession)
+    ;(store as Record<string, unknown>)[provider] = {
+      ...entry,
+      accounts: { ...entry.accounts, [key]: next },
+    } satisfies ProviderAccounts<SessionOf<K>>
+    await writeStore(store, path)
+    return true
   })
 }
 
@@ -560,13 +693,14 @@ export async function deleteAccountSession(
   provider: ProviderId,
   account: string,
   path = authFilePath(),
+  matches?: (session: StoredSession) => boolean,
 ): Promise<void> {
   return serialize(path, async () => {
     const store = await loadStore(path)
     const entry = store[provider]
     if (entry === undefined) return
     account = resolveAccount(entry, account)
-    if (!Object.hasOwn(entry.accounts, account)) return
+    if (!Object.hasOwn(entry.accounts, account) || matches?.(entry.accounts[account]) === false) return
     const accounts = { ...entry.accounts }
     delete accounts[account]
     if (Object.keys(accounts).length === 0) {
