@@ -506,7 +506,7 @@ async function sharedUsageRoute(answer: () => Promise<ProviderUsage>, onUsageFor
     provider === 'claude' && account === 'a1' ? () => { calls.count += 1; return answer() } : undefined)
   const controller = new SubscriptionsAuthController(
     new OAuthFlowManager(), new DeviceFlowManager(), () => {}, () => undefined,
-    { claude: unreachableFetcher }, undefined, tracker, {}, {}, undefined, onUsageForced,
+    { claude: unreachableFetcher }, undefined, tracker, undefined, {}, undefined, onUsageForced,
   )
   const ctx = new Context()
   const fake = createFakeConnection()
