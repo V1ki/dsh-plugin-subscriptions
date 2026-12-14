@@ -114,3 +114,29 @@ test('image pool: independent provider cooldowns; empty account list has login h
   entries.splice(0)
   await assert.rejects(() => pool.request({ provider: 'codex', tokens, signal, rateLimitReset: codexRateLimitReset, send: async () => { throw new Error('unreachable') } }), /not logged in/)
 })
+
+test('image pool: disabling cooldown releases parked accounts, preserves failover and allows the next request', async () => {
+  const { tokens } = fixture()
+  const pool = new ImageAccountPool()
+  const attempts: string[] = []
+  const request = () => pool.request({
+    provider: 'codex', tokens, signal, rateLimitReset: codexRateLimitReset,
+    send: async session => {
+      attempts.push(session.accessToken)
+      return session.accessToken === 'first' ? quota() : new Response('ok')
+    },
+  })
+  await request()
+  await request()
+  assert.deepEqual(attempts, ['first', 'second', 'second'])
+  pool.setCooldown(false)
+  attempts.length = 0
+  await request()
+  await request()
+  assert.deepEqual(attempts, ['first', 'second', 'first', 'second'])
+  pool.setCooldown(true)
+  attempts.length = 0
+  await request()
+  await request()
+  assert.deepEqual(attempts, ['first', 'second', 'second'])
+})

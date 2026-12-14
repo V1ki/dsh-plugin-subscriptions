@@ -1666,11 +1666,12 @@ test('select: a slower account lookup cannot hide a new auth block on the first 
   assert.deepEqual(codex.accounts, ['a2'])
 })
 
-test('stream: a new account-wide limit also blocks preselected siblings in the same tier', async () => {
+for (const cooldown of [true, false]) test(`stream: account-wide limits block preselected siblings within a tier (cooldown=${cooldown})`, async () => {
   const codex = new FakeAdapter((_options, account) => account === 'a1'
     ? serveFail(new LlmError('slow down', 'RATE_LIMIT', { providerRetryAfterMs: 90_000 }))
     : serveOk())
   const { pool } = makePool({ codex }, {
+    cooldown,
     tiers: { smart: [
       { provider: 'codex', account: 'a1', model: 'first' },
       { provider: 'codex', account: 'a1', model: 'second' },
@@ -1679,4 +1680,68 @@ test('stream: a new account-wide limit also blocks preselected siblings in the s
   })
   await collect(pool.stream({ ...OPTIONS, model: 'smart' }))
   assert.deepEqual(codex.accounts, ['a1', 'a2'])
+  await collect(pool.stream({ ...OPTIONS, model: 'smart' }))
+  assert.deepEqual(codex.accounts.slice(2), cooldown ? ['a2'] : ['a1', 'a2'])
 })
+
+test('stream: with cooldown disabled the host gets the earliest upstream deadline, even after slow failover', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  for (const firstWait of [42_000, 41 * 3_600_000]) {
+    const codex = new FakeAdapter((_, account) => {
+      if (account === 'a2') t.mock.timers.tick(3_000)
+      return serveFail(new LlmError('limited', 'RATE_LIMIT', {
+        providerRetryAfterMs: account === 'a1' ? firstWait : firstWait * 2,
+      }))
+    })
+    const { pool } = makePool({ codex }, { cooldown: false })
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await assert.rejects(collect(pool.stream(OPTIONS)), (error: unknown) => {
+        assert.ok(error instanceof LlmError)
+        assert.equal(error.code, 'RATE_LIMIT')
+        assert.equal(error.failure.providerRetryAfterMs, firstWait - 3_000)
+        return true
+      })
+    }
+    assert.deepEqual(codex.accounts, ['a1', 'a2', 'a1', 'a2'])
+  }
+})
+
+test('stream: disabled cooldown does not invent waits or delay an immediately retryable empty member', async () => {
+  for (const empty of [true, false]) {
+    const codex = new FakeAdapter((_, account) => empty
+      ? serveFail(account === 'a1' ? new LlmError('busy', 'RATE_LIMIT', { providerRetryAfterMs: 90_000 })
+        : new LlmError('empty', 'EMPTY_RESPONSE'))
+      : serveFail(new LlmError('busy', 'SERVER')))
+    const { pool } = makePool({ codex }, { cooldown: false })
+    await assert.rejects(collect(pool.stream(OPTIONS)), (error: unknown) => {
+      assert.ok(error instanceof LlmError)
+      assert.equal(error.failure.providerRetryAfterMs, undefined)
+      return true
+    })
+  }
+})
+
+for (const [code, status, delay] of [['SERVER', 503, 60_000], ['RATE_LIMIT', 429, 300_000]] as const) {
+  test(`stream: single-member ${code} reports the active cooldown without changing the provider message`, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+    const upstream = new LlmError('busy', code, { status, requestId: 'original' as ProviderRequestId })
+    const codex = new FakeAdapter(() => serveFail(upstream))
+    const families = new Map<string, PoolDefinition>([
+      [poolKey('codex', 'm'), { members: [{ provider: 'codex', account: 'only', model: 'm' }] }],
+    ])
+    for (const cooldown of [true, false]) {
+      const { pool } = makePool({ codex }, { families, cooldown })
+      await assert.rejects(collect(pool.stream(OPTIONS)), (error: unknown) => {
+        assert.ok(error instanceof LlmError)
+        if (cooldown) {
+          assert.deepEqual(error.failure, { ...upstream.failure, providerRetryAfterMs: delay })
+          assert.equal(error.cause, upstream)
+        } else {
+          assert.equal(error, upstream)
+          assert.equal(error.failure.providerRetryAfterMs, undefined)
+        }
+        return true
+      })
+    }
+  })
+}

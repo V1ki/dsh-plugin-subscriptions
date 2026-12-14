@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PoolCooldown } from '../src/pool-cooldown.js'
 
-test('the pool-cooldown override persists, clears on removal, and ignores a broken file', async () => {
+test('the pool-cooldown override persists, clears on removal, and rejects a malformed value', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'pool-cooldown-'))
   try {
     const path = join(dir, 'pool-cooldown.json')
@@ -21,5 +21,7 @@ test('the pool-cooldown override persists, clears on removal, and ignores a brok
     assert.equal(new PoolCooldown(path).get(), false, 'a BOM is tolerated')
     await writeFile(path, '{"cooldown":"off"}')
     assert.throws(() => new PoolCooldown(path), /Cannot read pool cooldown/)
+    await rm(path)
+    assert.equal(new PoolCooldown(path).get(), undefined, 'removing the override restores the config on restart')
   } finally { await rm(dir, { recursive: true, force: true }) }
 })

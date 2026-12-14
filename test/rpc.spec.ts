@@ -8,7 +8,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -26,13 +26,13 @@ interface FakeStore {
 }
 
 /** Mount the plugin with fake llm/connection (and optional attachments); return the RPC handler. */
-async function mount(attachments?: FakeStore): Promise<ConnectionRpcHandler> {
+async function mount(attachments?: FakeStore, provider: 'codex' | 'grok' = 'codex'): Promise<ConnectionRpcHandler> {
   const ctx = new Context()
   ctx.provide('llm', { registerAdapter: () => Object.assign(() => {}, { replace: () => {} }) })
   const fake = createFakeConnection()
   ctx.provide('connection', fake.connection)
   if (attachments !== undefined) ctx.provide('attachments', attachments)
-  ctx.plugin(plugin, { providers: ['codex'] })
+  ctx.plugin(plugin, { providers: [provider] })
   await new Promise(resolve => setTimeout(resolve, 50))
   assert.ok(fake.registered(), 'the subscriptions-auth routes were registered')
   return fake.handler
@@ -172,6 +172,46 @@ test('speed endpoints: per-session tier round trip and payload validation', asyn
       assert.equal(result.error.code, 'bad-request')
       assert.match(result.error.message, pattern)
     }
+  }
+})
+
+test('cooldown RPC: a failed save preserves both live pools and a later save can still succeed', async t => {
+  const { PoolHealthRegistry } = await import('../src/providers/pool-health.js')
+  const handler = await mount(undefined, 'grok')
+  const signal = new AbortController().signal
+  const save = (enabled: boolean) => handler('setPoolCooldown', { enabled }, signal)
+  const status = async () => {
+    const result = await handler('status', {}, signal)
+    assert.ok(result.ok)
+    return (result.value as { poolCooldown: boolean }).poolCooldown
+  }
+  const changes = t.mock.method(PoolHealthRegistry.prototype, 'setEnabled')
+  const path = join(process.env.DSH_HOME as string, 'plugins', 'subscriptions', 'pool-cooldown.json')
+  // A directory at the destination makes rename fail even when tests run as root.
+  mkdirSync(path, { recursive: true })
+  try {
+    assert.equal((await save(false)).ok, false)
+    assert.equal(await status(), true)
+    assert.equal(changes.mock.callCount(), 0, 'even a temporary disable would clear existing cooldowns')
+  } finally {
+    rmdirSync(path)
+  }
+  assert.equal((await save(false)).ok, true)
+  assert.equal(await status(), false)
+  const pools = new Set(changes.mock.calls.map(call => {
+    assert.ok(call.this instanceof PoolHealthRegistry)
+    return call.this
+  }))
+  assert.equal(pools.size, 2, 'chat and images')
+  for (const pool of pools) {
+    pool.markUnavailable('member', 60_000, 'SERVER')
+    assert.equal(pool.isAvailable('member'), true)
+  }
+  assert.equal((await save(true)).ok, true)
+  assert.equal(await status(), true)
+  for (const pool of pools) {
+    pool.markUnavailable('member', 60_000, 'SERVER')
+    assert.equal(pool.isAvailable('member'), false)
   }
 })
 

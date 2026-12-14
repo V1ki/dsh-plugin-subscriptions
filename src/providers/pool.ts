@@ -275,11 +275,16 @@ export class PoolAdapter extends LlmAdapter {
     let lastFailure: MemberFailure | undefined
     let tried = 0
     const emptied: ConcretePoolMember[] = []
+    // Account-wide failures also rule out sibling models for this request,
+    // even when the shared registry does not keep records between requests.
+    const rejectedAccounts = new Set<string>()
+    let earliestRetryUntil: number | undefined
     for (const member of candidates) {
       options.signal?.throwIfAborted()
       const adapter = this.options.adapters[member.provider]
-      // An earlier attempt in this tier may have just cooled the entire account.
-      if (!adapter || !this.options.health.isMemberAvailable(member.provider, member.account, member.model)) continue
+      const account = accountKey(member.provider, member.account)
+      if (!adapter || rejectedAccounts.has(account)
+        || !this.options.health.isMemberAvailable(member.provider, member.account, member.model)) continue
       tried += 1
       const iterator = streamAccountWithReplay(
         adapter, { ...options, provider: member.provider }, member.account, member.model, this.options.onRequestEnd,
@@ -306,14 +311,14 @@ export class PoolAdapter extends LlmAdapter {
         options.signal?.throwIfAborted()
         const classification = classifyPoolFailure(error, member.provider)
         if (classification.action === 'throw') throw error
+        const failedAt = Date.now()
         if ('cooldownMs' in classification) {
+          if (classification.scope === 'account') rejectedAccounts.add(account)
           this.options.health.markUnavailable(
-            classification.scope === 'account'
-              ? accountKey(member.provider, member.account)
-              : memberKey(member.provider, member.account, member.model),
+            classification.scope === 'account' ? account : memberKey(member.provider, member.account, member.model),
             classification.cooldownMs,
             classification.reason,
-            Date.now(),
+            failedAt,
             classification.retryAfterMs === undefined ? undefined : { retryAfterMs: classification.retryAfterMs },
           )
           // Re-poll after quota failure, preserving known exhaustion on other
@@ -323,10 +328,19 @@ export class PoolAdapter extends LlmAdapter {
             this.options.usage.expire(member.provider, member.account)
           }
         }
-        this.options.onWarn(
-          `pool "${options.model}": ${memberLabel(member)} failed before any output`
-          + ` (${describeFailure(error)}); trying the next member`,
-        )
+        const providerRetryAfterMs = error instanceof LlmError ? error.failure.providerRetryAfterMs : undefined
+        if (providerRetryAfterMs !== undefined && Number.isFinite(providerRetryAfterMs) && providerRetryAfterMs > 0) {
+          const retryUntil = failedAt + providerRetryAfterMs
+          if (earliestRetryUntil === undefined || retryUntil < earliestRetryUntil) {
+            earliestRetryUntil = retryUntil
+          }
+        }
+        if (tried < candidates.length) {
+          this.options.onWarn(
+            `pool "${options.model}": ${memberLabel(member)} failed before any output`
+            + ` (${describeFailure(error)}); trying the next member`,
+          )
+        }
         lastFailure = { member, error }
         if (error instanceof LlmError && error.code === EMPTY_RESPONSE_CODE) emptied.push(member)
         continue
@@ -355,7 +369,7 @@ export class PoolAdapter extends LlmAdapter {
     }
     const retryNow = emptied.some(member =>
       this.options.health.isMemberAvailable(member.provider, member.account, member.model))
-    throw this.exhausted(options.model, members, lastFailure, tried, retryNow)
+    throw this.exhausted(options.model, members, lastFailure, tried, retryNow, earliestRetryUntil)
   }
 
   /**
@@ -485,28 +499,20 @@ export class PoolAdapter extends LlmAdapter {
   }
 
   /**
-   * The error for an exhausted pool. It says WHY (issue #139): the last
-   * member failure of this request when members were tried, or the cooling
-   * record that kept every member out of the candidate set — and its `code`
-   * is that failure's own code, never a synthetic `RATE_LIMIT` (a transport
-   * blip on a single-member pool used to be reported as a rate limit). The
-   * earliest recovery hint is scoped to THIS pool's members (the health
-   * registry is shared across pools). `retryNow` drops the hint: a member
-   * that returned an empty completion keeps no cooldown and can be retried
-   * at once, so another member's cooldown must not set the wait.
-   *
-   * A pool with exactly ONE member has nowhere to fail over to, so the
-   * wrapper only adds jargon: the member's own error is returned untouched,
-   * keeping its message, `status`, `requestId` and upstream `retry-after` —
-   * what the user needs to tell "my network" from "the account is dead", and
-   * what the host retry policy needs to back off correctly. The pool
-   * diagnosis stays for real failover pools (two or more members).
+   * Report the last failure, or the blocker when no candidate could run (#139).
+   * Prefer the pool's actual recovery time, falling back to upstream deadlines
+   * from this request when cooldowns are off. An immediately retryable empty
+   * response suppresses both hints. Single-member errors keep their original
+   * message and identity unless a missing recovery delay needs to be added.
    */
-  private exhausted(model: string, pool: ConcretePoolMember[], last?: MemberFailure, tried = 0, retryNow = false): LlmError {
-    if (pool.length === 1 && last !== undefined && last.error instanceof LlmError) {
-      this.options.onWarn(`pool "${model}": ${memberLabel(last.member)} failed (${describeFailure(last.error)})`)
-      return last.error
-    }
+  private exhausted(
+    model: string,
+    pool: ConcretePoolMember[],
+    last?: MemberFailure,
+    tried = 0,
+    retryNow = false,
+    localRetryUntil?: number,
+  ): LlmError {
     const routable = pool.filter(member => this.options.adapters[member.provider] !== undefined)
     const accounts = new Set<string>()
     for (const member of routable) accounts.add(accountKey(member.provider, member.account))
@@ -533,7 +539,21 @@ export class PoolAdapter extends LlmAdapter {
         }
       }
     }
-    const retryAfterMs = cooling === undefined ? undefined : Math.max(recoveryHintUntil(cooling) - now, 1)
+    const retryAfterMs = cooling !== undefined
+      ? Math.max(recoveryHintUntil(cooling) - now, 1)
+      : !retryNow && localRetryUntil !== undefined && localRetryUntil > now
+        ? localRetryUntil - now
+        : undefined
+    if (pool.length === 1 && last !== undefined && last.error instanceof LlmError) {
+      this.options.onWarn(`pool "${model}": ${memberLabel(last.member)} failed (${describeFailure(last.error)})`)
+      if (last.error.failure.providerRetryAfterMs === undefined && cooling !== undefined && retryAfterMs !== undefined) {
+        return llmErrorFromFailure(
+          { ...last.error.failure, providerRetryAfterMs: retryAfterMs },
+          { cause: last.error },
+        )
+      }
+      return last.error
+    }
     const recovers = retryAfterMs === undefined ? '' : ` recovers in ${formatDuration(retryAfterMs)}`
     const allowance = allAtAllowanceLimit && retryAfterMs !== undefined
       ? allowanceDecision(retryAfterMs / 1000) : undefined
@@ -547,7 +567,7 @@ export class PoolAdapter extends LlmAdapter {
       code = error instanceof LlmError ? error.code : 'TRANSPORT'
       message = `pool "${model}" exhausted: ${tried} of ${pool.length} member(s) failed;`
         + ` last ${memberLabel(member)} (${describeFailure(error)})`
-        + (cooling === undefined ? '' : `; earliest member${recovers}`)
+        + (retryAfterMs === undefined ? '' : `; earliest member${recovers}`)
     } else if (cooling !== undefined) {
       code = cooling.reason
       message = `pool "${model}" exhausted: every member is cooling down;`

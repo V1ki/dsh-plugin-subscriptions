@@ -252,7 +252,7 @@ export interface Config {
   googleAiUltra?: GoogleAiUltraConfig
   /** Same-subscription account pools (and optional extra tier models). */
   pool?: {
-    /** Enable account pooling (default true; needs ≥2 accounts of one provider). */
+    /** Enable account pooling, including single-account routes (default true). */
     enabled?: boolean
     /** Member selection: plain priority failover, or quota-aware urgency scheduling. */
     strategy?: 'priority' | 'quota_aware' | 'quota_normalized'
@@ -1227,12 +1227,11 @@ export function apply(ctx: Context, config: Config): void {
     cooldown: poolCooldownEnabled(),
     onWarn,
   })
-  // The switch applies to the live pools at once, then persists; a failed save
-  // leaves the session on the old behaviour rather than lying about the state.
+  // Disabling clears existing records, so change neither pool until the save succeeds.
   const applyPoolCooldown = async (enabled: boolean): Promise<void> => {
+    await poolCooldownStore.set(enabled)
     poolHealth?.setEnabled(enabled)
     imagePool.setCooldown(enabled)
-    await poolCooldownStore.set(enabled)
   }
   const catalogChanged = (): void => {
     poolAdapter?.invalidate()
@@ -1742,10 +1741,8 @@ export function apply(ctx: Context, config: Config): void {
   }
   poolUsage = new PoolUsageTracker(usageFetcherFor)
 
-  // Same-subscription account pools: a catalog model with ≥2 accounts of
-  // that provider is served through the pool (same id, same picker group).
-  // Configured tiers are extra picker rows. Built whenever enabled; a
-  // provider with fewer than two accounts simply has nothing to pool.
+  // Each catalog model keeps its picker identity. A single eligible account
+  // still uses the pool for quota checks and cooldowns. Tiers add extra rows.
   const poolConfig = config.pool
   const autoAccounts = poolConfig?.autoAccounts ?? poolConfig?.autoFamilies ?? true
   if (poolConfig?.enabled !== false && adapters.size >= 1) {

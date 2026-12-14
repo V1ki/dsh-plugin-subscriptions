@@ -206,14 +206,7 @@ function toCoolingRecord(key: string, record: HealthRecord): CoolingRecord {
 
 /** Options for {@link PoolHealthRegistry}. */
 export interface PoolHealthOptions {
-  /**
-   * Whether failures are remembered at all (default `true`). A disabled
-   * registry never parks anything: the pool still fails over inside one
-   * request, but it stops refusing the account on the NEXT request, so a
-   * transient failure reaches the caller — and the host's own LLM retry
-   * policy — instead of being turned into a self-inflicted outage. Meant for
-   * single-account users whose retry loop lives above this plugin.
-   */
+  /** Remember cooldowns across requests (default true). */
   enabled?: boolean
 }
 
@@ -334,9 +327,6 @@ export class PoolHealthRegistry {
     now = Date.now(),
     options?: MarkUnavailableOptions,
   ): void {
-    // A disabled registry records nothing, so no member is ever skipped on a
-    // later request. Failover inside the current request is unaffected: the
-    // caller walks its candidate list regardless of what is recorded here.
     if (!this.enabled) return
     const until = now + cooldownMs
     const retryUntil = now + Math.max(cooldownMs, options?.retryAfterMs ?? cooldownMs)
