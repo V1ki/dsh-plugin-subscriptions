@@ -4,11 +4,18 @@ import { MessageId } from '@deepseek-ai/dsh-llm'
 import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import { ToolCallId } from '../src/compat.js'
 import type { GenerateOptions, Message } from '@deepseek-ai/dsh-llm'
-import { hostSupportsImageOffload, imageRequestTarget, requiredImageOffloadCount, resolveImages } from '../src/translate/resolved.js'
+import {
+  hostSupportsImageOffload,
+  imageRequestTarget,
+  reactiveImageOffloadCount,
+  requiredImageOffloadCount,
+  resolveImages,
+} from '../src/translate/resolved.js'
 import type { TranslatableMessage } from '../src/translate/resolved.js'
 import { CLAUDE_IMAGE_LIMIT, CLAUDE_REQUEST_IMAGE_BUDGET, ClaudeAdapter } from '../src/providers/claude.js'
+import { COPILOT_IMAGE_LIMIT, CopilotAdapter } from '../src/providers/copilot.js'
 import { AccountTokenManager } from '../src/providers/accounts.js'
-import type { ClaudeSession } from '../src/auth/store.js'
+import type { ClaudeSession, CopilotSession } from '../src/auth/store.js'
 import type { CompatibleMessage } from '../src/compat.js'
 
 const LIMIT = { maxEdge: 2000, maxBytes: 3_750_000 }
@@ -286,4 +293,120 @@ test('Claude sends a request whose images fit the budget', async () => {
   const { error, fetches } = await claudeTurn(withImages(...refs), sizedStore(1_000_000))
   assert.equal(fetches, 1)
   assert.notEqual((error as { code?: string }).code, 'IMAGE_OFFLOAD_REQUIRED')
+})
+
+/** A Copilot adapter on one logged-in account whose requests `fetch` answers. */
+function copilotAdapter(attachments: unknown, mapHostPath?: (hostPath: string) => string | undefined) {
+  const session: CopilotSession = { accessToken: 'at', refreshToken: 'rt', expiresAt: Date.now() + 3_600_000 }
+  const tokens = new AccountTokenManager<CopilotSession>({
+    provider: 'copilot',
+    displayName: 'Test',
+    makeOptions: () => ({ preemptMs: 0, refresh: s => Promise.resolve(s), isPermanent: () => false }),
+    io: {
+      list: () => Promise.resolve([{ key: 'acct', session }]),
+      get: () => Promise.resolve(session),
+      save: () => Promise.resolve(),
+      remove: () => Promise.resolve(),
+    },
+  })
+  return new CopilotAdapter({
+    models: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon', wire: 'chat-completions', inputModalities: ['text', 'image'] }],
+    streamIdleTimeoutMs: 1000,
+    tokens,
+    discovery: false,
+    fetchFn: (async () => new Response('["1.107.0"]', { status: 200 })) as never,
+    resolveAttachments: () => attachments as never,
+    resolveHostPathMapper: () => mapHostPath,
+  })
+}
+
+/** Drain one Copilot turn with `fetch` stubbed to return `status`, returning the error and request count. */
+async function copilotTurn(
+  messages: Message[],
+  attachments: unknown,
+  status: number,
+  mapHostPath?: (hostPath: string) => string | undefined,
+): Promise<{ error: unknown; fetches: number; body: string }> {
+  let fetches = 0
+  let body = ''
+  const original = globalThis.fetch
+  globalThis.fetch = (async (_url: unknown, init?: { body?: unknown }) => {
+    fetches += 1
+    body = String(init?.body ?? '')
+    return new Response(status === 413 ? 'Request Entity Too Large\n' : '{}', { status })
+  }) as typeof globalThis.fetch
+  try {
+    const options: GenerateOptions = { provider: 'copilot', model: 'gemini-4-neon', messages, maxTokens: 1_000 }
+    for await (const _chunk of copilotAdapter(attachments, mapHostPath).stream(options)) { /* drain */ }
+    return { error: undefined, fetches, body }
+  } catch (error: unknown) {
+    return { error, fetches, body }
+  } finally {
+    globalThis.fetch = original
+  }
+}
+
+test('reactiveImageOffloadCount drops the oldest prefix covering at least half of inline image bytes', () => {
+  assert.equal(reactiveImageOffloadCount([{ role: 'user', content: [{ type: 'text', text: 'hi' }] }]), 0)
+  assert.equal(reactiveImageOffloadCount(resolvedImages(100)), 1)
+  assert.equal(reactiveImageOffloadCount(resolvedImages(100, 100)), 1)
+  assert.equal(reactiveImageOffloadCount(resolvedImages(100, 100, 100, 100)), 2)
+  assert.equal(reactiveImageOffloadCount(resolvedImages(10, 10, 10, 100)), 4, 'when one trailing image dominates, the oldest prefix reaching half covers it')
+  assert.equal(reactiveImageOffloadCount(resolvedImages(100, 10, 10, 10)), 1, 'a single dominant oldest image alone clears half')
+  // Assistant images are skipped; tool-result images are counted in request order.
+  const messages: TranslatableMessage[] = [
+    { role: 'assistant', content: resolvedImages(500)[0]!.content },
+    { role: 'user', content: [{ type: 'tool-result', toolCallId: ToolCallId('call'), content: resolvedImages(60)[0]!.content }] },
+    ...resolvedImages(40),
+  ]
+  assert.equal(reactiveImageOffloadCount(messages), 1)
+})
+
+test('Copilot downscales oversized and heavy images using COPILOT_IMAGE_LIMIT', async () => {
+  const { attachments, calls, targets } = store()
+  const heavy = { ...SMALL, attachmentId: 'heavy', bytes: 2_500_000 }
+  await copilotTurn(withImages(TALL, heavy, SMALL), attachments, 400)
+  assert.deepEqual(calls, ['request:tall', 'request:heavy', 'stored:small'])
+  assert.deepEqual(targets, [
+    imageRequestTarget(TALL, COPILOT_IMAGE_LIMIT),
+    imageRequestTarget(heavy, COPILOT_IMAGE_LIMIT),
+  ])
+})
+
+test('Copilot converts HTTP 413 with retained images into IMAGE_OFFLOAD_REQUIRED', async () => {
+  const refs = Array.from({ length: 4 }, (_, index) => ({ ...SMALL, attachmentId: `shot${index}`, bytes: 500_000 }))
+  const { error, fetches } = await copilotTurn(withImages(...refs), sizedStore(500_000), 413)
+  assert.equal(fetches, 1)
+  assert.ok(error instanceof Error)
+  const failure = error as Error & { code?: string; failure?: { status?: number; offloadImages?: number } }
+  assert.equal(failure.code, 'IMAGE_OFFLOAD_REQUIRED')
+  assert.equal(failure.failure?.status, 413)
+  assert.equal(failure.failure?.offloadImages, 2)
+})
+
+test('Copilot preserves HTTP_413 when no retained input images exist to offload', async () => {
+  const textOnly: Message[] = [{
+    id: MessageId('m'),
+    role: 'user',
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: 'huge text without images' }],
+  }]
+  const { error, fetches } = await copilotTurn(textOnly, store().attachments, 413)
+  assert.equal(fetches, 1)
+  assert.ok(error instanceof Error)
+  const failure = error as Error & { code?: string; failure?: { offloadImages?: number } }
+  assert.equal(failure.code, 'HTTP_413')
+  assert.equal(failure.failure?.offloadImages, undefined)
+
+  // Already-offloaded images also leave nothing left to offload.
+  const attachment = { ...SMALL, mediaType: 'image/png' as const, attachmentId: AttachmentId('small') }
+  const allOffloaded: Message[] = [{
+    id: MessageId('m2'),
+    role: 'user',
+    source: { kind: 'user' },
+    content: [{ type: 'image', attachment, offloaded: true } as never],
+  }]
+  const second = await copilotTurn(allOffloaded, store({ hostPath: 'host/small.png' }).attachments, 413, hostPath => `/work/${hostPath}`)
+  assert.equal((second.error as { code?: string }).code, 'HTTP_413')
+  assert.match(second.body, /read-only[^"]*\\"\/work\/host\/small\.png\\"/)
 })

@@ -118,14 +118,12 @@ export function hostSupportsImageOffload(): boolean {
 }
 
 /**
- * How many of the oldest images still sent inline must be offloaded before
- * the resolved request fits `maxBase64Bytes` of image data; zero when it fits.
- * Images are counted depth-first in request order, skipping assistant
- * messages, the same order the host's executor selects occurrences in.
- * @param messages - the resolved request, after {@link resolveImages}.
- * @param maxBase64Bytes - the route's budget for all inline image data.
+ * Base64 lengths of every retained inline input image in the resolved request,
+ * depth-first in request order and skipping assistant messages — the exact
+ * order the host's `dsh-compaction-image-offload` executor selects occurrences
+ * in.
  */
-export function requiredImageOffloadCount(messages: readonly TranslatableMessage[], maxBase64Bytes: number): number {
+function retainedInputImageLengths(messages: readonly TranslatableMessage[]): number[] {
   const lengths: number[] = []
   const visit = (blocks: readonly TranslatableBlock[]): void => {
     for (const block of blocks) {
@@ -136,6 +134,19 @@ export function requiredImageOffloadCount(messages: readonly TranslatableMessage
   for (const message of messages) {
     if (message.role !== 'assistant') visit(message.content)
   }
+  return lengths
+}
+
+/**
+ * How many of the oldest images still sent inline must be offloaded before
+ * the resolved request fits `maxBase64Bytes` of image data; zero when it fits.
+ * Images are counted depth-first in request order, skipping assistant
+ * messages, the same order the host's executor selects occurrences in.
+ * @param messages - the resolved request, after {@link resolveImages}.
+ * @param maxBase64Bytes - the route's budget for all inline image data.
+ */
+export function requiredImageOffloadCount(messages: readonly TranslatableMessage[], maxBase64Bytes: number): number {
+  const lengths = retainedInputImageLengths(messages)
   let excess = lengths.reduce((sum, bytes) => sum + bytes, 0) - maxBase64Bytes
   let count = 0
   while (excess > 0 && count < lengths.length) {
@@ -143,6 +154,30 @@ export function requiredImageOffloadCount(messages: readonly TranslatableMessage
     count += 1
   }
   return count
+}
+
+/**
+ * How many of the oldest retained input images to offload after a gateway
+ * rejects a request with HTTP 413 (Payload Too Large), when the gateway's exact
+ * body limit is unknown. Offloads the oldest prefix covering at least half of
+ * the inline image bytes (and at least one image) so recovery converges in
+ * O(log N) retries instead of one round-trip per image, while preserving the
+ * newest image(s) whenever a smaller reduction fits. Returns 0 when the
+ * request has no retained input images (nothing for the executor to offload).
+ * @param messages - the resolved request, after {@link resolveImages}.
+ */
+export function reactiveImageOffloadCount(messages: readonly TranslatableMessage[]): number {
+  const lengths = retainedInputImageLengths(messages)
+  if (lengths.length === 0) return 0
+  const total = lengths.reduce((sum, bytes) => sum + bytes, 0)
+  const targetDrop = Math.ceil(total / 2)
+  let dropped = 0
+  let count = 0
+  while (dropped < targetDrop && count < lengths.length) {
+    dropped += lengths[count]!
+    count += 1
+  }
+  return Math.max(1, count)
 }
 
 /** Request-image target carrying every host generation's fields. */
