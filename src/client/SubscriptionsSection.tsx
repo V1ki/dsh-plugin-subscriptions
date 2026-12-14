@@ -715,24 +715,24 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
   const [proxyTesting, setProxyTesting] = useState(false)
   const [proxyMessage, setProxyMessage] = useState<{ tone: 'success' | 'error'; text: string } | undefined>(undefined)
   const [proxyTestResult, setProxyTestResult] = useState<ProxyTestResult | undefined>(undefined)
-  const [poolCooldown, setPoolCooldown] = useState(true)
+  const [poolCooldown, setPoolCooldown] = useState<boolean>()
+  // A status poll started before a successful save may return the previous setting.
+  const cooldownRevision = useRef(0)
   const [poolCooldownBusy, setPoolCooldownBusy] = useState(false)
   const [poolCooldownFailed, setPoolCooldownFailed] = useState(false)
-  // Persisted by the node half next to the account preferences; the checkbox
-  // shows the effective value from `status`, not a local guess.
-  const togglePoolCooldown = useCallback((enabled: boolean): void => {
+  const togglePoolCooldown = useCallback(async (enabled: boolean): Promise<void> => {
     if (rpc === undefined) return
     setPoolCooldownBusy(true)
     setPoolCooldownFailed(false)
-    setPoolCooldown(enabled)
-    void callSubscriptionsAuth(rpc, 'setPoolCooldown', { enabled }).then(
-      () => { setPoolCooldownBusy(false) },
-      () => {
-        setPoolCooldown(!enabled)
-        setPoolCooldownBusy(false)
-        setPoolCooldownFailed(true)
-      },
-    )
+    try {
+      const result = await callSubscriptionsAuth<{ cooldown: boolean }>(rpc, 'setPoolCooldown', { enabled })
+      cooldownRevision.current++
+      setPoolCooldown(result.cooldown)
+    } catch {
+      setPoolCooldownFailed(true)
+    } finally {
+      setPoolCooldownBusy(false)
+    }
   }, [rpc])
   const setProviderError = useCallback((provider: SubscriptionProvider, message: string | undefined): void => {
     if (!mountedRef.current) return
@@ -755,6 +755,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
   /** Refetch every provider's status; stop a provider's poller once its attempt settles. */
   const refresh = useCallback(async (): Promise<void> => {
     if (rpc === undefined) return
+    const revision = cooldownRevision.current
     let response: StatusResponse
     try {
       response = await callSubscriptionsAuth<StatusResponse>(rpc, 'status', {})
@@ -771,7 +772,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
     const provider = focused instanceof HTMLElement ? focused.closest<HTMLElement>('[data-subscription-provider]')?.dataset.subscriptionProvider as SubscriptionProvider | undefined : undefined
     focusToRestore.current = focused instanceof HTMLElement && provider ? { element: focused, provider } : null
     setStatuses(response.providers)
-    if (typeof response.poolCooldown === 'boolean') setPoolCooldown(response.poolCooldown)
+    if (revision === cooldownRevision.current) setPoolCooldown(response.poolCooldown)
     setSelectedProvider(current => current ?? sortedSubscriptionProviders(response.providers)[0].id)
     // The poll recovered: drop any error line a previous failed poll left.
     for (const { id } of PROVIDERS) setProviderError(id, undefined)
@@ -1388,6 +1389,11 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
     </div>
   )
 
+  const cooldownSetting = poolCooldown === undefined ? null : (
+    <PoolCooldownSetting t={t} enabled={poolCooldown} busy={poolCooldownBusy || rpc === undefined}
+      failed={poolCooldownFailed} onChange={togglePoolCooldown} />
+  )
+
   const providerTabsNode = (
     <SubscriptionTabs prefix={tabIdPrefix} label={t('providerTabs')} active={activeProvider}
       scrollLeftLabel={t('scrollProvidersLeft')} scrollRightLabel={t('scrollProvidersRight')}
@@ -1419,8 +1425,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
             </div>
             <aside className="dsh-subscriptions-embedded-aside">
               <UsageBadgeDisplaySetting t={t} onOpenUsageDashboard={openDashboard} />
-              <PoolCooldownSetting rpc={rpc} t={t} enabled={poolCooldown} busy={poolCooldownBusy}
-                failed={poolCooldownFailed} onChange={togglePoolCooldown} />
+              {cooldownSetting}
               {proxyCardNode}
             </aside>
           </div>
@@ -1433,8 +1438,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
           </div>
           <div style={styles.separator} />
           <UsageBadgeDisplaySetting t={t} onOpenUsageDashboard={openDashboard} />
-          <PoolCooldownSetting rpc={rpc} t={t} enabled={poolCooldown} busy={poolCooldownBusy}
-            failed={poolCooldownFailed} onChange={togglePoolCooldown} />
+          {cooldownSetting}
           {proxyCardNode}
         </>
       )}

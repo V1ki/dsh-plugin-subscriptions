@@ -202,7 +202,7 @@ Core plugin configuration in your DSH profile:
       copilot:                        # manual entries disable Copilot catalog discovery
         - { id: gpt-5.6-sol, wire: responses }   # copilot only: pin chat-completions or responses
     pool:
-      enabled: true                   # default; active when a provider has ≥2 accounts
+      enabled: true                   # enabled by default, including for one account
       strategy: quota_aware           # priority | quota_aware | quota_normalized
       switchMargin: 2                 # hysteresis factor for quota_aware / quota_normalized
       autoAccounts: true              # automatically pool shared catalog models across accounts
@@ -218,9 +218,9 @@ Core plugin configuration in your DSH profile:
           - { provider: grok, model: grok-4.6 }
 ```
 
-`pool.cooldown: false` disables member cooldown records: failover inside one request still works, but the failure is not remembered, so the next request retries the same account and backing off is left to the DSH retry engine or whatever third-party retry plugin you installed. Single-account setups should turn it off — otherwise one transient failure parks the only account for 60 s (codex may instead adopt the wait advertised in the SSE error) and every retry hits `every member is cooling down` immediately. Quota (429) and credential failures stop being remembered too, so pair it with your retry plugin's attempt cap.
+By default, the pool temporarily skips failed accounts. A server error can put even a single account on cooldown for 60 seconds. With `pool.cooldown: false`, failover still works within a request and later requests can select the account again. The chat pool still passes upstream retry delays to the host. Limit retry attempts because the pool also stops remembering rate limits and credential failures across requests. Usage checks still exclude accounts with confirmed exhaustion and no usable credits.
 
-No file editing is required either: the **Remember failed accounts (cooldown)** switch in **Settings → Subscriptions** applies immediately to both the chat and image account pools and persists to `~/.dsh/plugins/subscriptions/pool-cooldown.json`. An explicit switch wins over `pool.cooldown`; when unset, the config value applies.
+The **Remember failed accounts (cooldown)** switch in **Settings → Subscriptions** applies to chat and image pools as soon as the save succeeds. The saved value in `~/.dsh/plugins/subscriptions/pool-cooldown.json` overrides `pool.cooldown`.
 
 To automatically wait out a disclosed 429 rate-limit window when a single account or an entire pool is cooling down (up to `rateLimit.maxWaitMs`), include [`@deepseek-ai/dsh-llm-retry`](https://www.npmjs.com/package/@deepseek-ai/dsh-llm-retry) in your profile composition:
 

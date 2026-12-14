@@ -202,7 +202,7 @@ DSH profile 中的核心插件配置示例：
       copilot:                        # 手工条目会关闭 Copilot 目录自动发现
         - { id: gpt-5.6-sol, wire: responses }   # 仅 copilot：固定为 chat-completions 或 responses
     pool:
-      enabled: true                   # 默认开启；同一服务商登录 ≥2 个账号时生效
+      enabled: true                   # 默认开启，单账号也适用
       strategy: quota_aware           # priority | quota_aware | quota_normalized
       switchMargin: 2                 # quota_aware / quota_normalized 的粘性切换滞后倍率
       autoAccounts: true              # 自动把共有目录模型池化到同服务商各账号
@@ -218,9 +218,9 @@ DSH profile 中的核心插件配置示例：
           - { provider: grok, model: grok-4.6 }
 ```
 
-`pool.cooldown: false` 关闭成员冷却记录：同一次请求内仍然会失败切换到下一个账号，但失败不会被记住，下一次请求照常重试同一个账号，退避交给 DSH 内核的重试引擎或你装的第三方重试插件接管。单账号应当关掉它——否则一次瞬时失败会把唯一账号停用 60 秒（codex 还可能沿用 SSE 里上游给的等待时长），重试只会立刻撞上 `every member is cooling down`。关掉后配额（429）与凭证失效也不再记忆，请配合重试插件的次数上限使用。
+账号池默认会暂时跳过失败的账号。即使只有一个账号，服务端故障也可能让它冷却 60 秒。设置 `pool.cooldown: false` 后，同一次请求仍可切换账号，后续请求可以重新选择失败的账号。聊天账号池仍会把上游提供的重试等待时间传给宿主。关闭冷却也会取消对限流和凭证失效的跨请求记录，建议限制重试次数。用量检查仍会排除已确认额度耗尽且没有可用余额的账号。
 
-也可以不碰配置文件：**设置 → 订阅** 里的「记住失败账号（冷却）」开关会立刻作用于聊天与图片账号池，并持久化到 `~/.dsh/plugins/subscriptions/pool-cooldown.json`；显式开关优先于 `pool.cooldown`，未设置时跟随配置。
+也可以在**设置 → 订阅**中切换「记住失败账号（冷却）」。保存成功后，聊天和图片账号池立即生效。设置保存在 `~/.dsh/plugins/subscriptions/pool-cooldown.json`，优先于 `pool.cooldown`。
 
 如需在单账号或整个账号池均处于冷却时自动等待服务端披露的 429 重开时刻（受 `rateLimit.maxWaitMs` 上限约束），请在 profile 编排中加入 [`@deepseek-ai/dsh-llm-retry`](https://www.npmjs.com/package/@deepseek-ai/dsh-llm-retry)：
 

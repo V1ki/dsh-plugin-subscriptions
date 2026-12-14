@@ -20,11 +20,19 @@ let releaseStatus!: () => void
 const firstStatus = new Promise<void>(resolve => { releaseStatus = resolve })
 state.releaseStatus = releaseStatus
 let statusCalls = 0
+state.poolCooldown = true
 const rpc = { call: async (_channel: string, method: string, payload: any) => {
   const endpoint = method.split('.').at(-1)
   if (endpoint === 'status') {
     if (++statusCalls === 1) await firstStatus
-    return { ok: true, value: { providers: structuredClone(state.providers) } }
+    const value = { providers: structuredClone(state.providers), poolCooldown: state.poolCooldown }
+    if (state.delayStatus) await new Promise<void>(resolve => { state.resumeStatus = resolve })
+    return { ok: true, value }
+  }
+  if (endpoint === 'setPoolCooldown') {
+    if (state.failSave) return { ok: false, error: { message: 'disk full' } }
+    state.poolCooldown = payload.enabled
+    return { ok: true, value: { ok: true, cooldown: state.poolCooldown } }
   }
   if (endpoint === 'setGoogleOAuth') {
     const provider = state.providers['google-ai-ultra']

@@ -38,6 +38,7 @@ Configure the plugin under its entry in your DSH composition (`name: dsh-plugin-
       strategy: quota_aware
       switchMargin: 2
       autoAccounts: true
+      cooldown: true
       # families: {}
       # tiers: {}
 ```
@@ -96,7 +97,8 @@ The plugin skips legacy `antigravity` auth entries, provider preferences, tool h
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `pool.enabled` | `boolean` | `true` | Enables multi-account pooling (requires ≥2 accounts of a provider) and automatic `image_generate` account scheduling. |
+| `pool.enabled` | `boolean` | `true` | Enables chat pooling and automatic `image_generate` scheduling, including for one account. |
+| `pool.cooldown` | `boolean` | `true` | Temporarily skips failed members on later requests. Turning this off clears chat and image cooldown records and retains failover within a request. |
 | `pool.strategy` | `'priority' \| 'quota_aware' \| 'quota_normalized'` | `'quota_aware'` | Member selection strategy. See [Pool and rate limits](./pool-and-rate-limits.md). |
 | `pool.switchMargin` | `number` (≥ `1`) | `2` | Hysteresis multiplier for `quota_aware` / `quota_normalized`: a challenger must out-score the sticky member by more than this factor to take over. |
 | `pool.autoAccounts` | `boolean` | `true` | Automatically pool every discovered catalog model across eligible accounts of that provider (also controls `image_generate` account scheduling). |
@@ -123,6 +125,7 @@ All persistent plugin state lives under `~/.dsh/plugins/subscriptions/` (resolve
 | `kimi-device-id` | `0600` | Stable device ID used by Kimi login, token refresh, and inference. | A new ID is generated after deletion. |
 | `proxy.json` | `0600` | Optional plugin-scoped HTTP/HTTPS proxy URL, bypass list, and optional basic-auth username/password (the password is never returned to the browser). | **May contain proxy password.** Deleting disables the plugin proxy override and falls back to host routing. |
 | `provider-settings.json` | `0600` | UI-managed provider settings: provider/model display names, account aliases, pool participation and `poolModels` allowlists, independent account entries, visible model lists, Codex/Grok context window overrides, Codex subagent speed defaults, Claude `promptCacheTtl` override, Google AI Ultra OAuth credentials under `providers["google-ai-ultra"]`, and creation-time `toolHistory`. | Deleting removes saved UI preferences and the OAuth client configured in Settings. |
+| `pool-cooldown.json` | `0600` | Cooldown preference saved in Subscriptions settings. Overrides `pool.cooldown`. | Remove and restart to use the configured value again. |
 | `model-defaults.json` | `0600` | Per-provider, per-model default reasoning effort overrides saved from **Edit model list**. | Safe to delete; models revert to following provider defaults. |
 | `model-speeds.json` | `0600` | Last remembered Codex or Claude composer Speed choice (`standard` / `fast`) per underlying model. | Safe to delete; composer speed resets to `standard`. |
 | `models.json` | default | Cached discovered model catalogs (default and non-default accounts) with capability metadata (`reasoning`, `contextWindow`, etc.). | **Cache only.** Safe to delete; repopulated on the next catalog discovery. |

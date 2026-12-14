@@ -1,20 +1,12 @@
 import { useId } from 'react'
 import type { CSSProperties } from 'react'
-import type { ConnectionHandle } from '@deepseek-ai/dsh-api-remotes/client'
 import { SettingHelp } from './SettingHelp.js'
-import { callSubscriptionsAuth } from './subscriptions-rpc.js'
 import type { SubscriptionsKey } from './locales.js'
 
 type Translate = (key: SubscriptionsKey, params?: Record<string, unknown>) => string
 
-/**
- * The pool-cooldown switch. On by default (fail over and skip the account);
- * turning it off leaves retry and backoff entirely to the host retry policy,
- * which is what a single-account setup needs — a parked account would make
- * every retry fail instantly.
- */
-export function PoolCooldownSetting({ rpc, t, enabled, busy, failed, onChange }: {
-  rpc: ConnectionHandle['rpc']
+/** The checkbox reflects the last setting confirmed by the server. */
+export function PoolCooldownSetting({ t, enabled, busy, failed, onChange }: {
   t: Translate
   /** The effective value reported by the status endpoint. */
   enabled: boolean
@@ -36,7 +28,7 @@ export function PoolCooldownSetting({ rpc, t, enabled, busy, failed, onChange }:
             id={id}
             type="checkbox"
             checked={enabled}
-            disabled={busy || rpc === undefined}
+            disabled={busy}
             onChange={event => { onChange(event.currentTarget.checked) }}
           />
           <span style={styles.hint}>{enabled ? t('poolCooldownOn') : t('poolCooldownOff')}</span>

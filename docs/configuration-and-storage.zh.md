@@ -38,6 +38,7 @@
       strategy: quota_aware
       switchMargin: 2
       autoAccounts: true
+      cooldown: true
       # families: {}
       # tiers: {}
 ```
@@ -96,7 +97,8 @@ Google AI Ultra 默认使用内置桌面应用 OAuth 客户端。插件按以下
 
 | 配置键 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `pool.enabled` | `boolean` | `true` | 启用多账号模型池（需同一 provider 登录 ≥2 个账号）以及 `image_generate` 的自动账号调度。 |
+| `pool.enabled` | `boolean` | `true` | 启用聊天账号池和 `image_generate` 自动调度，单账号也适用。 |
+| `pool.cooldown` | `boolean` | `true` | 后续请求暂时跳过失败的成员。关闭后清空聊天和图片账号池的冷却记录，保留同一次请求内的故障切换。 |
 | `pool.strategy` | `'priority' \| 'quota_aware' \| 'quota_normalized'` | `'quota_aware'` | 成员选择策略，详见[模型池、付费额度兜底与限流处理](./pool-and-rate-limits.zh.md)。 |
 | `pool.switchMargin` | `number`（≥ `1`） | `2` | `quota_aware` / `quota_normalized` 的滞后切换倍率：挑战者得分必须严格超过粘性成员得分的该倍数才会接管。 |
 | `pool.autoAccounts` | `boolean` | `true` | 自动将每个目录模型池化到该 provider 所有符合条件的已登录账号上（同时控制 `image_generate` 的自动账号调度）。 |
@@ -123,6 +125,7 @@ Google AI Ultra 默认使用内置桌面应用 OAuth 客户端。插件按以下
 | `kimi-device-id` | `0600` | Kimi 登录、续期和推理请求使用的持久设备 ID。 | 删除后会生成新 ID。 |
 | `proxy.json` | `0600` | 可选的插件级 HTTP/HTTPS 代理地址、绕过列表以及可选的 Basic Auth 用户名/密码（密码永不回传给浏览器）。 | **可能包含代理密码。** 删除后会关闭插件代理并回退至宿主网络路由。 |
 | `provider-settings.json` | `0600` | 界面中保存的 provider 设置：服务商与模型显示名、账号别名、账号池参与开关与 `poolModels` 白名单、独立账号模型入口、可见模型列表、Codex/Grok 上下文窗口覆盖、Codex 子代理默认速度、Claude `promptCacheTtl` 覆盖、`providers["google-ai-ultra"]` 下的 Google AI Ultra OAuth 凭据，以及按会话创建时间生效的 `toolHistory`。 | 删除会清空界面偏好和通过设置保存的 OAuth 客户端凭据。 |
+| `pool-cooldown.json` | `0600` | 在订阅设置中保存的冷却开关，优先于 `pool.cooldown`。 | 删除并重启后恢复使用配置值。 |
 | `model-defaults.json` | `0600` | 在 **编辑模型列表** 中为各 provider 模型保存的默认推理强度覆盖。 | 可安全删除；模型恢复为跟随服务商默认推理强度。 |
 | `model-speeds.json` | `0600` | 按底层模型记住的 Codex 或 Claude 输入框上次速度选择（`standard` / `fast`）。 | 可安全删除；输入框速度重置为 `standard`。 |
 | `models.json` | 默认 | 已发现模型目录（含默认与非默认账号）及其能力元数据（`reasoning`、`contextWindow` 等）的本地缓存。 | **纯缓存文件。** 可安全删除，下次目录发现时自动重建。 |
