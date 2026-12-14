@@ -242,6 +242,8 @@ Prefer DSH's host-managed proxy (`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` and 
 
 An optional per-plugin override remains available in **Settings → Subscriptions → Proxy → Configure…** for subscription-only routing (covering token exchanges, model streams, usage lookups, catalog discovery, and `web_search` / `x_search` / `image_generate` / `video_generate`). Configure the HTTP(S) proxy URL (`http://127.0.0.1:7890`), optional username/password (saved in `~/.dsh/plugins/subscriptions/proxy.json`, mode `0600`, never returned to the browser), and optional comma-separated bypass hosts, then verify with **Test**. Changes apply immediately without restarting; disabled/bypassed requests fall back to DSH's global fetch routing (use host `NO_PROXY` for guaranteed direct connections). Browser OAuth tabs follow your browser/system proxy, and SOCKS proxies are not supported.
 
+**Follow the system proxy** avoids retyping a URL that the OS already knows: enable it in the same dialog and the plugin re-reads the operating system's own setting (macOS `scutil --proxy`, the Windows WinINET `Internet Settings` key, or the `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` family on Linux) about once a minute and routes through it, merging the OS bypass list with the loopback hosts OAuth callbacks need. This is the mode that makes a VPN client which only configures the OS (Clash, Surge, Veee…) work for token exchange without restarts; a SOCKS-only system proxy is reported as absent rather than mis-configured, and the manual URL and credentials stay unused in this mode.
+
 ## Documentation
 
 - [Documentation Index](docs/README.md) — overview of all guides
