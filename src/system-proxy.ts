@@ -101,6 +101,17 @@ function originOf(host: string, port: string): string | undefined {
  * @param raw - the value from the environment.
  * @returns the split, or `undefined` when it is not an HTTP(S) proxy.
  */
+function decodeCredential(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    // A password holding a literal `%` (or any stray escape) is not valid
+    // percent-encoding; use the value verbatim instead of dropping the proxy
+    // and rejecting the whole discovery answer.
+    return value
+  }
+}
+
 function splitCredentials(raw: string): { url: string, auth?: SystemProxyAuth } | undefined {
   const withScheme = raw.includes('://') ? raw : `http://${raw}`
   let parsed: URL
@@ -110,8 +121,8 @@ function splitCredentials(raw: string): { url: string, auth?: SystemProxyAuth } 
     return undefined
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined
-  const username = decodeURIComponent(parsed.username)
-  const password = decodeURIComponent(parsed.password)
+  const username = decodeCredential(parsed.username)
+  const password = decodeCredential(parsed.password)
   const auth = username === '' && password === '' ? undefined : { username, password }
   // The origin drops the path, query and fragment a proxy URL should not have
   // anyway; it also drops the userinfo just lifted out.

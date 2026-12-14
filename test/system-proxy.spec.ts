@@ -156,6 +156,14 @@ test('the SOCKS refusal message does not print an embedded password', () => {
   assert.equal((info.error ?? '').includes('secret'), false)
 })
 
+test('a password with a literal percent sign still yields a usable proxy', () => {
+  // `decodeURIComponent` rejects `%zz`; discovery must not throw over it.
+  const info = parseEnvProxy({ HTTPS_PROXY: 'http://user:se%zzcret@127.0.0.1:7890' })
+  assert.equal(info.found, true)
+  assert.equal(info.url, 'http://127.0.0.1:7890')
+  assert.deepEqual(info.auth, { username: 'user', password: 'se%zzcret' })
+})
+
 test('mergeBypass always folds in the loopback hosts', () => {
   const merged = mergeBypass(['*.local'], undefined)
   for (const entry of LOOPBACK_BYPASS) assert.ok(merged.includes(entry))

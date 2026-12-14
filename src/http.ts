@@ -352,7 +352,14 @@ async function applyConfig(cfg: ProxyConfig | undefined): Promise<void> {
   let nextRoute: ResolvedRoute = { bypass: [] }
   if (cfg !== undefined) {
     configError = undefined
-    nextRoute = await resolveRoute(cfg)
+    try {
+      nextRoute = await resolveRoute(cfg)
+    } catch (error) {
+      // A probe that fails must never fail the caller's request: degrade to
+      // host routing and keep the reason on the config view.
+      withError(error)
+      nextRoute = { bypass: cfg.bypass }
+    }
     try {
       next = buildAgent(nextRoute)
     } catch (error) {
