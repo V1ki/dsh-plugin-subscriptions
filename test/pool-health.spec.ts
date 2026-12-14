@@ -20,6 +20,7 @@ import {
   MAX_QUOTA_COOLDOWN_MS,
   memberKey,
   PoolHealthRegistry,
+  recoveryHintUntil,
   TRANSIENT_COOLDOWN_MS,
 } from '../src/providers/pool-health.js'
 
@@ -57,19 +58,32 @@ test('classifyPoolFailure: the provider retry-after wins over the default cooldo
   })
 })
 
-test('classifyPoolFailure: a disclosed window reset is capped instead of parking for days', () => {
+test('classifyPoolFailure: a disclosed window reset caps internal cooldown while preserving genuine retry hint', () => {
   // The reported case: a weekly-window 429 carried a ~41 h reset, which used to
   // park the whole account for that exact span on the strength of ONE response.
-  const error = new LlmError('usage limit reached', 'RATE_LIMIT', { providerRetryAfterMs: 41 * 3_600_000 })
+  const longResetMs = 41 * 3_600_000
+  const error = new LlmError('usage limit reached', 'RATE_LIMIT', { providerRetryAfterMs: longResetMs })
   const action = classifyPoolFailure(error, 'codex')
-  assert.equal(action.action, 'switch')
-  assert.ok('cooldownMs' in action)
-  assert.equal(action.cooldownMs, MAX_QUOTA_COOLDOWN_MS)
-  assert.ok(MAX_QUOTA_COOLDOWN_MS < 41 * 3_600_000)
-  // Under the cap the provider's own shorter hint is still honoured exactly.
-  const short = classifyPoolFailure(new LlmError('slow', 'RATE_LIMIT', { providerRetryAfterMs: 90_000 }), 'codex')
-  assert.ok('cooldownMs' in short)
-  assert.equal(short.cooldownMs, 90_000)
+  assert.deepEqual(action, {
+    action: 'switch',
+    cooldownMs: MAX_QUOTA_COOLDOWN_MS,
+    retryAfterMs: longResetMs,
+    reason: 'RATE_LIMIT',
+    scope: 'account',
+  })
+  assert.ok(MAX_QUOTA_COOLDOWN_MS < longResetMs)
+  // Model-scoped providers (Claude) honour their disclosed reset uncapped.
+  assert.deepEqual(classifyPoolFailure(error, 'claude'), {
+    action: 'switch',
+    cooldownMs: longResetMs,
+    reason: 'RATE_LIMIT',
+    scope: 'member',
+  })
+  // Under the cap the provider's own shorter hint is honoured without an override.
+  assert.deepEqual(
+    classifyPoolFailure(new LlmError('slow', 'RATE_LIMIT', { providerRetryAfterMs: 90_000 }), 'codex'),
+    { action: 'switch', cooldownMs: 90_000, reason: 'RATE_LIMIT', scope: 'account' },
+  )
 })
 
 test('classifyPoolFailure: Google monthly allowance cools the account only with a reset hint', () => {
@@ -234,15 +248,104 @@ test('PoolHealthRegistry: blockingRecords reports the live records that hold a m
   assert.deepEqual(registry.blockingRecords('codex', 'a1', 'm', 0), [])
 })
 
-test('PoolHealthRegistry: clearQuotaCooldowns drops quota parks and keeps account verdicts', () => {
+test('PoolHealthRegistry: clearQuotaCooldowns isolates per-model records and keeps non-quota verdicts', () => {
   const registry = new PoolHealthRegistry()
   registry.markUnavailable(accountKey('codex', 'a1'), 45 * 3_600_000, 'RATE_LIMIT', 0)
   registry.markUnavailable(memberKey('codex', 'a1', 'm'), 30 * 3_600_000, 'QUOTA', 0)
   registry.markUnavailable(memberKey('codex', 'a1', 'n'), 60_000, 'SERVER', 0)
   registry.markUnavailable(accountKey('codex', 'a2'), 45 * 3_600_000, 'RATE_LIMIT', 0)
-  assert.equal(registry.clearQuotaCooldowns('codex', 'a1'), 2, 'both quota records are released')
+  // Account-only clear leaves per-model records isolated.
+  assert.equal(registry.clearQuotaCooldowns('codex', 'a1'), 1)
+  assert.equal(registry.isAvailable(accountKey('codex', 'a1'), 1000), true)
+  assert.equal(registry.isMemberAvailable('codex', 'a1', 'm', 1000), false, 'per-model record stays isolated without model arg')
+  assert.equal(registry.clearQuotaCooldowns('codex', 'a1', 'm'), 1)
   assert.equal(registry.isMemberAvailable('codex', 'a1', 'm', 1000), true)
   assert.equal(registry.isMemberAvailable('codex', 'a1', 'n', 1000), false, 'the server park survives')
   assert.equal(registry.isMemberAvailable('codex', 'a2', 'm', 1000), false, 'the other account is untouched')
-  assert.equal(registry.clearQuotaCooldowns('codex', 'a1'), 0, 'idempotent once nothing quota-shaped remains')
+  assert.equal(registry.clearQuotaCooldowns('codex', 'a1', 'm'), 0, 'idempotent once nothing quota-shaped remains')
+
+  // Claude per-model cooldowns stay isolated from sibling models and AUTH blocks.
+  registry.markUnavailable(memberKey('claude', 'a1', 'claude-opus-5'), 4 * 3_600_000, 'RATE_LIMIT', 0)
+  registry.markUnavailable(memberKey('claude', 'a1', 'claude-sonnet-5'), 2 * 3_600_000, 'RATE_LIMIT', 0)
+  registry.markUnavailable(accountKey('claude', 'a1'), AUTH_COOLDOWN_MS, 'AUTH', 0)
+  assert.equal(registry.clearQuotaCooldowns('claude', 'a1', 'claude-sonnet-5'), 1)
+  assert.equal(registry.isAvailable(memberKey('claude', 'a1', 'claude-sonnet-5'), 1000), true)
+  assert.equal(registry.isAvailable(memberKey('claude', 'a1', 'claude-opus-5'), 1000), false, 'sibling model record survives')
+  assert.equal(registry.isAvailable(accountKey('claude', 'a1'), 1000), false, 'AUTH record survives')
+})
+
+test('PoolHealthRegistry: capped internal cooldown keeps genuine retryUntil for earliestRecovery', () => {
+  const registry = new PoolHealthRegistry()
+  const a1 = accountKey('codex', 'a1')
+  const a2 = accountKey('codex', 'a2')
+  registry.markUnavailable(a1, MAX_QUOTA_COOLDOWN_MS, 'RATE_LIMIT', 0, { retryAfterMs: 41 * 3_600_000 })
+  registry.markUnavailable(a2, MAX_QUOTA_COOLDOWN_MS, 'RATE_LIMIT', 0, { retryAfterMs: 2 * 3_600_000 })
+  const keys = new Set([a1, a2])
+  const earliest = registry.earliestRecoveryRecord(keys, 1000)
+  assert.deepEqual(earliest, {
+    key: a2,
+    unavailableUntil: MAX_QUOTA_COOLDOWN_MS,
+    retryUntil: 2 * 3_600_000,
+    reason: 'RATE_LIMIT',
+  })
+  assert.equal(recoveryHintUntil(earliest!), 2 * 3_600_000)
+  assert.equal(registry.earliestRecovery(keys, 1000), 2 * 3_600_000)
+  // Internal cooldown still expires after MAX_QUOTA_COOLDOWN_MS so the pool can re-probe.
+  assert.equal(registry.isAvailable(a1, MAX_QUOTA_COOLDOWN_MS - 1), false)
+  assert.equal(registry.isAvailable(a1, MAX_QUOTA_COOLDOWN_MS), true)
+})
+
+test('PoolHealthRegistry: reconcilableQuotaRecord and releaseQuotaRecord enforce policy and CAS', () => {
+  const registry = new PoolHealthRegistry()
+  // Short Retry-After and default burst backoff are NOT reconcilable.
+  registry.markUnavailable(accountKey('codex', 'short'), 90_000, 'RATE_LIMIT', 1000)
+  registry.markUnavailable(accountKey('codex', 'burst'), DEFAULT_QUOTA_COOLDOWN_MS, 'RATE_LIMIT', 1000)
+  registry.markUnavailable(accountKey('codex', 'cap'), MAX_QUOTA_COOLDOWN_MS, 'RATE_LIMIT', 1000)
+  assert.equal(registry.reconcilableQuotaRecord('codex', 'short', 'm', 1000), undefined)
+  assert.equal(registry.reconcilableQuotaRecord('codex', 'burst', 'm', 1000), undefined)
+  assert.equal(registry.reconcilableQuotaRecord('codex', 'cap', 'm', 1000), undefined)
+
+  // Claude per-model resets and non-quota account verdicts are NOT reconcilable.
+  registry.markUnavailable(memberKey('claude', 'c1', 'claude-opus-5'), 4 * 3_600_000, 'RATE_LIMIT', 1000)
+  registry.markUnavailable(accountKey('google-ai-ultra', 'g1'), 7 * 86_400_000, GOOGLE_ALLOWANCE_LIMIT_CODE, 1000)
+  registry.markUnavailable(accountKey('codex', 'auth'), AUTH_COOLDOWN_MS, 'AUTH', 1000)
+  assert.equal(registry.reconcilableQuotaRecord('claude', 'c1', 'claude-opus-5', 1000), undefined)
+  assert.equal(registry.reconcilableQuotaRecord('google-ai-ultra', 'g1', 'gemini', 1000), undefined)
+  assert.equal(registry.reconcilableQuotaRecord('codex', 'auth', 'm', 1000), undefined)
+
+  // Long account-wide quota park IS reconcilable, unless also blocked by a member record.
+  registry.markUnavailable(accountKey('codex', 'long'), MAX_QUOTA_COOLDOWN_MS, 'RATE_LIMIT', 1000, {
+    retryAfterMs: 41 * 3_600_000,
+  })
+  const captured = registry.reconcilableQuotaRecord('codex', 'long', 'm', 1000)
+  assert.ok(captured !== undefined)
+  assert.equal(captured.key, accountKey('codex', 'long'))
+  assert.equal(captured.recordedAt, 1000)
+
+  // A newer block written to the same key invalidates the captured id (CAS protects it).
+  registry.markUnavailable(accountKey('codex', 'long'), AUTH_COOLDOWN_MS, 'AUTH', 2000)
+  assert.equal(registry.releaseQuotaRecord(captured.key, captured.id), false)
+  assert.equal(registry.coolingRecord(captured.key, 2000)?.reason, 'AUTH')
+})
+
+test('PoolHealthRegistry: overlapping short and long hints respect the short backoff in either order', () => {
+  for (const longFirst of [true, false]) {
+    const registry = new PoolHealthRegistry()
+    const key = accountKey('codex', 'a1')
+    const long = () => registry.markUnavailable(key, MAX_QUOTA_COOLDOWN_MS, 'RATE_LIMIT', 0, { retryAfterMs: 41 * 3_600_000 })
+    const short = () => registry.markUnavailable(key, 90_000, 'RATE_LIMIT', 0)
+    if (longFirst) {
+      long()
+      const captured = registry.reconcilableQuotaRecord('codex', 'a1', 'm', 0)
+      assert.ok(captured)
+      short()
+      assert.equal(registry.releaseQuotaRecord(key, captured.id), false)
+    } else {
+      short()
+      long()
+    }
+    assert.equal(registry.reconcilableQuotaRecord('codex', 'a1', 'm', 89_999), undefined)
+    assert.ok(registry.reconcilableQuotaRecord('codex', 'a1', 'm', 90_000))
+    assert.equal(registry.earliestRecovery(new Set([key]), 90_000), 41 * 3_600_000)
+  }
 })

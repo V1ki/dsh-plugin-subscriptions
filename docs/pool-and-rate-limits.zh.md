@@ -56,7 +56,7 @@ Failover 仅发生在输出首个内容块**之前**（前置 `usage` 元数据�
 
 | 错误码 | 处理动作 | 冷却时长 | 冷却范围 |
 | --- | --- | --- | --- |
-| `QUOTA`、`RATE_LIMIT` | 切换成员并使该账号用量缓存过期 | 优先使用服务商披露的 `retry-after` / 重置时间，否则 `5 分钟`（`DEFAULT_QUOTA_COOLDOWN_MS`） | `claude` 为**单成员**（按模型限额）；`codex`、`grok`、`copilot`、`google-ai-ultra` 为**整账号**。 |
+| `QUOTA`、`RATE_LIMIT` | 切换成员并使该账号用量缓存过期 | 优先使用服务商披露的 `retry-after` / 重置时间，否则 `5 分钟`（`DEFAULT_QUOTA_COOLDOWN_MS`）。账号池最多跳过整个账号 1 小时。 | `claude` 为**单成员**（按模型限额，不截断）；其他服务商为**整账号**。 |
 | `GOOGLE_AI_ULTRA_ALLOWANCE_LIMIT` | 切换成员 | Google 提供重置等待时间时，按该时间冷却 | **整账号**（该账号的所有 Gemini 模型） |
 | `ACCOUNT_SUSPENDED` | 切换成员 | `24 小时`（`AUTH_COOLDOWN_MS`） | 整账号 |
 | `AUTH`、`INVALID_CREDENTIAL`、`MISSING_CREDENTIAL` | 切换成员 | `24 小时`（`AUTH_COOLDOWN_MS`，重新登录后立即清除） | 整账号 |
@@ -64,6 +64,14 @@ Failover 仅发生在输出首个内容块**之前**（前置 `usage` 元数据�
 | `TIMEOUT`、`HTTP_402`、`HTTP_404` | 切换成员 | `60 秒`（`TRANSIENT_COOLDOWN_MS`） | 单成员 |
 | `EMPTY_RESPONSE`、`TRANSPORT` | 切换成员 | **无冷却**（不记录冷却，其他会话仍可立即使用该成员） | — |
 | `CONTEXT_WINDOW_EXCEEDED`、`ABORTED`、`HTTP_400`、图片输出错误及其他错误 | 立即抛出 | 无 | — |
+
+### 何时提前解除冷却
+
+如果服务商要求整个账号等待超过 1 小时，账号池最多跳过该账号 1 小时。期间有新请求时，账号池可以重新查询用量。只有查询成功、数据来自限流之后且适用于当前模型，并且仍有订阅额度或可用的 Codex credits，账号池才会提前解除这次冷却。查询失败、缺少适用窗口或只有旧数据时，冷却继续生效。
+
+不超过 1 小时的限流、默认的 5 分钟等待、Claude 单模型冷却和 Google AI Ultra 月度额度冷却都按原定时间执行。用量查询也不会清除认证或服务故障记录。
+
+如果所有成员都因额度或限流而冷却，且最新用量确认每个成员都已耗尽额度、没有可用的 Codex credits，账号池会直接返回 `QUOTA`，不发送推理请求。需要等待重试时，账号池会把最早可恢复成员的实际等待时间传给重试插件。例如，唯一账号收到 41 小时的限流时，插件仍按 41 小时判断是否超过 `rateLimit.maxWaitMs`。
 
 ## 各服务商 429 重置信号与等待策略
 

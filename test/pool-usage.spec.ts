@@ -364,3 +364,66 @@ test('display snapshots preserve timestamps across failure/expiry and leave rout
   assert.ok(recovered.fetchedAt! > first.fetchedAt!)
   assert.deepEqual(raw, { supported: true, windows: [{ kind: 'weekly', usedPercent: 100 }] })
 })
+
+test('quotaFor: freshEvidence requires a fresh, successful snapshot with an applicable window', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  // Unsupported provider (no fetcher)
+  const noFetcher = new PoolUsageTracker(() => undefined)
+  assert.equal((await noFetcher.quotaFor(CODEX_MEMBER)).freshEvidence, undefined)
+
+  // supported: false, empty windows, and non-applicable scoped windows produce no freshEvidence
+  for (const snapshot of [
+    { supported: false },
+    { supported: true, windows: [] },
+    { supported: true, windows: [{ kind: 'weekly' as const, scope: 'opus', usedPercent: 10 }] },
+  ]) {
+    const { tracker } = trackerOf(() => Promise.resolve(snapshot))
+    assert.equal(
+      (await tracker.quotaFor({ ...MEMBER, model: 'claude-sonnet-5' })).freshEvidence,
+      undefined,
+      JSON.stringify(snapshot),
+    )
+  }
+
+  // Fresh applicable window sets freshEvidence (including creditFunded and exhausted)
+  const { tracker: fundedTracker } = trackerOf(() => Promise.resolve({
+    supported: true,
+    windows: [{ kind: 'weekly', usedPercent: 100 }],
+    credits: { hasCredits: true, unlimited: false, balance: '25' },
+  }))
+  const funded = await fundedTracker.quotaFor(CODEX_MEMBER)
+  assert.equal(funded.creditFunded, true)
+  assert.equal(funded.freshEvidence, true)
+
+  // Stale SWR read omits freshEvidence; { fresh: true } awaits refresh; failures omit freshEvidence
+  let fail = false
+  const { tracker, calls } = trackerOf(async () => {
+    if (fail) throw new OAuthEndpointError('limited', 429, undefined, 60_000)
+    return OK_USAGE
+  }, 15)
+  assert.equal((await tracker.quotaFor(MEMBER)).freshEvidence, true)
+  t.mock.timers.tick(25)
+  const swr = await tracker.quotaFor(MEMBER)
+  assert.equal(swr.freshEvidence, undefined, 'stale SWR response must not claim freshEvidence')
+  await new Promise(resolve => setImmediate(resolve))
+  t.mock.timers.tick(25)
+  fail = true
+  const afterFail = await tracker.quotaFor(MEMBER, false, { fresh: true })
+  assert.equal(afterFail.freshEvidence, undefined)
+  const callCountAfterFail = calls.count
+  // Live negative-cache cooldown is still respected even when { fresh: true, minFetchedAt } is requested.
+  const cachedFail = await tracker.quotaFor(MEMBER, false, { fresh: true, minFetchedAt: Date.now() })
+  assert.equal(cachedFail.freshEvidence, undefined)
+  assert.equal(calls.count, callCountAfterFail)
+})
+
+test('quotaFor: a lookup started before an inference failure cannot release its cooldown', async () => {
+  const pending = Promise.withResolvers<ProviderUsage>()
+  const { tracker, calls } = trackerOf(() => pending.promise)
+  const lookup = tracker.quotaFor(CODEX_MEMBER)
+  tracker.expire('codex', CODEX_MEMBER.account)
+  pending.resolve(OK_USAGE)
+  assert.equal((await lookup).freshEvidence, undefined)
+  assert.equal((await tracker.quotaFor(CODEX_MEMBER, false, { fresh: true })).freshEvidence, true)
+  assert.equal(calls.count, 2)
+})

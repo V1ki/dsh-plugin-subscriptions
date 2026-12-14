@@ -56,7 +56,7 @@ Failover only occurs **before** the first content chunk is yielded (leading `usa
 
 | Failure Code | Action | Cooldown Duration | Scope |
 | --- | --- | --- | --- |
-| `QUOTA`, `RATE_LIMIT` | Switch & expire usage cache | Provider `retry-after` / reset hint, else `5m` (`DEFAULT_QUOTA_COOLDOWN_MS`) | **Member** for `claude` (model-scoped quotas); **Account** for `codex`, `grok`, `copilot`, `google-ai-ultra`. |
+| `QUOTA`, `RATE_LIMIT` | Switch & expire usage cache | Provider `retry-after` / reset hint, else `5m` (`DEFAULT_QUOTA_COOLDOWN_MS`). The pool skips an entire account for at most one hour. | **Member** for `claude` (model-scoped quotas, uncapped); **Account** for other providers. |
 | `GOOGLE_AI_ULTRA_ALLOWANCE_LIMIT` | Switch | Google's reported reset delay, when available | **Account** (all Gemini models on that account) |
 | `ACCOUNT_SUSPENDED` | Switch | `24h` (`AUTH_COOLDOWN_MS`) | Account |
 | `AUTH`, `INVALID_CREDENTIAL`, `MISSING_CREDENTIAL` | Switch | `24h` (`AUTH_COOLDOWN_MS`, cleared immediately on re-login) | Account |
@@ -64,6 +64,14 @@ Failover only occurs **before** the first content chunk is yielded (leading `usa
 | `TIMEOUT`, `HTTP_402`, `HTTP_404` | Switch | `60s` (`TRANSIENT_COOLDOWN_MS`) | Member |
 | `EMPTY_RESPONSE`, `TRANSPORT` | Switch | **None** (no cooldown recorded; other sessions can still use the member) | — |
 | `CONTEXT_WINDOW_EXCEEDED`, `ABORTED`, `HTTP_400`, image output errors, other errors | Rethrow immediately | None | — |
+
+### When a cooldown can end early
+
+If a provider asks an entire account to wait longer than one hour, the pool skips that account for at most one hour. A new request can trigger a usage check during that time. The pool can lift the cooldown early only if a successful check started after the rejection, covers the requested model, and shows remaining included quota or spendable Codex credits. Missing, stale or failed lookups leave the cooldown in place.
+
+Usage checks never shorten waits of one hour or less, the default five-minute backoff, Claude per-model resets or Google AI Ultra monthly allowance limits. They also leave authentication and service failures untouched.
+
+If every member is cooling down due to quota or rate limits and fresh usage confirms all have exhausted their quota without spendable Codex credits, the pool returns `QUOTA` without sending an inference request. For retryable failures, the pool reports the earliest actual provider reset across members. For example, a single account with a 41-hour reset still reports 41 hours to the retry plugin for its `rateLimit.maxWaitMs` check.
 
 ## Per-Provider 429 Reset Signals and Waiting
 

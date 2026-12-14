@@ -25,7 +25,15 @@ import type { ProviderId } from '../auth/store.js'
 import type { AccountAwareAdapter } from './accounts.js'
 import type { ConcretePoolMember, PoolDefinition, PoolMemberRef } from './pool-family.js'
 import { poolKey } from './pool-family.js'
-import { accountKey, classifyPoolFailure, isQuotaCooldownReason, memberKey, PoolHealthRegistry } from './pool-health.js'
+import {
+  accountKey,
+  classifyPoolFailure,
+  isQuotaCooldownReason,
+  memberKey,
+  PoolHealthRegistry,
+  recoveryHintUntil,
+  type CoolingRecord,
+} from './pool-health.js'
 import type { MemberQuota, PoolUsageTracker } from './pool-usage.js'
 import { llmErrorFromFailure, withAbortSignal } from './common.js'
 import { allowanceDecision, GOOGLE_ALLOWANCE_LIMIT_CODE } from './google-ai-ultra-errors.js'
@@ -270,7 +278,8 @@ export class PoolAdapter extends LlmAdapter {
     for (const member of candidates) {
       options.signal?.throwIfAborted()
       const adapter = this.options.adapters[member.provider]
-      if (adapter === undefined) continue
+      // An earlier attempt in this tier may have just cooled the entire account.
+      if (!adapter || !this.options.health.isMemberAvailable(member.provider, member.account, member.model)) continue
       tried += 1
       const iterator = streamAccountWithReplay(
         adapter, { ...options, provider: member.provider }, member.account, member.model, this.options.onRequestEnd,
@@ -304,6 +313,8 @@ export class PoolAdapter extends LlmAdapter {
               : memberKey(member.provider, member.account, member.model),
             classification.cooldownMs,
             classification.reason,
+            Date.now(),
+            classification.retryAfterMs === undefined ? undefined : { retryAfterMs: classification.retryAfterMs },
           )
           // Re-poll after quota failure, preserving known exhaustion on other
           // model lanes if that lookup fails. Usage-endpoint cooldowns remain.
@@ -363,30 +374,57 @@ export class PoolAdapter extends LlmAdapter {
     sessionId: GenerateOptions['sessionId'],
   ): Promise<ConcretePoolMember[]> {
     const routable = members.filter(member => this.options.adapters[member.provider] !== undefined)
-    const healthy = routable.filter(member =>
-      this.options.health.isMemberAvailable(member.provider, member.account, member.model))
-    // A quota park is one request's reading of a window, not a verdict on the
-    // account: the provider may have reopened the window since, or the 429 may
-    // have been a burst that the usage snapshot never corroborated. So a member
-    // parked ONLY by quota-derived records is re-checked against the
-    // authoritative snapshot, and released when that snapshot still shows
-    // quota. Auth, suspension and plan-availability parks are NOT re-checked —
-    // no usage lookup can contradict them.
-    const quarantined = routable.filter(member => !healthy.includes(member)
-      && this.options.health.blockingRecords(member.provider, member.account, member.model)
-        .every(record => isQuotaCooldownReason(record.reason)))
-    const usable = [...healthy, ...await this.releaseContradictedParks(quarantined)]
-    if (usable.length === 0) return []
-    const quotas = new Map<ConcretePoolMember, MemberQuota>(
-      await Promise.all(usable.map(async member => [member, await this.options.usage.quotaFor(member, this.options.strategy === 'quota_normalized')] as const)),
-    )
+    const now = Date.now()
+    const normalized = this.options.strategy === 'quota_normalized'
+    const { health, usage } = this.options
+    const healthy: ConcretePoolMember[] = []
+    const parked: ConcretePoolMember[] = []
+    for (const member of routable) {
+      const blockers = health.blockingRecords(member.provider, member.account, member.model, now)
+      if (blockers.length === 0) healthy.push(member)
+      else if (blockers.every(record => isQuotaCooldownReason(record.reason))) parked.push(member)
+    }
+
+    // Check short or model-specific limits only for an all-quota diagnosis.
+    // Only a long account-wide hint can be released before its internal expiry.
+    const allParked = parked.length > 0 && parked.length === routable.length
+    const quotas = new Map<ConcretePoolMember, MemberQuota>()
+    const scoreHealthy = healthy.map(async member => {
+      quotas.set(member, await usage.quotaFor(member, normalized))
+    })
+    const checkParked = parked.map(async member => {
+      const { provider, account, model } = member
+      const target = health.reconcilableQuotaRecord(provider, account, model, now)
+      if (!target && !allParked) return
+      const recordedAt = target?.recordedAt ?? health.latestBlockingRecordedAt(provider, account, model, now)
+      const quota = await usage.quotaFor(member, normalized, {
+        fresh: true,
+        ...recordedAt === undefined ? {} : { minFetchedAt: recordedAt },
+      })
+      quotas.set(member, quota)
+      if (target && quota.freshEvidence && !quota.exhausted && health.releaseQuotaRecord(target.key, target.id)) {
+        this.options.onWarn(`pool: released ${memberLabel(member)} from a quota cooldown — the usage snapshot still reports available quota`)
+      }
+    })
+    await Promise.all([...scoreHealthy, ...checkParked])
+
+    // Another request may have released a shared record or installed a new
+    // blocker while a slower account was being checked. Decide after all reads.
+    const checkedAt = Date.now()
+    const usable = [...healthy, ...parked].filter(member => quotas.has(member)
+      && health.isMemberAvailable(member.provider, member.account, member.model, checkedAt))
+    if (usable.length === 0) {
+      if (allParked && parked.every(member => {
+        const quota = quotas.get(member)
+        return quota?.freshEvidence && quota.exhausted
+          && health.blockingRecords(member.provider, member.account, member.model, checkedAt)
+            .every(record => isQuotaCooldownReason(record.reason))
+      })) throw this.quotaExhaustedError(poolId)
+      return []
+    }
     const eligible = usable.filter(member => !quotas.get(member)?.exhausted)
     if (eligible.length === 0) {
-      const message = `pool "${poolId}": all currently usable accounts have exhausted subscription quota (>=100% in an applicable window) and have no remaining Codex credits.`
-        + ' Request stopped. Wait for a quota reset, add credits, or refresh this account’s usage in Settings > Subscriptions after using a reset card.'
-        + ' 订阅额度已耗尽且没有剩余 Codex credits，已停止请求。补充 credits 或使用重置卡后，请在设置 → 订阅中刷新对应账号的用量。'
-      this.options.onWarn(message)
-      throw new LlmError(message, QUOTA_EXCEEDED_CODE)
+      throw this.quotaExhaustedError(poolId)
     }
     const included = eligible.filter(member => quotas.get(member)?.creditFunded !== true)
     const creditFunded = eligible.filter(member => quotas.get(member)?.creditFunded === true)
@@ -425,48 +463,13 @@ export class PoolAdapter extends LlmAdapter {
     return [...scored, ...quotaFull]
   }
 
-  /**
-   * Release quota-derived parks that the authoritative usage snapshot
-   * contradicts, and drop the accounts it does not corroborate.
-   *
-   * A member here is cooling down only because a request was rejected with a
-   * quota/rate-limit status. That one response cannot speak for a subscription
-   * window that reopens hours later, and it never arrives again once the pool
-   * stops sending requests — so without this reconciliation the park outlives
-   * the condition it describes and every model on the account stays unreachable
-   * for the whole disclosed window.
-   *
-   * The snapshot decides. A member still reporting an exhausted applicable
-   * window keeps its park (the ordinary exhaustion path then skips it, with a
-   * message naming quota rather than a wall-clock wait). A member reporting
-   * live quota has already been cleared by
-   * {@link PoolHealthRegistry.clearQuotaCooldowns} and joins the candidates;
-   * if it is genuinely still rejected the next attempt re-parks it, now with a
-   * capped cooldown.
-   * @param members - members parked only by quota-derived records.
-   * @returns the members the snapshot says may serve now.
-   */
-  private async releaseContradictedParks(members: ConcretePoolMember[]): Promise<ConcretePoolMember[]> {
-    if (members.length === 0) return []
-    const normalized = this.options.strategy === 'quota_normalized'
-    const released = await Promise.all(members.map(async member => {
-      let quota: MemberQuota
-      try {
-        quota = await this.options.usage.quotaFor(member, normalized)
-      } catch {
-        // An unreadable snapshot is not evidence the window reopened: keep the
-        // park, which expires on its own now that it is capped.
-        return undefined
-      }
-      if (quota.exhausted === true) return undefined
-      const freed = this.options.health.clearQuotaCooldowns(member.provider, member.account)
-      if (freed === 0) return undefined
-      this.options.onWarn(
-        `pool: released ${memberLabel(member)} from a quota cooldown — the usage snapshot still reports available quota`,
-      )
-      return member
-    }))
-    return released.filter((member): member is ConcretePoolMember => member !== undefined)
+  /** Actionable QUOTA error when all usable accounts are exhausted without credits. */
+  private quotaExhaustedError(poolId: string): LlmError {
+    const message = `pool "${poolId}": all currently usable accounts have exhausted subscription quota (>=100% in an applicable window) and have no remaining Codex credits.`
+      + ' Request stopped. Wait for a quota reset, add credits, or refresh this account’s usage in Settings > Subscriptions after using a reset card.'
+      + ' 订阅额度已耗尽且没有剩余 Codex credits，已停止请求。补充 credits 或使用重置卡后，请在设置 → 订阅中刷新对应账号的用量。'
+    this.options.onWarn(message)
+    return new LlmError(message, QUOTA_EXCEEDED_CODE)
   }
 
   /** Pin the serving member to the session (with bounded memory). */
@@ -493,20 +496,33 @@ export class PoolAdapter extends LlmAdapter {
    * at once, so another member's cooldown must not set the wait.
    */
   private exhausted(model: string, pool: ConcretePoolMember[], last?: MemberFailure, tried = 0, retryNow = false): LlmError {
-    const keys = new Set<string>()
+    const routable = pool.filter(member => this.options.adapters[member.provider] !== undefined)
     const accounts = new Set<string>()
-    for (const member of pool) {
-      const account = accountKey(member.provider, member.account)
-      accounts.add(account)
-      keys.add(memberKey(member.provider, member.account, member.model))
-      keys.add(account)
-    }
+    for (const member of routable) accounts.add(accountKey(member.provider, member.account))
     const now = Date.now()
     const health = this.options.health
     const allAtAllowanceLimit = !retryNow && accounts.size > 0
       && [...accounts].every(key => health.coolingRecord(key, now)?.reason === GOOGLE_ALLOWANCE_LIMIT_CODE)
-    const cooling = retryNow ? undefined : health.earliestRecoveryRecord(allAtAllowanceLimit ? accounts : keys, now)
-    const retryAfterMs = cooling === undefined ? undefined : Math.max(cooling.unavailableUntil - now, 1)
+    let cooling: CoolingRecord | undefined
+    if (!retryNow) {
+      if (allAtAllowanceLimit) {
+        cooling = health.earliestRecoveryRecord(accounts, now)
+      } else {
+        // A member cannot serve until every record blocking it recovers, so
+        // its recovery is the latest of its account/member blockers; the pool's
+        // recovery is then the earliest across its cooling members.
+        for (const member of routable) {
+          const blockers = health.blockingRecords(member.provider, member.account, member.model, now)
+          if (blockers.length === 0) continue
+          const memberBlocker = blockers.reduce((latest, record) =>
+            recoveryHintUntil(record) > recoveryHintUntil(latest) ? record : latest)
+          if (cooling === undefined || recoveryHintUntil(memberBlocker) < recoveryHintUntil(cooling)) {
+            cooling = memberBlocker
+          }
+        }
+      }
+    }
+    const retryAfterMs = cooling === undefined ? undefined : Math.max(recoveryHintUntil(cooling) - now, 1)
     const recovers = retryAfterMs === undefined ? '' : ` recovers in ${formatDuration(retryAfterMs)}`
     const allowance = allAtAllowanceLimit && retryAfterMs !== undefined
       ? allowanceDecision(retryAfterMs / 1000) : undefined
