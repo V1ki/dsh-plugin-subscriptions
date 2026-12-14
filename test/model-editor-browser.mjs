@@ -1,13 +1,9 @@
 // PLAYWRIGHT_PATH=/path/to/playwright node test/model-editor-browser.mjs
 import assert from 'node:assert/strict'
-import { readdir } from 'node:fs/promises'
-import { resolve } from 'node:path'
+import { browserBundle } from './browser-bundle.mjs'
 import { pathToFileURL } from 'node:url'
-const dependencies = await readdir('node_modules/.pnpm')
-const packagePath = name => resolve('node_modules/.pnpm', dependencies.find(entry => entry.startsWith(`${name}@`)), 'node_modules', name)
-const { build } = await import(pathToFileURL(`${packagePath('rolldown')}/dist/index.mjs`))
 const { chromium } = await import(pathToFileURL(`${process.env.PLAYWRIGHT_PATH}/index.mjs`))
-const bundle = await build({ input: 'test/model-editor-browser.fixture.tsx', plugins: [{ name: 'test-css', load(id) { return id.endsWith('Tooltip.module.css') ? 'export default { bubble: "bubble", label: "label" }' : id.endsWith('.css') ? 'export default {}' : null } }], resolve: { alias: { 'react-dom/client': `${packagePath('react-dom')}/client.js` } }, transform: { define: { 'process.env.NODE_ENV': '"production"', 'import.meta.env': '{}' } }, output: { format: 'iife' }, write: false })
+const bundle = await browserBundle('test/model-editor-browser.fixture.tsx')
 const browser = await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE } : {}) })
 try {
   const page = await browser.newPage()

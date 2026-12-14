@@ -6,21 +6,11 @@
 // first falls inside that interval and must re-read plainly; one extra page with
 // Playwright's clock checks the poll timer and the 59 s / 60 s boundary end to end.
 import assert from 'node:assert/strict'
+import { browserBundle } from './browser-bundle.mjs'
 import { choosePreference, preferenceValue } from './preference-menu-browser.mjs'
-import { readdir } from 'node:fs/promises'
-import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-const dependencies = await readdir('node_modules/.pnpm')
-const packagePath = name => resolve('node_modules/.pnpm', dependencies.find(entry => entry.startsWith(`${name}@`)), 'node_modules', name)
-const { build } = await import(pathToFileURL(`${packagePath('rolldown')}/dist/index.mjs`))
 const { chromium } = await import(pathToFileURL(`${process.env.PLAYWRIGHT_PATH}/index.mjs`))
-const result = await build({
-  input: 'test/subscription-usage-refresh-browser.fixture.tsx',
-  resolve: { alias: { 'react-dom/client': `${packagePath('react-dom')}/client.js` } },
-  transform: { define: { 'process.env.NODE_ENV': '"production"' } },
-  plugins: [{ name: 'test-css', load(id) { return id.endsWith('.css') ? 'export default {}' : null } }],
-  output: { format: 'iife' }, write: false,
-})
+const result = await browserBundle('test/subscription-usage-refresh-browser.fixture.tsx')
 const code = result.output.find(file => file.type === 'chunk').code
 /** Every logged-in account the fixture's `status` RPC lists. */
 const ACCOUNTS = [['claude', 'claude-a'], ['codex', 'codex-a'], ['codex', 'codex-b']]

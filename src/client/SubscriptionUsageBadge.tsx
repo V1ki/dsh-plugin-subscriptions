@@ -480,7 +480,7 @@ export function SubscriptionUsageBadge({
   const statusRevisionRef = useRef(0)
   const recentNames = useRef(new Map<SubscriptionProvider, { revision: number; name: string }>())
 
-  const statusRef = useRef<StatusPayload>()
+  const statusRef = useRef<StatusPayload | undefined>(undefined)
 
   // A new connection may use the same account keys for a different user.
   // Don't carry the previous connection's snapshots across a failed first poll.

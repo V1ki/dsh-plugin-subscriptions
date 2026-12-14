@@ -41,7 +41,7 @@ export function ProviderAccountManager({ provider, name, accountsVersion, rpc, t
   const displayNameId = useId()
   const tabIdPrefix = useId()
   const [selectedAccount, setSelectedAccount] = useState<string>()
-  const selectedAccountRef = useRef<string>()
+  const selectedAccountRef = useRef<string | undefined>(undefined)
   selectedAccountRef.current = selectedAccount
   const tabRefs = useRef<Record<string, HTMLButtonElement>>({})
   const restoreAccountFocus = useRef(false)

@@ -99,7 +99,7 @@ See the [Provider Guide](docs/providers.md) for authentication, client-version d
 
 ## Install
 
-> **DSH compatibility:** Requires DSH `>=0.2.0-rc.2` (DSH `0.1.x` is no longer supported). See [Development & DSH compatibility](docs/development.md) for peer-range policy.
+> **DSH compatibility:** Requires DSH `>=0.2.0-rc.2`. Plugin `0.11.0` was tested with DSH `0.3.0-rc.1`. See [Development & DSH compatibility](docs/development.md) for peer-range policy.
 
 Install from npm (prebuilt artifacts, no build script permission needed):
 

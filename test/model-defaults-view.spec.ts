@@ -1,4 +1,4 @@
-import './css-hook.js'
+import './host-ui-hook.js'
 /**
  * Unit tests for the collapsible default-effort section's pure logic: which
  * models become rows, the counts the collapsed header reports, when the name

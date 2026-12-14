@@ -10,8 +10,8 @@
 import { defineConfig } from 'tsdown'
 
 /**
- * Externals answered by the shell's module table — imported normally and left
- * as require() calls in the bundle. Anything else must inline.
+ * Shared subset of the shell's platform modules across supported DSH versions.
+ * Each external must be available from the host's browser module table.
  */
 const CLIENT_EXTERNALS: readonly string[] = [
   'react',
@@ -20,10 +20,7 @@ const CLIENT_EXTERNALS: readonly string[] = [
   'react-dom/client',
   '@deepseek-ai/cordis',
   '@deepseek-ai/dsh-client-ui-slots',
-  '@deepseek-ai/dsh-client-web-react',
   '@deepseek-ai/dsh-client-ui-primitives',
-  '@deepseek-ai/dsh-client-ui-attachment',
-  '@deepseek-ai/dsh-client-schema-form',
 ]
 
 /**

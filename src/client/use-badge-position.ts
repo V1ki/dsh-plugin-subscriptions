@@ -18,7 +18,7 @@ export function badgePosition(
 
 /** Measure before paint and follow scroll, viewport and content size changes. */
 export function useBadgePosition(
-  open: boolean, anchorRef: RefObject<HTMLElement>, panelRef: RefObject<HTMLElement>, gap: number, margin: number,
+  open: boolean, anchorRef: RefObject<HTMLElement | null>, panelRef: RefObject<HTMLElement | null>, gap: number, margin: number,
 ): { left: number; top: number } | null {
   const [position, setPosition] = useState<{ left: number; top: number } | null>(null)
   useLayoutEffect(() => {

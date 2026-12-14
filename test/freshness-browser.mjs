@@ -2,8 +2,9 @@
 // pnpm exec tsc -p tsconfig.test.json
 // PLAYWRIGHT_PATH=/path/to/playwright node test/freshness-browser.mjs
 import assert from 'node:assert/strict'
-import { readdir, mkdtemp } from 'node:fs/promises'
-import { resolve, join } from 'node:path'
+import { browserBundle } from './browser-bundle.mjs'
+import { mkdtemp } from 'node:fs/promises'
+import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 process.env.DSH_HOME = await mkdtemp(join(tmpdir(), 'subscriptions-freshness-home-'))
@@ -16,17 +17,8 @@ const { OAuthFlowManager } = await import('../lib-test/src/auth/oauth-flow.js')
 const { DeviceFlowManager } = await import('../lib-test/src/auth/device-flow.js')
 const { registerAuthRpc } = await import('../lib-test/src/auth/rpc.js')
 const { createFakeConnection } = await import('../lib-test/test/fake-connection.js')
-const dependencies = await readdir('node_modules/.pnpm')
-const packagePath = name => resolve('node_modules/.pnpm', dependencies.find(entry => entry.startsWith(`${name}@`)), 'node_modules', name)
-const { build } = await import(pathToFileURL(`${packagePath('rolldown')}/dist/index.mjs`))
 const { chromium } = await import(pathToFileURL(`${process.env.PLAYWRIGHT_PATH}/index.mjs`))
-const result = await build({
-  input: 'test/freshness-browser.fixture.tsx',
-  resolve: { alias: { 'react-dom/client': `${packagePath('react-dom')}/client.js` } },
-  transform: { define: { 'process.env.NODE_ENV': '"production"', 'import.meta.env': '{}' } },
-  plugins: [{ name: 'test-css', load(id) { return id.endsWith('.css') ? 'export default {}' : null } }],
-  output: { format: 'iife' }, write: false,
-})
+const result = await browserBundle('test/freshness-browser.fixture.tsx')
 const code = result.output.find(file => file.type === 'chunk').code
 const browser = await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE } : {}) })
 const evidence = []

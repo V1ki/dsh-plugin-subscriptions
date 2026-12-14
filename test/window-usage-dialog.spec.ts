@@ -1,4 +1,4 @@
-import './css-hook.js'
+import './host-ui-hook.js'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createElement } from 'react'

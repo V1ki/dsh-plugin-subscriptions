@@ -1,21 +1,11 @@
 // Optional offline UI regression: PLAYWRIGHT_PATH=/path/to/playwright node test/provider-tabs-browser.mjs
 import assert from 'node:assert/strict'
+import { browserBundle } from './browser-bundle.mjs'
 import { choosePreference } from './preference-menu-browser.mjs'
-import { readdir } from 'node:fs/promises'
-import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const dependencies = await readdir('node_modules/.pnpm')
-const packagePath = name => resolve('node_modules/.pnpm', dependencies.find(entry => entry.startsWith(`${name}@`)), 'node_modules', name)
-const { build } = await import(pathToFileURL(`${packagePath('rolldown')}/dist/index.mjs`))
 const { chromium } = await import(pathToFileURL(`${process.env.PLAYWRIGHT_PATH}/index.mjs`))
-const result = await build({
-  input: 'test/provider-tabs-browser.fixture.tsx',
-  resolve: { alias: { 'react-dom/client': `${packagePath('react-dom')}/client.js` } },
-  transform: { define: { 'process.env.NODE_ENV': '"production"', 'import.meta.env': '{}' } },
-  plugins: [{ name: 'test-css', load(id) { return id.endsWith('.css') ? 'export default {}' : null } }],
-  output: { format: 'iife' }, write: false,
-})
+const result = await browserBundle('test/provider-tabs-browser.fixture.tsx')
 const code = result.output.find(file => file.type === 'chunk').code
 const browser = await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE } : {}) })
 try {

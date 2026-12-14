@@ -1,21 +1,10 @@
 // Optional standalone UI check. No live server or real account settings used.
 // PLAYWRIGHT_PATH=/path/to/playwright node test/account-manager-browser.mjs
 import assert from 'node:assert/strict'
-import { readdir } from 'node:fs/promises'
-import { resolve } from 'node:path'
+import { browserBundle } from './browser-bundle.mjs'
 import { pathToFileURL } from 'node:url'
-const dependencies = await readdir('node_modules/.pnpm')
-const packagePath = name => resolve('node_modules/.pnpm', dependencies.find(entry => entry.startsWith(`${name}@`)), 'node_modules', name)
-const { build } = await import(pathToFileURL(`${packagePath('rolldown')}/dist/index.mjs`))
 const { chromium } = await import(pathToFileURL(`${process.env.PLAYWRIGHT_PATH}/index.mjs`))
-const result = await build({
-  input: 'test/account-manager-browser.fixture.tsx',
-  resolve: { alias: { 'react-dom/client': `${packagePath('react-dom')}/client.js` } },
-  transform: { define: { 'process.env.NODE_ENV': '"production"', 'import.meta.env': '{}' } },
-  plugins: [{ name: 'test-css', load(id) { return id.endsWith('.css') ? 'export default {}' : null } }],
-  output: { format: 'iife' },
-  write: false,
-})
+const result = await browserBundle('test/account-manager-browser.fixture.tsx')
 const code = result.output.find(file => file.type === 'chunk').code
 const browser = await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE } : {}) })
 try {

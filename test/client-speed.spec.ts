@@ -1,4 +1,4 @@
-import './css-hook.js'
+import './host-ui-hook.js'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-api-remotes/client'

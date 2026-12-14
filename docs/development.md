@@ -6,13 +6,12 @@ Build, test, compatibility policy, UI regression verification, release automatio
 
 ## DSH host compatibility and peer-range policy
 
-- **Current dev/test baseline**: `package.json` pins all `@deepseek-ai/dsh-*` devDependencies to `0.2.3-alpha.2`, `@deepseek-ai/cordis` to `4.2.0-alpha.1`, and `@deepseek-ai/schemastery` to `3.20.0-alpha.1` (with Node 24 and `pnpm@10.26.2`).
-- **Minimum-only peer policy**: Every `@deepseek-ai/dsh-*` peer dependency (`@deepseek-ai/dsh-attachment`, `@deepseek-ai/dsh-home-paths`, `@deepseek-ai/dsh-llm`, `@deepseek-ai/dsh-tools`, `@deepseek-ai/dsh-web`) uses the exact shared range:
+- Development and tests use DSH `0.3.0-rc.1`, Cordis `4.2.0`, Schemastery `3.20.0`, and React `19.3.1`. Use Node 24.22.3 or later in the 24.x line and `pnpm@10.26.2`.
+- The minimum DSH version remains `0.2.0-rc.2`. All five DSH peers share this range.
   ```
-  >=0.2.0-rc.2 || >=0.2.1-0 || >=0.2.2-0 || >=0.2.3-0
+  >=0.2.0-rc.2 || >=0.2.1-0 || >=0.2.2-0 || >=0.2.3-0 || >=0.3.0-0
   ```
-  `@deepseek-ai/cordis` (`^4.0.1 || 4.0.5-alpha.1 || 4.0.5-alpha.2 || ^4.2.0-0`) and `@deepseek-ai/schemastery` (`^3.18.1 || 3.18.5-alpha.1 || 3.18.5-alpha.2 || ^3.20.0-0`) carry matching prerelease anchors for the `0.2.3` line. There is intentionally no `engines.dsh` override; compatibility invariants are enforced by `test/dsh-compatibility.spec.ts`.
-  - **Why prerelease anchors exist**: DSH app-boot evaluates ranges with `includePrerelease: true`, whereas npm/pnpm default to `includePrerelease: false`. Anchoring `0.2.1-0`, `0.2.2-0`, and `0.2.3-0` admits every prerelease on those lines under both evaluators without per-RC entries, while excluding the entire retired `0.1.x` line and versions below `0.2.0-rc.2`. When a new host prerelease line (e.g. `0.3.0-alpha.1`) is officially supported, add its `-0` anchor to the peer range and update `test/dsh-compatibility.spec.ts`.
+  DSH app-boot uses `includePrerelease: true`. npm excludes prerelease lines by default unless the range explicitly includes them. Add the corresponding `-0` comparator to each DSH peer when supporting a new prerelease line and update `test/dsh-compatibility.spec.ts`, which exercises both modes. The plugin omits `engines.dsh` so the host checks the peer ranges.
 - **Host bundle metadata**: `package.json` declares `dsh.bundle.patch` pointing to `cordis.patch.yml` (Node half self-activation) and `dsh.client` (`platform: "web"`, injecting `@deepseek-ai/dsh-client-ui-renderer`, `@deepseek-ai/dsh-client-ui-settings`, and `@deepseek-ai/dsh-client-locale`).
 
 ## Build and unit tests
@@ -32,7 +31,9 @@ Type checking runs inside both `pnpm build` (`tsc`) and `pnpm test` (`tsc -p tsc
 
 ## Offline Playwright UI regression checks
 
-Seven standalone browser scripts under `test/*-browser.mjs` bundle React fixtures via the installed `rolldown` package and drive headless Chromium completely offline (no live DSH server, no real accounts or credentials).
+Nine standalone browser scripts under `test/*-browser.mjs` bundle React fixtures via the installed `rolldown` package and drive headless Chromium completely offline (no live DSH server, no real accounts or credentials).
+
+DSH 0.3 provides UI components through its browser entry. Unit and browser tests use `test/host-primitives.cjs` to load the published client factories. The installed plugin uses the host module loader.
 
 Point `PLAYWRIGHT_PATH` to a local Playwright package directory (optionally set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` to use a custom Chromium binary):
 
@@ -58,6 +59,12 @@ PLAYWRIGHT_PATH=/path/to/playwright node test/settings-help-browser.mjs
 
 # 7. Status-bar usage badge visibility modes, storage error resilience, bilingual setting & narrow layout
 PLAYWRIGHT_PATH=/path/to/playwright node test/subscription-usage-browser.mjs
+
+# 8. Compact quota bars and budget targets
+PLAYWRIGHT_PATH=/path/to/playwright node test/compact-quota-browser.mjs
+
+# 9. Quota refresh, shared requests and failure recovery
+PLAYWRIGHT_PATH=/path/to/playwright node test/subscription-usage-refresh-browser.mjs
 
 ```
 

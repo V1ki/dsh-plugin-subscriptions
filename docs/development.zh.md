@@ -6,13 +6,12 @@
 
 ## DSH 宿主兼容性与 Peer 依赖范围策略
 
-- **当前开发/测试基线**：`package.json` 将所有 `@deepseek-ai/dsh-*` 的 devDependencies 锁定在 `0.2.3-alpha.2`，`@deepseek-ai/cordis` 为 `4.2.0-alpha.1`，`@deepseek-ai/schemastery` 为 `3.20.0-alpha.1`（要求 Node 24 与 `pnpm@10.26.2`）。
-- **仅设下限的 Peer 依赖策略**：全部 5 个 `@deepseek-ai/dsh-*` peerDependencies（`@deepseek-ai/dsh-attachment`、`@deepseek-ai/dsh-home-paths`、`@deepseek-ai/dsh-llm`、`@deepseek-ai/dsh-tools`、`@deepseek-ai/dsh-web`）统一声明为：
+- 开发与测试使用 DSH `0.3.0-rc.1`、Cordis `4.2.0`、Schemastery `3.20.0` 和 React `19.3.1`。使用 Node `24.22.3` 或更高的 24.x 版本和 `pnpm@10.26.2`。
+- 插件保留 DSH `0.2.0-rc.2` 的最低版本要求。五个 DSH 包共用以下 peer 依赖范围。
   ```
-  >=0.2.0-rc.2 || >=0.2.1-0 || >=0.2.2-0 || >=0.2.3-0
+  >=0.2.0-rc.2 || >=0.2.1-0 || >=0.2.2-0 || >=0.2.3-0 || >=0.3.0-0
   ```
-  `@deepseek-ai/cordis`（`^4.0.1 || 4.0.5-alpha.1 || 4.0.5-alpha.2 || ^4.2.0-0`）与 `@deepseek-ai/schemastery`（`^3.18.1 || 3.18.5-alpha.1 || 3.18.5-alpha.2 || ^3.20.0-0`）也为 `0.2.3` 版本线提供了对应的预发布锚点。且刻意不设置 `engines.dsh` 覆盖；所有兼容性不变量由 `test/dsh-compatibility.spec.ts` 自动化校验。
-  - **为什么需要预发布锚点**：DSH 启动器在评估版本范围时使用 `includePrerelease: true`，而 npm/pnpm 默认使用 `includePrerelease: false`。添加 `0.2.1-0`、`0.2.2-0` 与 `0.2.3-0` 锚点后，无需为每个 RC 单独列出条目即可同时兼容两种求值模式，同时排除已退役的 `0.1.x` 分支以及低于 `0.2.0-rc.2` 的版本。未来支持新的预发布主线（如 `0.3.0-alpha.1`）时，只需追加对应的 `-0` 锚点并更新 `test/dsh-compatibility.spec.ts`。
+  DSH 启动时使用 `includePrerelease: true`，而 npm 默认排除未明确列出的预发布版本。每次支持新的预发布系列时，在所有 DSH peer 依赖中加入对应的 `-0` 范围，并更新 `test/dsh-compatibility.spec.ts`。该测试同时验证两种匹配方式。插件未设置会覆盖 peer 检查的 `engines.dsh`。
 - **宿主挂载元数据**：`package.json` 通过 `dsh.bundle.patch` 指向 `cordis.patch.yml`（实现 Node 端自激活），并通过 `dsh.client`（`platform: "web"`）声明注入 `@deepseek-ai/dsh-client-ui-renderer`、`@deepseek-ai/dsh-client-ui-settings` 与 `@deepseek-ai/dsh-client-locale`。
 
 ## 构建与单元测试
@@ -32,7 +31,9 @@ pnpm test           # 重新生成 lib-test/ 并运行测试
 
 ## 离线 Playwright UI 回归脚本
 
-`test/*-browser.mjs` 下包含 8 个独立的浏览器回归脚本，直接通过已安装的 `rolldown` 实时打包 React 测试夹具并驱动无头 Chromium，全程离线运行（无需运行中的 DSH 服务，也不依赖真实账号或凭据）。
+`test/*-browser.mjs` 下包含 9 个独立的浏览器回归脚本，直接通过已安装的 `rolldown` 实时打包 React 测试夹具并驱动无头 Chromium，全程离线运行（无需运行中的 DSH 服务，也不依赖真实账号或凭据）。
+
+DSH 0.3 将界面组件放在浏览器入口中。单元测试与浏览器测试通过 `test/host-primitives.cjs` 加载 DSH 发布的组件，插件运行时由宿主提供这些组件。
 
 通过 `PLAYWRIGHT_PATH` 指向本地 Playwright 包目录（可选设置 `PLAYWRIGHT_CHROMIUM_EXECUTABLE` 指定自定义 Chromium 可执行文件）：
 
@@ -58,6 +59,12 @@ PLAYWRIGHT_PATH=/path/to/playwright node test/settings-help-browser.mjs
 
 # 7. 状态栏用量徽章显示模式、本地存储异常容错、中英双语设置与窄屏布局
 PLAYWRIGHT_PATH=/path/to/playwright node test/subscription-usage-browser.mjs
+
+# 8. 紧凑额度条与预算目标
+PLAYWRIGHT_PATH=/path/to/playwright node test/compact-quota-browser.mjs
+
+# 9. 点击刷新额度、请求合并与失败恢复
+PLAYWRIGHT_PATH=/path/to/playwright node test/subscription-usage-refresh-browser.mjs
 
 ```
 

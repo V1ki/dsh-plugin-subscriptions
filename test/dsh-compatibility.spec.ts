@@ -7,13 +7,14 @@ import semver from 'semver'
 // when this test runs from lib-test/test after TypeScript compilation.
 const require = createRequire(import.meta.url)
 const manifest = require('dsh-plugin-subscriptions/package.json') as {
+  devDependencies: Record<string, string>
   peerDependencies: Record<string, string>
   engines?: { dsh?: string }
 }
 const peers = Object.entries(manifest.peerDependencies).filter(([name]) =>
   name === '@deepseek-ai/dsh' || name.startsWith('@deepseek-ai/dsh-'))
 
-const supportedRange = '>=0.2.0-rc.2 || >=0.2.1-0 || >=0.2.2-0 || >=0.2.3-0'
+const supportedRange = '>=0.2.0-rc.2 || >=0.2.1-0 || >=0.2.2-0 || >=0.2.3-0 || >=0.3.0-0'
 
 test('all DSH peers share the minimum-only compatibility policy without an engines override', () => {
   assert.deepEqual(peers.map(([name]) => name).sort(), [
@@ -27,6 +28,13 @@ test('all DSH peers share the minimum-only compatibility policy without an engin
     'an engines.dsh override requires testing that host admission range too')
   for (const [name, range] of peers) {
     assert.equal(range, supportedRange, name)
+  }
+})
+
+test('npm accepts the development host and its framework versions as peers', () => {
+  for (const [name, range] of Object.entries(manifest.peerDependencies)) {
+    const version = manifest.devDependencies[name]!
+    assert.ok(semver.satisfies(version, range), `${name}: ${version} does not satisfy ${range}`)
   }
 })
 
@@ -52,13 +60,14 @@ for (const includePrerelease of [false, true]) {
     }
   })
 
-  test(`${mode}: admits 0.2.1, 0.2.2 and 0.2.3 prereleases without per-RC entries`, () => {
+  test(`${mode}: admits 0.2.1 through 0.3.0 prereleases without per-RC entries`, () => {
     for (const version of [
       '0.2.1-0', '0.2.1-alpha.1', '0.2.1-alpha.2', '0.2.1-alpha.3',
       '0.2.1-alpha.4', '0.2.1-beta.1', '0.2.1-rc.1', '0.2.1-rc.2', '0.2.1-rc.3',
       '0.2.1-rc.4', '0.2.1-rc.5', '0.2.1-rc.99',
       '0.2.2-0', '0.2.2-alpha.1', '0.2.2-rc.1', '0.2.2-rc.3',
       '0.2.3-0', '0.2.3-alpha.1', '0.2.3-alpha.2', '0.2.3-rc.1',
+      '0.3.0-0', '0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.2',
     ]) {
       for (const [name, range] of peers) {
         assert.equal(semver.satisfies(version, range, options), true, `${name}: ${version}`)
@@ -70,7 +79,7 @@ for (const includePrerelease of [false, true]) {
     // Only DSH opts into prereleases outside the explicitly anchored lines.
     // npm/pnpm need another anchor when a new prerelease line is supported.
     for (const version of [
-      '0.3.0-alpha.1', '1.0.0-rc.1',
+      '0.3.1-alpha.1', '1.0.0-rc.1',
     ]) {
       for (const [name, range] of peers) {
         assert.equal(semver.satisfies(version, range, options), includePrerelease, `${name}: ${version}`)
