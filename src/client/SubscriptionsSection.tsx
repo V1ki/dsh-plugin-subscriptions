@@ -146,11 +146,22 @@ export interface ModelDefaultsCatalog {
 
 /** `proxyGet` endpoint value: the node half owns this shape (no secrets). */
 export interface ProxyConfigView {
+  mode: 'off' | 'manual' | 'auto'
   enabled: boolean
   url: string
   username?: string
   passwordSet: boolean
   bypass: string[]
+  /** The proxy actually in force after resolving `mode` (`auto` asks the OS). */
+  effectiveUrl?: string
+  /** The system proxy as last detected, present in `auto` mode. */
+  system?: {
+    found: boolean
+    url?: string
+    bypass: string[]
+    source: 'macos-scutil' | 'windows-registry' | 'env' | 'none'
+    error?: string
+  }
   error?: string
 }
 
@@ -489,8 +500,8 @@ export function usageBarColor(usedPercent: number): string {
   return 'var(--dsw-alias-state-success-primary)'
 }
 
-function proxySummary({ enabled, url, error }: ProxyConfigView): NonNullable<SettingsPreview['proxy']> {
-  return { enabled, url, ...(error === undefined ? {} : { error }) }
+function proxySummary({ mode, enabled, url, effectiveUrl, error }: ProxyConfigView): NonNullable<SettingsPreview['proxy']> {
+  return { mode, enabled, url, ...(effectiveUrl === undefined ? {} : { effectiveUrl }), ...(error === undefined ? {} : { error }) }
 }
 
 /** One-line status text of the proxy config card. */
@@ -502,6 +513,11 @@ function proxyStatusText(
   if (loadError !== undefined) return t('proxyLoadFailed', { message: loadError })
   if (proxy === undefined) return t('proxyLoading')
   if (proxy.error !== undefined) return t('proxyStatusError', { message: proxy.error })
+  if (proxy.mode === 'auto') {
+    return proxy.effectiveUrl === undefined
+      ? t('proxyStatusAutoMissing')
+      : t('proxyStatusAuto', { url: proxy.effectiveUrl })
+  }
   if (proxy.enabled) return t('proxyStatusEnabled', { url: proxy.url })
   return t('proxyStatusNone')
 }
@@ -643,7 +659,7 @@ export function AccountAuthActions({ provider, account, busy, t, onQuotaLogin, o
 interface SettingsPreview {
   key: number
   providers?: StatusResponse['providers']
-  proxy?: Pick<ProxyConfigView, 'enabled' | 'url' | 'error'>
+  proxy?: Pick<ProxyConfigView, 'mode' | 'enabled' | 'url' | 'effectiveUrl' | 'error'>
 }
 
 // The last displayable response belongs to this connection, in browser memory only.
@@ -736,6 +752,7 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
   const [proxyOpen, setProxyOpen] = useState(false)
   const [managedProvider, setManagedProvider] = useState<{ id: SubscriptionProvider; name: string }>()
   const [proxyEnabled, setProxyEnabled] = useState(false)
+  const [proxyAuto, setProxyAuto] = useState(false)
   const [proxyUrl, setProxyUrl] = useState('')
   const [proxyUsername, setProxyUsername] = useState('')
   const [proxyPassword, setProxyPassword] = useState('')
@@ -1091,6 +1108,7 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
 
   const openProxyDialog = useCallback((): void => {
     if (proxy === undefined) return
+    setProxyAuto(proxy.mode === 'auto')
     setProxyEnabled(proxy.enabled)
     setProxyUrl(proxy.url)
     setProxyUsername(proxy.username ?? '')
@@ -1107,8 +1125,10 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
     setProxySaving(true)
     setProxyMessage(undefined)
     try {
+      const mode = proxyAuto ? 'auto' : proxyEnabled ? 'manual' : 'off'
       const view = await callSubscriptionsAuth<ProxyConfigView>(rpc, 'proxySet', {
-        enabled: proxyEnabled,
+        mode,
+        enabled: mode !== 'off',
         url: proxyUrl.trim(),
         username: proxyUsername,
         ...proxyClearPassword ? { password: null } : proxyPassword !== '' ? { password: proxyPassword } : {},
@@ -1124,7 +1144,7 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
     } finally {
       setProxySaving(false)
     }
-  }, [rpc, preview, proxyEnabled, proxyUrl, proxyUsername, proxyPassword, proxyClearPassword, proxyBypass, t])
+  }, [rpc, preview, proxyAuto, proxyEnabled, proxyUrl, proxyUsername, proxyPassword, proxyClearPassword, proxyBypass, t])
 
   const testProxy = useCallback(async (): Promise<void> => {
     if (rpc === undefined || proxyTesting) return
@@ -1133,19 +1153,23 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
     try {
       // Test the dialog's current inputs (they do not need to be saved first);
       // the host builds a throwaway agent for the probe.
-      setProxyTestResult(await callSubscriptionsAuth<ProxyTestResult>(rpc, 'proxyTest', {
-        proxy: {
-          url: proxyUrl.trim(),
-          ...proxyUsername.trim() !== '' ? { username: proxyUsername.trim() } : {},
-          ...proxyPassword !== '' ? { password: proxyPassword } : {},
-        },
-      }))
+      // In auto mode there is no URL to draft: probe the stored config, whose
+      // route the host resolves through the operating system.
+      setProxyTestResult(await callSubscriptionsAuth<ProxyTestResult>(rpc, 'proxyTest', proxyAuto
+        ? {}
+        : {
+            proxy: {
+              url: proxyUrl.trim(),
+              ...proxyUsername.trim() !== '' ? { username: proxyUsername.trim() } : {},
+              ...proxyPassword !== '' ? { password: proxyPassword } : {},
+            },
+          }))
     } catch (error) {
       setProxyTestResult({ ok: false, viaProxy: false, error: messageOf(error) })
     } finally {
       setProxyTesting(false)
     }
-  }, [rpc, proxyTesting, proxyUrl, proxyUsername, proxyPassword])
+  }, [rpc, proxyTesting, proxyAuto, proxyUrl, proxyUsername, proxyPassword])
 
   const displayedProxy = proxy ?? preview.proxy
 
@@ -1522,7 +1546,28 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
               </button>
             </div>
             <label style={styles.proxyCheck}>
-              <input type="checkbox" checked={proxyEnabled} onChange={event => setProxyEnabled(event.target.checked)} />
+              <input
+                type="checkbox"
+                checked={proxyAuto}
+                onChange={event => setProxyAuto(event.target.checked)}
+              />
+              <span>{t('proxyAuto')}</span>
+            </label>
+            <p style={styles.proxyHint}>{t('proxyAutoHint')}</p>
+            {proxyAuto && proxy?.system !== undefined && (
+              <p style={styles.proxyHint}>
+                {proxy.system.found
+                  ? t('proxyAutoDetected', { url: proxy.system.url ?? '' })
+                  : t('proxyAutoNotFound', { source: proxy.system.source })}
+              </p>
+            )}
+            <label style={{ ...styles.proxyCheck, opacity: proxyAuto ? 0.5 : 1 }}>
+              <input
+                type="checkbox"
+                checked={proxyEnabled}
+                disabled={proxyAuto}
+                onChange={event => setProxyEnabled(event.target.checked)}
+              />
               <span>{t('proxyEnabled')}</span>
             </label>
             <label style={styles.proxyField}>
@@ -1530,6 +1575,7 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
               <input
                 style={styles.proxyInput}
                 value={proxyUrl}
+                disabled={proxyAuto}
                 placeholder={t('proxyUrlPlaceholder')}
                 onChange={event => setProxyUrl(event.target.value)}
               />

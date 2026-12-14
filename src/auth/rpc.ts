@@ -16,7 +16,7 @@ import { PROVIDER_IDS, type ProviderId } from './store.js'
 import type { ProviderUsage } from '../providers/common.js'
 import type { ResetConsumeOutcome } from '../providers/reset-redemption.js'
 import type { GoogleAiUltraCredentials } from '../providers/google-ai-ultra-oauth.js'
-import type { ProxyConfigView, ProxyDraft, ProxyInput, ProxyTestResult } from '../http.js'
+import { isProxyMode, type ProxyConfigView, type ProxyDraft, type ProxyInput, type ProxyMode, type ProxyTestResult } from '../http.js'
 import type { CliVersion } from '../providers/npm-cli-version.js'
 import type { TrackedProvider } from '../usage/constants.js'
 import {
@@ -586,7 +586,17 @@ function readSessionId(payload: unknown): string {
 function readProxyInput(payload: unknown): ProxyInput {
   if (typeof payload !== 'object' || payload === null) throw new BadRequest('payload must be an object')
   const record = payload as Record<string, unknown>
-  if (typeof record.enabled !== 'boolean') throw new BadRequest('payload.enabled must be a boolean')
+  let mode: ProxyMode | undefined
+  if (record.mode !== undefined) {
+    if (!isProxyMode(record.mode)) throw new BadRequest('payload.mode must be "off", "manual", or "auto" when present')
+    mode = record.mode
+  }
+  let enabled: boolean | undefined
+  if (record.enabled !== undefined) {
+    if (typeof record.enabled !== 'boolean') throw new BadRequest('payload.enabled must be a boolean when present')
+    enabled = record.enabled
+  }
+  if (mode === undefined && enabled === undefined) throw new BadRequest('payload.mode or payload.enabled is required')
   if (typeof record.url !== 'string') throw new BadRequest('payload.url must be a string')
   let username: string | undefined
   if (record.username !== undefined) {
@@ -608,7 +618,8 @@ function readProxyInput(payload: unknown): ProxyInput {
     bypass = record.bypass
   }
   return {
-    enabled: record.enabled,
+    ...mode === undefined ? {} : { mode },
+    ...enabled === undefined ? {} : { enabled },
     url: record.url,
     ...username === undefined ? {} : { username },
     ...password === undefined ? {} : { password },

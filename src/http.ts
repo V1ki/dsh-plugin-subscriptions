@@ -19,6 +19,7 @@ import { getDefaultAutoSelectFamilyAttemptTimeout, setDefaultAutoSelectFamilyAtt
 import { dirname } from 'node:path'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { parseJsonText } from './json-text.js'
+import { detectSystemProxy, mergeBypass, type SystemProxyAuth, type SystemProxyInfo } from './system-proxy.js'
 
 /**
  * undici's own fetch, typed to the DOM fetch signature: its bundled types are
@@ -30,7 +31,14 @@ const dispatchFetch = undiciFetch as unknown as typeof fetch
 
 /** Stored proxy configuration (the proxy.json shape). */
 export interface ProxyConfig {
-  /** Whether outbound subscription requests route through {@link url}. */
+  /**
+   * How the proxy is chosen:
+   * - `manual`: use {@link url} exactly as configured.
+   * - `auto`: ask the operating system on every apply; {@link url} is ignored.
+   * - `off`: no plugin proxy; requests use the host's own routing.
+   */
+  mode: ProxyMode
+  /** Whether outbound subscription requests route through a proxy (kept in sync with {@link mode}). */
   enabled: boolean
   /** Proxy origin: `http://host:port` or `https://host:port`. */
   url: string
@@ -42,21 +50,34 @@ export interface ProxyConfig {
   bypass: string[]
 }
 
+/** The three ways the plugin can reach the network. */
+export type ProxyMode = 'off' | 'manual' | 'auto'
+
 /** The proxy config as served to the client: secrets replaced by a flag. */
 export interface ProxyConfigView {
+  /** The configured mode; `auto` resolves through the OS on each apply. */
+  mode: ProxyMode
   enabled: boolean
   url: string
   username?: string
   /** Whether a password is stored (the password itself never leaves the host). */
   passwordSet: boolean
   bypass: string[]
+  /** The agent actually in use after resolving {@link mode}. */
+  effectiveUrl?: string
+  /**
+   * The system proxy as last detected, when {@link mode} is `auto`. Credentials
+   * are stripped: the client never receives one.
+   */
+  system?: Omit<SystemProxyInfo, 'auth'>
   /** Last load/apply failure, when the stored config is unusable. */
   error?: string
 }
 
 /** One `proxySet` payload. */
 export interface ProxyInput {
-  enabled: boolean
+  mode?: ProxyMode
+  enabled?: boolean
   url: string
   username?: string
   /** `undefined` keeps the stored password, `null`/`''` clears it. */
@@ -119,12 +140,36 @@ export function restoreConnectAttemptTimeout(previous: number): void {
 }
 
 /** Disabled configuration: the module state before the first load. */
-const DISABLED: ProxyConfig = { enabled: false, url: '', bypass: [] }
+const DISABLED: ProxyConfig = { mode: 'off', enabled: false, url: '', bypass: [] }
+
+/**
+ * How long an `auto` route stays valid. Re-probing the OS on every request
+ * would spawn a subprocess per fetch; a minute is short enough that starting
+ * or stopping the VPN takes effect without a restart.
+ */
+const AUTO_DETECT_TTL_MS = 60_000
+
+/** The route a config currently resolves to. */
+interface ResolvedRoute {
+  /** Proxy origin in force, absent when requests use host routing. */
+  url?: string | undefined
+  /** Credentials for {@link url}; never serialized to the client. */
+  auth?: SystemProxyAuth
+  /** Bypass entries in force (the config's plus any the OS reports). */
+  bypass: string[]
+  /** The system proxy as detected, for `auto` mode. */
+  system?: SystemProxyInfo
+}
 
 /** Current config; updated by every load/apply/save. */
 let current: ProxyConfig = DISABLED
 /** The live dispatcher, or undefined when proxies are off/errored. */
 let agent: ProxyAgent | undefined
+/** What {@link current} resolved to; {@link routeAt} is when it was resolved. */
+let route: ResolvedRoute = { bypass: [] }
+let routeAt = 0
+/** Single-flight re-detection of an `auto` route. */
+let routeRefresh: Promise<void> | undefined
 /** Last load/apply failure, surfaced by the config view. */
 let configError: string | undefined
 /** One lazy load of the on-disk config (module-import cheap; file read once). */
@@ -226,10 +271,25 @@ export function matchesBypass(hostname: string, entries: readonly string[]): boo
   return false
 }
 
+/** Whether a value is one of the three modes. */
+export function isProxyMode(value: unknown): value is ProxyMode {
+  return value === 'off' || value === 'manual' || value === 'auto'
+}
+
+/**
+ * The mode a payload asks for. `mode` wins; a legacy payload that only sends
+ * `enabled` (an older client, or a hand-written proxy.json) still works.
+ */
+function modeOf(input: ProxyInput): ProxyMode {
+  if (isProxyMode(input.mode)) return input.mode
+  return input.enabled === true ? 'manual' : 'off'
+}
+
 /** Validate and normalize one config (throws with a user-facing message). */
 function normalizeConfig(input: ProxyInput): ProxyConfig {
+  const mode = modeOf(input)
   const url = input.url.trim()
-  if (input.enabled && url === '') {
+  if (mode === 'manual' && url === '') {
     throw new Error('a proxy URL is required when the proxy is enabled')
   }
   if (url !== '') parseProxyUrl(url)
@@ -237,7 +297,8 @@ function normalizeConfig(input: ProxyInput): ProxyConfig {
     .map(entry => entry.trim())
     .filter(entry => entry !== '')))
   return {
-    enabled: input.enabled,
+    mode,
+    enabled: mode !== 'off',
     url,
     ...input.username !== undefined && input.username !== '' ? { username: input.username.trim() } : {},
     ...input.password !== undefined && input.password !== '' && input.password !== null ? { password: input.password } : {},
@@ -245,30 +306,67 @@ function normalizeConfig(input: ProxyInput): ProxyConfig {
   }
 }
 
-/** Build the undici agent for a config (throws on an unusable URL). */
-function buildAgent(cfg: ProxyConfig): ProxyAgent | undefined {
-  if (!cfg.enabled || cfg.url === '') return undefined
-  const url = parseProxyUrl(cfg.url)
-  if (cfg.username !== undefined) url.username = cfg.username
-  if (cfg.password !== undefined) url.password = cfg.password
+/** Build the undici agent for a resolved route (throws on an unusable URL). */
+function buildAgent(route: ResolvedRoute): ProxyAgent | undefined {
+  if (route.url === undefined || route.url === '') return undefined
+  const url = parseProxyUrl(route.url)
+  if (route.auth !== undefined) {
+    url.username = route.auth.username
+    url.password = route.auth.password
+  }
   return new ProxyAgent(url.toString())
+}
+
+/**
+ * Resolve what a config routes to right now. `manual` answers from the config;
+ * `auto` asks the operating system (and falls back to host routing when the
+ * system has no usable HTTP proxy).
+ */
+async function resolveRoute(cfg: ProxyConfig): Promise<ResolvedRoute> {
+  if (cfg.mode === 'manual') {
+    // Manual credentials belong to the manual proxy only; an `auto` route
+    // carries whatever the OS reports instead.
+    const auth = cfg.username === undefined && cfg.password === undefined
+      ? undefined
+      : { username: cfg.username ?? '', password: cfg.password ?? '' }
+    return auth === undefined
+      ? { url: cfg.url, bypass: cfg.bypass }
+      : { url: cfg.url, auth, bypass: cfg.bypass }
+  }
+  if (cfg.mode === 'auto') {
+    const system = await detectSystemProxy()
+    if (!system.found || system.url === undefined) {
+      return { bypass: mergeBypass(cfg.bypass, system.bypass), system }
+    }
+    const bypass = mergeBypass(cfg.bypass, system.bypass)
+    return system.auth === undefined
+      ? { url: system.url, bypass, system }
+      : { url: system.url, auth: system.auth, bypass, system }
+  }
+  return { bypass: cfg.bypass }
 }
 
 /** Swap in a config and its agent; a failed agent falls back to host routing. */
 async function applyConfig(cfg: ProxyConfig | undefined): Promise<void> {
   let next: ProxyAgent | undefined
+  let nextRoute: ResolvedRoute = { bypass: [] }
   if (cfg !== undefined) {
     configError = undefined
+    nextRoute = await resolveRoute(cfg)
     try {
-      next = buildAgent(cfg)
+      next = buildAgent(nextRoute)
     } catch (error) {
       withError(error)
       next = undefined
+      nextRoute = { ...nextRoute, url: undefined }
     }
+    if (next === undefined && nextRoute.url !== undefined) nextRoute = { ...nextRoute, url: undefined }
     current = cfg
   }
   const previous = agent
   agent = next
+  route = nextRoute
+  routeAt = Date.now()
   if (previous !== undefined) void previous.close().catch(() => undefined)
 }
 
@@ -292,6 +390,7 @@ async function loadConfigFile(path: string): Promise<ProxyConfig> {
   }
   const record = parsed as Record<string, unknown>
   const enabled = record.enabled === true
+  const mode: ProxyMode = isProxyMode(record.mode) ? record.mode : enabled ? 'manual' : 'off'
   const url = typeof record.url === 'string' ? record.url : ''
   const username = typeof record.username === 'string' ? record.username : undefined
   const password = typeof record.password === 'string' ? record.password : undefined
@@ -299,7 +398,8 @@ async function loadConfigFile(path: string): Promise<ProxyConfig> {
     ? record.bypass.filter((entry): entry is string => typeof entry === 'string')
     : []
   return normalizeConfig({
-    enabled,
+    mode,
+    enabled: mode !== 'off',
     url,
     ...username === undefined ? {} : { username },
     ...password === undefined ? {} : { password },
@@ -343,9 +443,30 @@ export async function resetProxyForTests(): Promise<void> {
   const previous = agent
   agent = undefined
   current = { ...DISABLED, bypass: [] }
+  route = { bypass: [] }
+  routeAt = 0
+  routeRefresh = undefined
   ready = undefined
   configError = undefined
   if (previous !== undefined) await previous.close().catch(() => undefined)
+}
+
+/**
+ * Re-resolve an `auto` route when its answer has aged out, so starting or
+ * stopping the system proxy takes effect without a host restart. Concurrent
+ * callers share one probe.
+ */
+async function refreshAutoRoute(): Promise<void> {
+  if (current.mode !== 'auto') return
+  if (Date.now() - routeAt < AUTO_DETECT_TTL_MS) return
+  routeRefresh ??= applyConfig(current).finally(() => { routeRefresh = undefined })
+  await routeRefresh
+}
+
+/** The system-proxy report without its credentials, for the client view. */
+function viewSystemProxy(info: SystemProxyInfo): Omit<SystemProxyInfo, 'auth'> {
+  const { auth: _auth, ...rest } = info
+  return rest
 }
 
 /**
@@ -355,12 +476,18 @@ export async function resetProxyForTests(): Promise<void> {
  */
 export async function proxyGetConfig(): Promise<ProxyConfigView> {
   await ensureReady()
+  await refreshAutoRoute()
   return {
+    mode: current.mode,
     enabled: current.enabled,
     url: current.url,
     ...current.username === undefined ? {} : { username: current.username },
     passwordSet: current.password !== undefined && current.password !== '',
     bypass: [...current.bypass],
+    ...route.url === undefined ? {} : { effectiveUrl: route.url },
+    // Strip credentials before the view leaves the host: `system` is rendered
+    // in the settings page, and an authenticated OS proxy would print them.
+    ...route.system === undefined ? {} : { system: viewSystemProxy(route.system) },
     ...configError === undefined ? {} : { error: configError },
   }
 }
@@ -373,13 +500,15 @@ export async function proxyGetConfig(): Promise<ProxyConfigView> {
  */
 export async function proxySetConfig(input: ProxyInput): Promise<ProxyConfigView> {
   await ensureReady()
+  const mode = modeOf(input)
   const password = input.password === undefined
     ? current.password
     : input.password === null || input.password === ''
       ? undefined
       : input.password
   const next = normalizeConfig({
-    enabled: input.enabled,
+    mode,
+    enabled: mode !== 'off',
     url: input.url,
     ...input.username === undefined ? {} : { username: input.username },
     ...password === undefined ? {} : { password },
@@ -402,6 +531,7 @@ export async function proxySetConfig(input: ProxyInput): Promise<ProxyConfigView
  */
 export async function proxiedFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
   await ensureReady()
+  await refreshAutoRoute()
   let dispatcher: ProxyAgent | undefined
   if (current.enabled && agent !== undefined) {
     let hostname = ''
@@ -411,7 +541,7 @@ export async function proxiedFetch(input: RequestInfo | URL, init: RequestInit =
     } catch {
       hostname = ''
     }
-    if (!matchesBypass(hostname, current.bypass)) dispatcher = agent
+    if (!matchesBypass(hostname, route.bypass)) dispatcher = agent
   }
   if (dispatcher === undefined) return fetch(input, init)
   const proxied = { ...init, dispatcher } as RequestInit
@@ -438,6 +568,7 @@ export async function proxyTestConnection(target = DEFAULT_PROXY_TEST_URL, draft
     return { ok: false, viaProxy: false, error: errorMessage(error) }
   }
   await ensureReady()
+  await refreshAutoRoute()
   let probeAgent: ProxyAgent | undefined
   let viaProxy: boolean
   let closeProbe = false
@@ -457,7 +588,7 @@ export async function proxyTestConnection(target = DEFAULT_PROXY_TEST_URL, draft
       return { ok: false, viaProxy: false, error: errorMessage(error) }
     }
   } else {
-    viaProxy = current.enabled && agent !== undefined && !matchesBypass(parsed.hostname, current.bypass)
+    viaProxy = current.enabled && agent !== undefined && !matchesBypass(parsed.hostname, route.bypass)
     probeAgent = viaProxy ? agent : undefined
   }
   const started = Date.now()
