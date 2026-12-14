@@ -3,7 +3,11 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { readUsageBadgeMode, setUsageBadgeMode, subscribeUsageBadgeMode, readQuotaDisplayMode, setQuotaDisplayMode, subscribeQuotaDisplayMode, readSidebarEntry, setSidebarEntry, subscribeSidebarEntry } from '../src/client/usage-badge-preferences.js'
+import {
+  readUsageBadgeMode, setUsageBadgeMode, subscribeUsageBadgeMode, readQuotaDisplayMode, setQuotaDisplayMode, subscribeQuotaDisplayMode,
+  readSidebarEntry, setSidebarEntry, subscribeSidebarEntry,
+  readUsageBadgeStyle, setUsageBadgeStyle, subscribeUsageBadgeStyle, readBudgetTargetLine, setBudgetTargetLine, subscribeBudgetTargetLine,
+} from '../src/client/usage-badge-preferences.js'
 const { UsageBadgeDisplaySetting } = await import('../src/client/UsageBadgeDisplaySetting.js')
 import { en, zh } from '../src/client/locales.js'
 
@@ -33,13 +37,14 @@ test('display preference defaults safely without a browser and renders bilingual
   for (const dictionary of [en, zh]) {
     const html = renderToStaticMarkup(createElement(UsageBadgeDisplaySetting, { t: key => dictionary[key] }))
     assert.ok(html.includes(dictionary.usageBadgeDisplay))
-    assert.ok(html.includes(dictionary.usageBadgeDisplayHidden))
     assert.ok(html.includes(dictionary.usageBadgeDisplayRecent))
     assert.ok(html.includes(dictionary.sidebarEntry))
     assert.ok(html.includes(dictionary.sidebarEntryShown))
-    assert.ok(html.includes(dictionary.sidebarEntryHidden))
-    // Two options per control: badge, quota, and the sidebar launcher.
-    assert.equal((html.match(/<option /g) ?? []).length, 6)
+    // Host menus, not native selects: badge, visual style, quota, sidebar launcher.
+    assert.equal((html.match(/aria-haspopup="menu"/g) ?? []).length, 4)
+    assert.doesNotMatch(html, /<select/)
+    assert.doesNotMatch(html, /role="switch"/)
+    assert.ok(html.includes(dictionary.usageBadgeStyleText))
     // The dashboard button belongs to the Settings host, which injects it.
     assert.ok(!html.includes(dictionary.openUsageDashboard))
     assert.ok(html.includes('<label'))
@@ -161,9 +166,43 @@ test('sidebar launcher defaults to shown and toggles independently of the badge'
   unsubscribe()
 }))
 
+const styleKey = 'dsh.subscriptions.usageBadgeStyle'
+test('text visual style is the local default and can be changed independently', () => withBrowser(browser => {
+  assert.equal(readUsageBadgeStyle(), 'text')
+  let updates = 0
+  const unsubscribe = subscribeUsageBadgeStyle(() => { updates++ })
+  setUsageBadgeStyle('text')
+  assert.equal(readUsageBadgeStyle(), 'text')
+  assert.equal(browser.values.get(styleKey), 'text')
+  assert.equal(updates, 1)
+  setUsageBadgeStyle('compact')
+  assert.equal(readUsageBadgeStyle(), 'compact')
+  assert.equal(updates, 2)
+  assert.throws(() => Reflect.apply(setUsageBadgeStyle, undefined, ['bad']), TypeError)
+  assert.equal(updates, 2)
+  unsubscribe()
+}))
+
 test('sidebar launcher reads fall back to shown when storage is blocked', () => withBrowser(browser => {
   browser.localStorage.getItem = () => { throw new DOMException('denied', 'SecurityError') }
   assert.equal(readSidebarEntry(), 'shown')
   browser.localStorage.setItem = () => { throw new DOMException('full', 'QuotaExceededError') }
   assert.throws(() => setSidebarEntry('hidden'), { name: 'QuotaExceededError' })
+}))
+
+const budgetKey = 'dsh.subscriptions.budgetTargetLine'
+test('budget target marker defaults to on, can be disabled and reacts to changes', () => withBrowser(browser => {
+  assert.equal(readBudgetTargetLine(), true)
+  let changes = 0
+  const unsubscribe = subscribeBudgetTargetLine(() => { changes++ })
+  setBudgetTargetLine(false)
+  assert.equal(readBudgetTargetLine(), false)
+  assert.equal(browser.values.get(budgetKey), 'off')
+  setBudgetTargetLine(true)
+  assert.equal(readBudgetTargetLine(), true)
+  assert.equal(changes, 2)
+  assert.throws(() => Reflect.apply(setBudgetTargetLine, undefined, ['maybe']), TypeError)
+  browser.values.set(budgetKey, 'unknown')
+  assert.equal(readBudgetTargetLine(), true)
+  unsubscribe()
 }))

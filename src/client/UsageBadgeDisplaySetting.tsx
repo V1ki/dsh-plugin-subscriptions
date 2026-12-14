@@ -1,29 +1,59 @@
 import { useId, useState } from 'react'
-import type { CSSProperties } from 'react'
+import type { CSSProperties, ReactNode } from 'react'
+import { Button, Menu, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
+import * as primitives from '@deepseek-ai/dsh-client-ui-primitives'
+import { hostIcon } from './host-icons.js'
 import { SettingHelp } from './SettingHelp.js'
 import type { SubscriptionsKey } from './locales.js'
 import {
   setSidebarEntry, setUsageBadgeMode, useSidebarEntry, useUsageBadgeMode, setQuotaDisplayMode, useQuotaDisplayMode,
+  setUsageBadgeStyle, useUsageBadgeStyle, setBudgetTargetLine, useBudgetTargetLine,
 } from './usage-badge-preferences.js'
 
 type Translate = (key: SubscriptionsKey, params?: Record<string, unknown>) => string
+const Chevron = hostIcon(primitives, 'ChevronDownOutline')
 
-function SelectChevron() {
+function PreferenceMenu<Value extends string>({ title, hint, value, options, onChange, t, trailing }: {
+  title: SubscriptionsKey
+  hint: SubscriptionsKey
+  value: Value
+  options: readonly { id: Value; label: SubscriptionsKey }[]
+  onChange: (value: Value) => void
+  t: Translate
+  /** Optional control placed beside the menu, e.g. the dashboard shortcut. */
+  trailing?: ReactNode
+}) {
+  const id = useId()
+  const [open, setOpen] = useState(false)
+  const selected = options.find(option => option.id === value)
+  const anchor = (
+    <Button id={id} variant="outline" style={{ width: '100%', justifyContent: 'space-between' }}
+      className="dsh-subscription-native-control" aria-label={t(title)}
+      aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(previous => !previous)}>
+      {selected && t(selected.label)}<Chevron />
+    </Button>
+  )
+  const menu = typeof document === 'undefined' ? anchor : (
+    <Menu
+      open={open} onClose={() => setOpen(false)}
+      items={options.map(option => ({ id: option.id, label: t(option.label) }))}
+      selectedId={value} portal minWidthFromAnchor
+      onSelect={next => {
+        setOpen(false)
+        const option = options.find(candidate => candidate.id === next)
+        if (option !== undefined) onChange(option.id)
+      }}
+      anchor={anchor}
+    />
+  )
   return (
-    <svg
-      aria-hidden="true"
-      className="dsh-subscription-select-chevron"
-      width="14"
-      height="14"
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.6"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <path d="m4 6 4 4 4-4" />
-    </svg>
+    <div style={styles.field}>
+      <div style={styles.labelRow}>
+        <label htmlFor={id}>{t(title)}</label>
+        <SettingHelp title={t(title)} hint={t(hint)} t={t} />
+      </div>
+      {trailing === undefined ? menu : <div style={styles.trailingRow}><div style={styles.trailingMenu}>{menu}</div>{trailing}</div>}
+    </div>
   )
 }
 
@@ -36,113 +66,46 @@ export function UsageBadgeDisplaySetting({ t, onOpenUsageDashboard }: {
   const mode = useUsageBadgeMode()
   const quotaMode = useQuotaDisplayMode()
   const sidebarMode = useSidebarEntry()
+  const styleMode = useUsageBadgeStyle()
+  const budgetTargetEnabled = useBudgetTargetLine()
   const [failed, setFailed] = useState(false)
-  const badgeId = useId()
-  const quotaId = useId()
-  const sidebarId = useId()
+  const save = (write: () => void) => {
+    try {
+      write()
+      setFailed(false)
+    } catch (error) {
+      if (!(error instanceof DOMException) || !['SecurityError', 'QuotaExceededError'].includes(error.name)) throw error
+      setFailed(true)
+    }
+  }
   return (
     <div className="dsh-subscription-settings-card" style={styles.card}>
-      <div style={styles.field}>
-        <div style={styles.labelRow}>
-          <label htmlFor={badgeId}>{t('usageBadgeDisplay')}</label>
-          <SettingHelp title={t('usageBadgeDisplay')} hint={t('usageBadgeDisplayHint')} t={t} />
-        </div>
-        <div className="dsh-subscription-select-wrap">
-          <select
-            id={badgeId}
-            className="dsh-subscription-select"
-            style={styles.select}
-            aria-label={t('usageBadgeDisplay')}
-            value={mode}
-            onChange={event => {
-              const value = event.currentTarget.value
-              if (value !== 'recent' && value !== 'hidden') return
-              try {
-                setUsageBadgeMode(value)
-                setFailed(false)
-              } catch (error) {
-                if (!(error instanceof DOMException) || !['SecurityError', 'QuotaExceededError'].includes(error.name)) throw error
-                setFailed(true)
-              }
-            }}
-          >
-            <option value="recent">{t('usageBadgeDisplayRecent')}</option>
-            <option value="hidden">{t('usageBadgeDisplayHidden')}</option>
-          </select>
-          <SelectChevron />
-        </div>
-      </div>
-      <div style={styles.field}>
-        <div style={styles.labelRow}>
-          <label htmlFor={quotaId}>{t('quotaDisplay')}</label>
-          <SettingHelp title={t('quotaDisplay')} hint={t('quotaDisplayHint')} t={t} />
-        </div>
-        <div className="dsh-subscription-select-wrap">
-          <select
-            id={quotaId}
-            className="dsh-subscription-select"
-            style={styles.select}
-            aria-label={t('quotaDisplay')}
-            value={quotaMode}
-            onChange={event => {
-              const value = event.currentTarget.value
-              if (value !== 'used' && value !== 'remaining') return
-              try {
-                setQuotaDisplayMode(value)
-                setFailed(false)
-              } catch (error) {
-                if (!(error instanceof DOMException) || !['SecurityError', 'QuotaExceededError'].includes(error.name)) throw error
-                setFailed(true)
-              }
-            }}
-          >
-            <option value="used">{t('quotaUsed')}</option>
-            <option value="remaining">{t('quotaRemaining')}</option>
-          </select>
-          <SelectChevron />
-        </div>
-      </div>
-      <div style={styles.field}>
-        <div style={styles.labelRow}>
-          <label htmlFor={sidebarId}>{t('sidebarEntry')}</label>
-          <SettingHelp title={t('sidebarEntry')} hint={t('sidebarEntryHint')} t={t} />
-        </div>
-        <div style={styles.sidebarRow}>
-          <div className="dsh-subscription-select-wrap" style={styles.sidebarSelect}>
-            <select
-              id={sidebarId}
-              className="dsh-subscription-select"
-              style={styles.select}
-              aria-label={t('sidebarEntry')}
-              value={sidebarMode}
-              onChange={event => {
-                const value = event.currentTarget.value
-                if (value !== 'shown' && value !== 'hidden') return
-                try {
-                  setSidebarEntry(value)
-                  setFailed(false)
-                } catch (error) {
-                  if (!(error instanceof DOMException) || !['SecurityError', 'QuotaExceededError'].includes(error.name)) throw error
-                  setFailed(true)
-                }
-              }}
-            >
-              <option value="shown">{t('sidebarEntryShown')}</option>
-              <option value="hidden">{t('sidebarEntryHidden')}</option>
-            </select>
-            <SelectChevron />
-          </div>
-          {onOpenUsageDashboard !== undefined && (
-            <button
-              type="button"
-              style={styles.openDashboard}
-              onClick={onOpenUsageDashboard}
-            >
-              {t('openUsageDashboard')}
-            </button>
-          )}
-        </div>
-      </div>
+      <PreferenceMenu title="usageBadgeDisplay" hint="usageBadgeDisplayHint" value={mode} t={t}
+        options={[{ id: 'recent', label: 'usageBadgeDisplayRecent' }, { id: 'hidden', label: 'usageBadgeDisplayHidden' }]}
+        onChange={value => save(() => setUsageBadgeMode(value))} />
+      {mode !== 'hidden' && <>
+        <PreferenceMenu title="usageBadgeStyle" hint="usageBadgeStyleHint" value={styleMode} t={t}
+          options={[{ id: 'text', label: 'usageBadgeStyleText' }, { id: 'compact', label: 'usageBadgeStyleCompact' }]}
+          onChange={value => save(() => setUsageBadgeStyle(value))} />
+        {styleMode === 'compact' && <div style={styles.switchRow}>
+          <div style={styles.labelRow}><span style={styles.switchLabel}>{t('budgetTargetTitle')}</span><SettingHelp title={t('budgetTargetTitle')} hint={t('budgetTargetHint')} t={t} /></div>
+          <Switch checked={budgetTargetEnabled} label={t('budgetTargetTitle')}
+            className="dsh-subscription-native-control" title={t(budgetTargetEnabled ? 'budgetTargetOn' : 'budgetTargetOff')}
+            onChange={next => save(() => setBudgetTargetLine(next))} />
+        </div>}
+      </>}
+      <PreferenceMenu title="quotaDisplay" hint="quotaDisplayHint" value={quotaMode} t={t}
+        options={[{ id: 'used', label: 'quotaUsed' }, { id: 'remaining', label: 'quotaRemaining' }]}
+        onChange={value => save(() => setQuotaDisplayMode(value))} />
+      <PreferenceMenu title="sidebarEntry" hint="sidebarEntryHint" value={sidebarMode} t={t}
+        options={[{ id: 'shown', label: 'sidebarEntryShown' }, { id: 'hidden', label: 'sidebarEntryHidden' }]}
+        onChange={value => save(() => setSidebarEntry(value))}
+        trailing={onOpenUsageDashboard === undefined ? undefined : (
+          <Button type="button" variant="outline" className="dsh-subscription-native-control"
+            style={styles.openDashboard} onClick={onOpenUsageDashboard}>
+            {t('openUsageDashboard')}
+          </Button>
+        )} />
       {failed && <p role="alert" style={{ ...styles.hint, color: 'var(--dsw-alias-state-error-primary)' }}>{t('usageBadgeDisplaySaveFailed')}</p>}
     </div>
   )
@@ -156,9 +119,10 @@ const styles: Record<string, CSSProperties> = {
   },
   field: { display: 'flex', flexDirection: 'column', gap: 6, fontSize: 13, fontWeight: 500, lineHeight: '20px' },
   labelRow: { display: 'flex', alignItems: 'center', gap: 4 },
-  sidebarRow: { display: 'flex', alignItems: 'center', gap: 8 },
-  sidebarSelect: { flex: '1 1 auto', minWidth: 0 },
-  openDashboard: { whiteSpace: 'nowrap' },
-  select: { width: '100%' },
+  trailingRow: { display: 'flex', alignItems: 'center', gap: 8 },
+  trailingMenu: { flex: '1 1 auto', minWidth: 0 },
+  openDashboard: { whiteSpace: 'nowrap', flex: '0 0 auto' },
+  switchRow: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, minHeight: 30 },
+  switchLabel: { fontSize: 13, fontWeight: 500, lineHeight: '20px' },
   hint: { margin: 0, fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-tertiary)' },
 }
