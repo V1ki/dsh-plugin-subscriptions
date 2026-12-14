@@ -45,9 +45,6 @@ export const DISCLOSED_START_SOURCE: Readonly<Partial<Record<TrackedProvider, 'd
   codex: 'length',
 }
 
-/** Kinds a Codex credit redeemed through the plugin resets at the redemption instant. */
-export const REDEMPTION_RESET_KINDS: readonly WindowKind[] = ['5h', 'weekly']
-
 /**
  * The strict reset-matching tolerance: an observed reset within
  * this distance of the open entry's reset is the same window (jitter); a

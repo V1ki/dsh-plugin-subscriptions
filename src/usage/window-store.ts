@@ -25,7 +25,7 @@ import { errorMessage } from '../http.js'
 import { parseJsonText } from '../json-text.js'
 import {
   USAGE_ADVANCE_INTERVAL_MS, USAGE_DIR_SEGMENTS, USAGE_FILES, USAGE_LOCK_STALE_MS, USAGE_SAVE_DELAY_MS,
-  USAGE_SHUTDOWN_LOCK_WAITS, USAGE_TRACKED_PROVIDERS, type TrackedProvider,
+  USAGE_SHUTDOWN_LOCK_WAITS, USAGE_TRACKED_PROVIDERS, type TrackedProvider, type WindowKind,
 } from './constants.js'
 import { requestCounts, servedModel } from './request-counts.js'
 import {
@@ -201,10 +201,10 @@ export class WindowStore {
   }
 
   /** The redemption hook: a credit redeemed through the plugin at `at`. */
-  redeem(provider: string, account: string, at: number): void {
+  redeem(provider: string, account: string, at: number, kinds: readonly WindowKind[]): void {
     if (!isTrackedProvider(provider)) return
     this.event(tracker => {
-      if (this.changes(provider, () => { tracker.redeem(provider, account, at) })) this.markDirty(provider)
+      if (this.changes(provider, () => { tracker.redeem(provider, account, at, kinds) })) this.markDirty(provider)
     })
   }
 

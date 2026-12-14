@@ -56,7 +56,7 @@ import type { ChatSubscriptionReasoning, ChatSubscriptionSession } from './provi
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { readClaudeCodeCredentials, refreshClaudeSynced } from './auth/claude-code-creds.js'
-import { ResetRedemption } from './providers/reset-redemption.js'
+import { ResetRedemption, type ResetConsumeOutcome } from './providers/reset-redemption.js'
 import { BadRequest, registerAuthRpc } from './auth/rpc.js'
 import type {
   AuthController,
@@ -617,9 +617,9 @@ export class SubscriptionsAuthController implements AuthController {
     return this.resetRedemption.prepare(account, AbortSignal.any([signal, AbortSignal.timeout(20_000)]))
   }
 
-  async consumeReset(account: string, ticket: string, signal: AbortSignal): Promise<void> {
+  async consumeReset(account: string, ticket: string, signal: AbortSignal): Promise<ResetConsumeOutcome> {
     if (!this.resetRedemption) throw new BadRequest('Reset redemption unavailable')
-    await this.resetRedemption.redeem(account, ticket, AbortSignal.any([signal, AbortSignal.timeout(20_000)]))
+    return this.resetRedemption.redeem(account, ticket, AbortSignal.any([signal, AbortSignal.timeout(20_000)]))
   }
 
   usage(provider: ProviderId, account: string, signal: AbortSignal, force = false): Promise<ProviderUsage> {
@@ -1949,10 +1949,10 @@ export function apply(ctx: Context, config: Config): void {
     },
     async (account, creditId, requestId, signal) => {
       if (!codexTokens) throw new BadRequest('Codex unavailable')
-      await consumeCodexResetCredit(await codexTokens.session(account), creditId, requestId, proxiedFetch, signal)
+      return consumeCodexResetCredit(await codexTokens.session(account), creditId, requestId, proxiedFetch, signal)
     },
     account => poolUsage?.invalidate('codex', account),
-    (account, at) => { usageStore.redeem('codex', account, at) },
+    (account, at, kinds) => { usageStore.redeem('codex', account, at, kinds) },
   )
   registerAuthRpc(ctx, new SubscriptionsAuthController(
     flows, deviceFlows, authChanged, resolveAttachments, usageFetchers, undefined, poolUsage, googleCredentials,

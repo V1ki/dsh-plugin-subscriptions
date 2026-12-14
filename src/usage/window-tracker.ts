@@ -26,7 +26,7 @@ import type { ProviderUsage, UsageWindow } from '../providers/common.js'
 import { matchesWindow } from '../providers/codex.js'
 import { windowApplies } from '../providers/pool-usage.js'
 import {
-  DISCLOSED_START_SOURCE, NOMINAL_LENGTH_MS, REDEMPTION_RESET_KINDS, REPORTED_KIND, RESET_MATCH_TOLERANCE_MS,
+  DISCLOSED_START_SOURCE, NOMINAL_LENGTH_MS, REPORTED_KIND, RESET_MATCH_TOLERANCE_MS,
   USAGE_TRACKED_PROVIDERS, WINDOW_LENGTH_MS, type TrackedProvider, type WindowKind,
 } from './constants.js'
 
@@ -400,13 +400,13 @@ export class WindowTracker {
 
   /**
    * A credit redeemed through the plugin at `at` (confirmed success only):
-   * the account's open 5-hour and weekly entries end early, exactly, and new
-   * entries open from `at`. An absent series
+   * only the account-wide allowances restored by this credit end early.
+   * New entries open from `at`. An absent series
    * is skipped because it creates no new entry; its open entry keeps
    * counting, and the moved reset is applied by the snapshot rules
    * once the window is reported again.
    */
-  redeem(provider: string, account: string, at: number): void {
+  redeem(provider: string, account: string, at: number, kinds: readonly WindowKind[]): void {
     if (!this.admits(provider, at)) return
     this.operation(() => {
       const instant = this.advanceTo(at)
@@ -414,7 +414,7 @@ export class WindowTracker {
       if (state === undefined) return
       for (const series of state.series) {
         const open = this.openEntry(series)
-        if (open === undefined || series.absent === true || !REDEMPTION_RESET_KINDS.includes(series.kind)) continue
+        if (open === undefined || series.absent || series.scope !== undefined || !kinds.includes(series.kind)) continue
         this.endEarly(open, instant, 'redemption')
         this.openReal(state, series, { startsAt: instant, startSource: 'redemption' }, instant)
       }

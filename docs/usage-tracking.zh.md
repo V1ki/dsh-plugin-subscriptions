@@ -39,7 +39,7 @@
   2. `length`：服务商披露精确窗口时长（`codex` 通过 `limit_window_seconds`）。
   3. `nominal`：固定名义时长（`5h` 或 `7d`，用于 `claude` 及兜底场景；月度窗口无固定名义时长）。
   4. `previous-reset`：直接衔接上一个窗口的 `resetsAt`。
-  5. `redemption`：插件内确认兑换 Codex 重置卡的精确时刻（同时切分 `5h` 与 `weekly` 窗口）。
+  5. `redemption` 记录插件内确认兑换 Codex 重置卡的精确时刻。追踪器只切分套餐覆盖、且在提交前复核时已有用量的账号级窗口。剩余 100% 的额度沿用原来的重置时间。
   6. `first-usage` / `observed`：Window 0 或无上述规则可用时的兜底起点（例如外部触发提前重置后首次观测到新窗口）。
 - **提前重置识别与抖动容差**：若新观测到的重置时间与当前打开窗口的 `resetsAt` 差值在 `60s` 以内（`RESET_MATCH_TOLERANCE_MS`），视为同一窗口（吸收相对字段 `reset_after_seconds` 的请求延迟抖动）；差值大于 `60s` 则将旧窗口标记为 `ended-early`（`endReason: 'detected'`）并开启新窗口。
 

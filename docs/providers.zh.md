@@ -32,7 +32,7 @@
 
 - **用量查询（`wham/usage`）**：`https://chatgpt.com/backend-api/wham/usage` 读取限流窗口与额度信息且不消耗配额。由于后端有时会把周窗口放在 `primary_window` 中，窗口类型按 `limit_window_seconds` 分类（5 小时会话 / 7 天周窗口允许 ±5% 容差，仅在缺少时长字段时回退到槽位顺序）。
 - **购买额度（Credits）**：从 `wham/usage` 解析 `credits`（`balance`、`unlimited`、`has_credits`、`overage_limit_reached`）并在设置页与状态栏展示。界面会隐藏非正数值余额（`<= 0`）；正余额账号在订阅窗口耗尽后可作为账号池兜底候选（详见[账号池与限流机制](./pool-and-rate-limits.zh.md)）。
-- **手动重置卡**：从 `https://chatgpt.com/backend-api/wham/rate-limit-reset-credits` 读取可用的 `codex_rate_limits` 重置卡，仅在用户显式确认后调用 `/consume` 核销。安全护栏（`src/providers/reset-redemption.ts`）：要求实时周用量 ≥ 80%、签发 60 秒一次性确认票据、提交结果不确定时将账号锁定为 `uncertain` 防止重复消耗，确认成功后通知用量追踪器切分窗口。
+- **手动重置卡**仅在用户确认后通过 `/consume` 兑换。Go 要求月用量达到 80%，Pro 要求周用量达到 80%。Plus 和 Business Standard 除了周用量达到 80% 外，还可以在 5 小时额度用完、且所选卡将在 3 天内到期时兑换。详见[重置卡兑换规则](./pool-and-rate-limits.zh.md#codex-重置卡手动兑换护栏)。
 - **`web_search` 与 `image_generate` 工具**：
   - 将 `CodexWebSearchProvider` 注册到 DSH 原生 `web_search` 能力插槽（`ctx.web`），调用 `https://chatgpt.com/backend-api/codex/alpha/search`（模型 `gpt-5.6-terra`，传输/5xx 最多尝试 5 次，响应上限 2 MiB）。在设置中关闭 Codex 的 `web_search` 开关只会令其 `available()` 返回 `false`，将能力让渡给其他已注册搜索服务商，而不会禁用宿主工具。
   - 作为 `image_generate` 的默认首选服务商（`gpt-image-2`，经 `/backend-api/codex/images/{generations,edits}`），通过[图片账号调度](./image-account-pool.zh.md)管理多账号。

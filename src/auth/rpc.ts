@@ -14,6 +14,7 @@ import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { PROVIDER_IDS, type ProviderId } from './store.js'
 import type { ProviderUsage } from '../providers/common.js'
+import type { ResetConsumeOutcome } from '../providers/reset-redemption.js'
 import type { GoogleAiUltraCredentials } from '../providers/google-ai-ultra-oauth.js'
 import type { ProxyConfigView, ProxyDraft, ProxyInput, ProxyTestResult } from '../http.js'
 import type { CliVersion } from '../providers/npm-cli-version.js'
@@ -200,7 +201,7 @@ export interface ModelDefaultsController {
 /** Provider-agnostic auth operations the RPC handler delegates to. */
 export interface AuthController {
   prepareReset?(account: string, signal: AbortSignal): Promise<unknown>
-  consumeReset?(account: string, ticket: string, signal: AbortSignal): Promise<void>
+  consumeReset?(account: string, ticket: string, signal: AbortSignal): Promise<ResetConsumeOutcome>
   /** Current status of one provider. */
   status(provider: ProviderId): Promise<ProviderStatus>
   /**
@@ -742,10 +743,11 @@ async function dispatch(
     case 'prepareReset':
       if (!controller.prepareReset) throw new BadRequest('Reset redemption unavailable')
       return ok(await controller.prepareReset(readString(payload, 'account'), signal))
-    case 'consumeReset':
+    case 'consumeReset': {
       if (!controller.consumeReset) throw new BadRequest('Reset redemption unavailable')
-      await controller.consumeReset(readString(payload, 'account'), readString(payload, 'ticket'), signal)
-      return ok({ ok: true })
+      const outcome = await controller.consumeReset(readString(payload, 'account'), readString(payload, 'ticket'), signal)
+      return ok({ ok: true, outcome })
+    }
     case 'image':
       return ok(await controller.readImage(readImageRef(payload), signal))
     case 'video':

@@ -53,11 +53,12 @@ const rpc = { call: async (_channel: string, method: string, payload: any) => {
   if (endpoint === 'proxyGet') return { ok: true, value: { enabled: false, url: '', bypass: [], passwordSet: false } }
   if (endpoint === 'prepareReset') {
     state.preparedReset = payload
-    return { ok: true, value: { ticket: 'test-ticket', expiresAt: Date.now() + 60_000, creditExpiresAt: state.resetExpiry, weeklyUsedPercent: 90 } }
+    return { ok: true, value: { ticket: 'test-ticket', expiresAt: Date.now() + 60_000,
+      creditExpiresAt: state.resetExpiry, planGroup: 'plusBusiness', basis: 'weekly', weeklyUsedPercent: 90 } }
   }
   if (endpoint === 'consumeReset') {
     state.consumedReset = payload
-    return { ok: true, value: {} }
+    return { ok: true, value: { ok: true, outcome: state.resetOutcome ?? 'reset' } }
   }
   if (endpoint === 'usage') {
     if (payload.provider === 'google-ai-ultra') state.googleUsageCalls = (state.googleUsageCalls ?? 0) + 1
@@ -65,7 +66,7 @@ const rpc = { call: async (_channel: string, method: string, payload: any) => {
       const now = Date.now()
       state.resetExpiry = now + 86_400_000
       return { ok: true, value: {
-        supported: true, credits: { hasCredits: true, unlimited: false, balance: '12.5' },
+        supported: true, plan: 'plus', credits: { hasCredits: true, unlimited: false, balance: '12.5' },
         windows: [{ kind: 'weekly', usedPercent: payload.force ? 90 : 47, resetsAt: now + 86_400_000 }],
         resetCredits: [3, 1, 2].map(days => ({ id: String(days), expiresAt: now + days * 86_400_000 })),
       } }

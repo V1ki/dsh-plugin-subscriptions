@@ -332,15 +332,18 @@ export async function fetchCodexResetCredits(
     if (credit.status !== 'available' || credit.reset_type !== 'codex_rate_limits') return []
     const grantedAt = parseResetDate(credit.granted_at)
     const expiresAt = parseResetDate(credit.expires_at)
-    return [{ ...(typeof credit.id === 'string' ? { id: credit.id } : {}), ...(grantedAt === undefined ? {} : { grantedAt }), ...(expiresAt === undefined ? {} : { expiresAt }) }]
+    return [{ ...(typeof credit.id === 'string' && credit.id.trim().length > 0 ? { id: credit.id } : {}), ...(grantedAt === undefined ? {} : { grantedAt }), ...(expiresAt === undefined ? {} : { expiresAt }) }]
   })
 }
+
+/** Definite outcome returned by the Codex reset-credit consume endpoint. */
+export type CodexResetConsumeOutcome = 'reset' | 'nothing_to_reset'
 
 /** Spend one banked reset. The caller must already have confirmed the credit is still available. */
 export async function consumeCodexResetCredit(
   session: CodexSession, creditId: string, requestId: string,
   fetchFn: FetchFn = proxiedFetch, signal?: AbortSignal,
-): Promise<void> {
+): Promise<CodexResetConsumeOutcome> {
   const response = await fetchFn(CODEX_RESET_CREDITS_URL + '/consume', {
     method: 'POST',
     headers: {
@@ -355,7 +358,9 @@ export async function consumeCodexResetCredit(
   })
   if (!response.ok) throw await oauthEndpointError(response, 'codex consume reset')
   const payload = await response.json() as { code?: unknown }
-  if (payload?.code !== 'reset') throw new Error('Reset was not confirmed. Verify the account in Codex before retrying.')
+  if (payload?.code === 'reset') return 'reset'
+  if (payload?.code === 'nothing_to_reset') return 'nothing_to_reset'
+  throw new Error('Reset was not confirmed. Verify the account in Codex before retrying.')
 }
 
 /** One `rate_limit.*_window` object of the wham/usage payload (subset). */

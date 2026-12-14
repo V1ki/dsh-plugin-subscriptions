@@ -39,7 +39,7 @@ Damaged files or malformed JSONL lines are skipped and surfaced in `errors[]` ra
   2. `length`: provider reports exact window duration (`codex` via `limit_window_seconds`).
   3. `nominal`: fixed nominal length (`5h` or `7d`; used by `claude` and fallback cases; monthly windows have no fixed nominal length).
   4. `previous-reset`: chained directly from the prior window's `resetsAt`.
-  5. `redemption`: exact timestamp of a confirmed in-plugin Codex reset-card redemption (splits `5h` and `weekly` windows).
+  5. `redemption` records the exact time of a confirmed Codex reset in the plugin. The tracker splits only the plan's covered account-wide windows that showed usage in the final check. An allowance with 100% remaining keeps its original schedule.
   6. `first-usage` / `observed`: Window 0 or fallback start when no rule yields a start time (for example, after an externally triggered early reset).
 - **Early-reset detection vs jitter**: an observed reset within `60s` (`RESET_MATCH_TOLERANCE_MS`) of an open window's `resetsAt` is treated as the same window (absorbing fetch-latency jitter on relative `reset_after_seconds` fields). A shift larger than `60s` marks the prior window `ended-early` (`endReason: 'detected'`) and opens a new window.
 
