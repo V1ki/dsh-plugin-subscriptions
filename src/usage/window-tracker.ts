@@ -23,7 +23,7 @@
  */
 import { errorMessage } from '../http.js'
 import type { ProviderUsage, UsageWindow } from '../providers/common.js'
-import { matchesWindow } from '../providers/codex.js'
+import { matchesWindow } from './window-length.js'
 import { windowApplies } from '../providers/pool-usage.js'
 import {
   DISCLOSED_START_SOURCE, NOMINAL_LENGTH_MS, REPORTED_KIND, RESET_MATCH_TOLERANCE_MS,

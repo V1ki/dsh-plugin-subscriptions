@@ -28,7 +28,8 @@ function PreferenceMenu<Value extends string>({ title, hint, value, options, onC
   const selected = options.find(option => option.id === value)
   const anchor = (
     <Button id={id} variant="outline" style={{ width: '100%', justifyContent: 'space-between' }}
-      className="dsh-subscription-native-control" aria-label={t(title)}
+      className="dsh-subscription-native-control"
+      aria-label={selected ? `${t(title)} · ${t(selected.label)}` : t(title)}
       aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(previous => !previous)}>
       {selected && t(selected.label)}<Chevron />
     </Button>
@@ -36,7 +37,13 @@ function PreferenceMenu<Value extends string>({ title, hint, value, options, onC
   const menu = typeof document === 'undefined' ? anchor : (
     <Menu
       open={open} onClose={() => setOpen(false)}
-      items={options.map(option => ({ id: option.id, label: t(option.label) }))}
+      items={options.map(option => ({
+        id: option.id,
+        // The host marks the selection with a decorative check icon only.
+        label: option.id === value
+          ? <>{t(option.label)}<span style={styles.srOnly}> {t('preferenceSelected')}</span></>
+          : t(option.label),
+      }))}
       selectedId={value} portal minWidthFromAnchor
       onSelect={next => {
         setOpen(false)
@@ -112,6 +119,7 @@ export function UsageBadgeDisplaySetting({ t, onOpenUsageDashboard }: {
 }
 
 const styles: Record<string, CSSProperties> = {
+  srOnly: { position: 'absolute', width: 1, height: 1, overflow: 'hidden', clipPath: 'inset(50%)', whiteSpace: 'nowrap' },
   card: {
     border: '0.5px solid var(--dsw-alias-settings-card-stroke, var(--dsw-alias-border-l4))',
     borderRadius: 'var(--dsw-radius-xl, 20px)', background: 'var(--dsw-alias-settings-card-fill, var(--dsw-alias-bg-layer-2))',

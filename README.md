@@ -172,8 +172,9 @@ Open **Settings → Subscriptions → provider → Manage** to set account alias
 
 ### Usage badge & dashboard
 
-- **Composer pill** — shows up to two percentages for a single-account provider (5-hour first, weekly second) or an account count for multi-account providers; click to inspect every provider, account, reset time, and Codex credit balance.
-- **Display preferences** — **Settings → Subscriptions → Status-bar quota display** (`Current subscription only` / `Hidden`), **Quota percentages** (`Used` / `Remaining`), and **Left sidebar entry** (`Shown` / `Hidden`) save locally in the browser and sync across tabs without affecting routing or exhaustion guards. Hiding the launcher never unregisters the dashboard page, and an open dashboard returns to the conversation instead of being stranded.
+- **Text percentages** are the default. The composer shows up to two quota percentages for one account or a count when several accounts are signed in. Click the badge to inspect accounts, reset times and Codex credit balances.
+- **Compact quota bars** are available under **Settings → Subscriptions → Status-bar style**. They show the default account’s shared 5-hour and 7-day quotas. If neither window applies, the badge falls back to text. The optional **Linear spending target** estimates a steady spending pace. The marker disappears when usage is stale or a refresh fails.
+- **Display preferences** are saved in this browser and sync across tabs. You can hide the badge, choose used or remaining percentages, and hide the left sidebar entry independently. These settings leave routing and quota enforcement unchanged. Hiding the sidebar entry while the dashboard is open returns you to the conversation. You can still open the dashboard from Settings.
 - **Usage Dashboard** — open **Subscriptions** in the sidebar to view KPIs, the 26-week heatmap, daily token trends, and quota cycles across Codex, Claude, Grok, Kimi, GLM, and Qwen, or clear local plugin usage history. See [Usage Tracking & Dashboard](docs/usage-tracking.md).
 
 ## Configure

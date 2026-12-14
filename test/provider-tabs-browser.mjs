@@ -43,8 +43,8 @@ try {
     return panel
   }
   async function settingsVisible(page) {
-    assert.equal(await page.getByLabel('Status-bar quota display', { exact: true }).isVisible(), true)
-    assert.equal(await page.getByLabel('Quota percentages', { exact: true }).isVisible(), true)
+    assert.equal(await page.getByRole('button', { name: /^Status-bar quota display · / }).isVisible(), true)
+    assert.equal(await page.getByRole('button', { name: /^Quota percentages · / }).isVisible(), true)
     assert.equal(await page.getByText('Proxy', { exact: true }).isVisible(), true)
     assert.equal(await page.getByRole('button', { name: 'Configure…' }).isVisible(), true)
   }
@@ -58,7 +58,7 @@ try {
   await settingsVisible(page)
   const order = await page.evaluate(() => {
     const tabs = document.querySelector('[role="tablist"]')
-    const quota = document.querySelector('button[aria-label="Status-bar quota display"]')
+    const quota = document.querySelector('button[aria-label^="Status-bar quota display · "]')
     const proxy = [...document.querySelectorAll('button')].find(el => el.textContent.trim() === 'Configure…')
     return !!(tabs && quota && proxy && (tabs.compareDocumentPosition(quota) & Node.DOCUMENT_POSITION_FOLLOWING) && (quota.compareDocumentPosition(proxy) & Node.DOCUMENT_POSITION_FOLLOWING))
   })

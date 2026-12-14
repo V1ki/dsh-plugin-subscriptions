@@ -8,3 +8,8 @@ export const WINDOW_LENGTH_MS = {
   monthlyMin: 28 * DAY_MS,
   monthlyMax: 31 * DAY_MS,
 } as const
+
+/** Shared ±5% tolerance for provider classification, tracking and compact labels. */
+export function matchesWindow(value: number, expected: number): boolean {
+  return value >= expected * 0.95 && value <= expected * 1.05
+}

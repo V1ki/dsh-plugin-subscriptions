@@ -320,6 +320,45 @@ test('Compact rows show only the default account shared windows as remaining quo
   ])
 })
 
+test('compact bars exclude nonstandard durations before picking a shared window', () => {
+  const hour = 3600_000
+  const d = display('kimi', [
+    { kind: 'session', durationMs: 2 * hour, usedPercent: 12 },
+    { kind: 'weekly', durationMs: 14 * 24 * hour, usedPercent: 34 },
+    { kind: 'session', durationMs: 0, usedPercent: 11 },
+    { kind: 'weekly', durationMs: NaN, usedPercent: 22 },
+  ])
+  assert.deepEqual(compactQuotaRows(d), [])
+  d.accounts[0]!.windows.push(
+    { kind: 'session', durationMs: 5 * hour - 1_000, usedPercent: 56 },
+    { kind: 'weekly', durationMs: 7 * 24 * hour, usedPercent: 78 },
+  )
+  assert.deepEqual(compactQuotaRows(d).map(row => [row.shortLabel, row.usedPercent]), [['5h', 56], ['7d', 78]])
+  d.accounts[0]!.isDefault = false
+  assert.deepEqual(compactQuotaRows(d), [], 'never describe a listed account as the default')
+})
+
+test('compact bars retain usage without a budget target after expiry or refresh failure', () => {
+  const now = 2_000_000_000_000
+  const d = display('codex', [{ kind: 'session', usedPercent: 65, resetsAt: now + 2 * 3600_000 }])
+  const account = d.accounts[0]!
+  account.usage = { supported: true, staleAt: now + 300_000 }
+  assert.equal(compactQuotaRows(d, now)[0]?.target, 40)
+  assert.equal(compactQuotaRows(d)[0]?.target, undefined, 'disabled')
+  assert.equal(compactQuotaRows(d, now + 300_000)[0]?.target, undefined, 'expired before the next poll')
+  for (const flags of [{ stale: true }, { refreshFailed: true }]) {
+    account.usage = { supported: true, ...flags }
+    const row = compactQuotaRows(d, now + 3600_000)[0]!
+    assert.equal(row.remainingPercent, 35)
+    assert.equal(row.target, undefined)
+  }
+  account.usage = { supported: true }
+  account.loadFailed = true
+  assert.equal(compactQuotaRows(d, now)[0]?.target, undefined)
+  account.loadFailed = false
+  assert.equal(compactQuotaRows(d, now + 3600_000)[0]?.target, 20, 'recovered')
+})
+
 test('budget line tracks elapsed time within the reset duration, hiding invalid resets', () => {
   const hour = 3600_000
   const now = 2_000_000_000_000

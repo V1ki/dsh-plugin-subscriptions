@@ -44,7 +44,12 @@ test('display preference defaults safely without a browser and renders bilingual
     assert.equal((html.match(/aria-haspopup="menu"/g) ?? []).length, 4)
     assert.doesNotMatch(html, /<select/)
     assert.doesNotMatch(html, /role="switch"/)
-    assert.ok(html.includes(dictionary.usageBadgeStyleText))
+    for (const [title, value] of [
+      [dictionary.usageBadgeDisplay, dictionary.usageBadgeDisplayRecent],
+      [dictionary.usageBadgeStyle, dictionary.usageBadgeStyleText],
+      [dictionary.quotaDisplay, dictionary.quotaUsed],
+      [dictionary.sidebarEntry, dictionary.sidebarEntryShown],
+    ]) assert.ok(html.includes(`aria-label="${title} · ${value}"`))
     // The dashboard button belongs to the Settings host, which injects it.
     assert.ok(!html.includes(dictionary.openUsageDashboard))
     assert.ok(html.includes('<label'))

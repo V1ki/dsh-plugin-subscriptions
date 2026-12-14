@@ -14,18 +14,14 @@
  * receive the route directly from chat history. Renders nothing when
  * the selected provider has no logged-in accounts. Unknown quotas stay explicit.
  *
- * The collapsed pill summarizes signed-in accounts, never an aggregate pool
- * percentage. A single account readout stays down to the provider name and its
- * percentages: the default/listed source, the window labels, the freshness note
- * and the overflow count all live in the dialog the pill opens, because the
- * composer stats row leaves very little horizontal room.
- * Every color resolves through a `--dsw-*` design token and every
- * user-visible string goes through the locale `t` of the
- * 'settings.subscriptions' namespace.
+ * Text mode counts signed-in accounts when there are several. Compact bars
+ * show only the default account's shared windows. Details and freshness
+ * remain available in the dialog in either mode.
  */
-import { creditBalanceText, quotaPercent, quotaText, quotaUnavailableText, UsageFreshness, useQuotaClock } from './quota-display.js'
+import { creditBalanceText, quotaIsStale, quotaPercent, quotaText, quotaUnavailableText, UsageFreshness, useQuotaClock } from './quota-display.js'
 import { readUsageCache, subscribeUsage, failUsage } from './usage-cache.js'
 import { usageWindowLabel } from './usage-format.js'
+import { matchesWindow, WINDOW_LENGTH_MS } from '../usage/window-length.js'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ComponentType, CSSProperties } from 'react'
 import { subscriptionChromeCss } from './provider-settings-styles.js'
@@ -254,26 +250,35 @@ export function compactSegment(d: ProviderUsageDisplay, t: Translate = fallbackT
   return `${d.name} · ${compactPercentages(windows, t, mode)}`
 }
 
-/** The default account's shared 5h/7d windows. Never aggregate multiple accounts. */
-export function compactQuotaRows(display: ProviderUsageDisplay): Array<{
+const compactDuration = { session: WINDOW_LENGTH_MS.fiveHour, weekly: WINDOW_LENGTH_MS.weekly }
+
+/** Pass the presentation clock only when budget markers are enabled. */
+export function compactQuotaRows(display: ProviderUsageDisplay, now?: number): Array<{
   kind: 'session' | 'weekly'
   shortLabel: '5h' | '7d'
   usedPercent: number
   remainingPercent: number
   resetsAt?: number
   durationMs?: number
+  target?: number
 }> {
-  const account = pillAccountOf(display)
+  const account = display.accounts.find(a => a.isDefault)
   if (!account) return []
+  // Keep the last known fill, but do not compare old usage with a moving target.
+  const showTarget = now !== undefined && !account.loadFailed
+    && account.usage !== undefined && !quotaIsStale(account.usage, now)
   const windows = account.windows.filter(w =>
     (w.kind === 'session' || w.kind === 'weekly')
+    && (w.durationMs === undefined || matchesWindow(w.durationMs, compactDuration[w.kind]))
     && (w.scope === undefined || w.scope === '')
     && Number.isFinite(w.usedPercent))
   return (['session', 'weekly'] as const).flatMap(kind => {
     const window = windows.find(w => w.kind === kind)
     if (!window) return []
     const usedPercent = Math.max(0, Math.min(100, window.usedPercent))
+    const target = showTarget ? budgetTargetRemaining({ ...window, kind }, now) : undefined
     return [{
+      ...(target === undefined ? {} : { target }),
       kind,
       shortLabel: (kind === 'session' ? '5h' : '7d') as '5h' | '7d',
       usedPercent,
@@ -291,8 +296,7 @@ export function budgetTargetRemaining(
 ): number | undefined {
   if (row.resetsAt === undefined || !Number.isFinite(row.resetsAt)
     || !Number.isFinite(now)) return undefined
-  const fallback = row.kind === 'session' ? 5 * 3600_000 : 7 * 24 * 3600_000
-  const duration = row.durationMs ?? fallback
+  const duration = row.durationMs ?? compactDuration[row.kind]
   if (!Number.isFinite(duration) || duration <= 0) return undefined
   const remainingMs = row.resetsAt - now
   if (remainingMs < 0 || remainingMs > duration) return undefined
@@ -611,12 +615,13 @@ export function SubscriptionUsageBadge({
   if (!visible) return seat
 
   const label = compactSegment(collapsed[0]!, translate, quotaMode)
-  const compactRows = styleMode === 'compact' ? compactQuotaRows(collapsed[0]!) : []
+  const compactRows = styleMode === 'compact'
+    ? compactQuotaRows(collapsed[0]!, budgetTargetEnabled ? now : undefined) : []
   const compact = compactRows.length > 0
   // Both presentations use the same quota preference; budget risk is always
   // evaluated in remaining-quota coordinates.
   const compactSummary = compactRows.map(row => {
-    const target = budgetTargetEnabled ? budgetTargetRemaining(row, now) : undefined
+    const { target } = row
     return `${row.shortLabel}: ${quotaText(row.usedPercent, quotaMode, translate)}${target === undefined ? '' : `, ${translate('budgetTargetValue', { percent: Math.round(quotaMode === 'used' ? 100 - target : target) })}`}`
   }).join(' · ')
 
@@ -666,10 +671,10 @@ export function SubscriptionUsageBadge({
                         backgroundColor: compactQuotaColor(row.remainingPercent),
                       }}
                     />
-                    {budgetTargetEnabled && (() => {
-                      const target = budgetTargetRemaining(row, now)
-                      const tone = target === undefined ? undefined : budgetTargetTone(row.remainingPercent, target)
-                      return target === undefined ? null : (
+                    {row.target !== undefined && (() => {
+                      const target = row.target
+                      const tone = budgetTargetTone(row.remainingPercent, target)
+                      return (
                         <span
                           data-subscription-budget-target={row.kind}
                           data-subscription-budget-percent={Math.round(target)}

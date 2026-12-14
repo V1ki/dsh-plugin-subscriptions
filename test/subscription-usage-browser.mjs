@@ -26,7 +26,7 @@ try {
   const errors = []
   page.on('pageerror', error => { errors.push(error.message); console.error(error.message) })
   await page.goto('http://subscription-usage.test/')
-  const control = page.getByRole('button', { name: 'Status-bar quota display', exact: true })
+  const control = page.getByRole('button', { name: /^Status-bar quota display · / })
   const badge = page.locator('[data-composer-stats] button')
   const title = 'Subscription usage'
   const panel = page.getByRole('dialog', { name: title, exact: true })
@@ -82,7 +82,7 @@ try {
   // Change the preference from a second tab while the quota dialog is open.
   const other = await context.newPage()
   await other.goto('http://subscription-usage.test/')
-  const otherControl = other.getByRole('button', { name: 'Status-bar quota display', exact: true })
+  const otherControl = other.getByRole('button', { name: /^Status-bar quota display · / })
   await choosePreference(otherControl, 'hidden')
   await badge.waitFor({ state: 'detached' })
   await panel.waitFor({ state: 'detached' })
@@ -114,7 +114,7 @@ try {
   await choosePreference(control, 'hidden')
   await page.getByRole('alert').waitFor({ state: 'detached' })
   await page.getByRole('button', { name: 'Locale', exact: true }).click()
-  await page.getByRole('button', { name: '状态栏额度显示', exact: true }).waitFor()
+  await page.getByRole('button', { name: /^状态栏额度显示 · / }).waitFor()
   await page.setViewportSize({ width: 360, height: 720 })
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
   assert.deepEqual(errors, [])
