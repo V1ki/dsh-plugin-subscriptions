@@ -76,7 +76,7 @@ Qwen 的推理 Key 用于发起模型请求。额度数据来自关联在同一�
 1. **服务端缓存（`PoolUsageTracker`，`src/providers/pool-usage.ts`）**：
    - 成功获取的快照保鲜 `5 分钟`（`USAGE_TTL_MS`）。
    - 拉取失败进入负缓存冷却（优先遵守接口返回的 `retry-after`，否则 `5 分钟`），同时保留上一次成功快照（`lastSnapshot`，附带 `stale: true`、`refreshFailed: true` 与 `retryAt`），避免界面闪烁为空或触发 429 重试风暴。
-   - 点击设置页账号旁的 **刷新** 按钮会发送 `force: true` 跳过未过期缓存，但**绝不**绕过生效中的失败冷却。打开用量胶囊则执行普通（非强制）读取。
+   - 点击设置页账号旁的 **刷新** 按钮会发送 `force: true` 跳过未过期缓存，但**绝不**绕过生效中的失败冷却。点击状态栏用量胶囊同样发送 `force: true`（每分钟最多一次，刷新进行中的点击并入当前刷新），同样不绕过失败冷却，且不清除推理账号池的健康冷却（`resetPoolHealth: false`；设置页按钮保留“立即重试”的健康冷却清除）；胶囊的定时轮询仍为普通（非强制）读取。
    - `displaySnapshotFor` 仅在返回给 UI 的副本上附加 `fetchedAt`、`staleAt`、`stale`、`refreshFailed` 与 `retryAt`，不改变模型池调度评分。
 2. **客户端连接级内存缓存（`src/client/usage-cache.ts`）**：
    - 同一连接下打开的设置页与状态栏用量胶囊通过仅存内存的 `WeakMap` 共享成功的 `usage` 响应（不落盘、不写 `localStorage`），窗口获焦时只重读该内存缓存，不额外发上游请求。

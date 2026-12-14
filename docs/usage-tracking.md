@@ -76,7 +76,7 @@ Live quota snapshots served to **Settings → Subscriptions** and the composer *
 1. **Server-side cache (`PoolUsageTracker`, `src/providers/pool-usage.ts`)**:
    - Successful snapshots stay fresh for `5 minutes` (`USAGE_TTL_MS`).
    - Failed lookups enter a negative-cache cooldown (honoring the endpoint's `retry-after`, else `5 minutes`) and preserve the last successful snapshot (`lastSnapshot`, marked `stale: true`, `refreshFailed: true`, with `retryAt`) so the UI degrades gracefully instead of flickering blank or causing a 429 retry storm.
-   - Clicking an account's **Refresh** button in Settings sends `force: true` to bypass a fresh cached snapshot, but **never** bypasses an active failure cooldown. Opening the usage badge reads normally (non-forced).
+   - Clicking an account's **Refresh** button in Settings sends `force: true` to bypass a fresh cached snapshot, but **never** bypasses an active failure cooldown. Clicking the status-bar usage pill also sends `force: true` (at most once a minute; clicks during a refresh join it), likewise never bypassing an active failure cooldown and leaving inference-pool health cooldowns intact (`resetPoolHealth: false`; the Settings button keeps its retry-now health reset); its periodic poll reads normally (non-forced).
    - `displaySnapshotFor` attaches `fetchedAt`, `staleAt`, `stale`, `refreshFailed`, and `retryAt` on a copy for UI display without altering routing scores.
 2. **Client-side connection-local cache (`src/client/usage-cache.ts`)**:
    - Open Settings pages and the status-bar usage badge share successful `usage` responses in a connection-scoped, memory-only `WeakMap` (nothing persisted to disk/localStorage) and reread that memory on window focus without issuing extra upstream requests.
