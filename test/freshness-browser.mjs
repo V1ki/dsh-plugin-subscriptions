@@ -28,7 +28,7 @@ const result = await build({
   output: { format: 'iife' }, write: false,
 })
 const code = result.output.find(file => file.type === 'chunk').code
-const browser = await chromium.launch({ headless: true })
+const browser = await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE } : {}) })
 const evidence = []
 try {
   for (const scenario of ['modern', 'no-pool', 'legacy', 'unsupported', 'empty-legacy', 'failure', 'legacy-cache', 'stale-recovery', 'multiple']) {
@@ -92,9 +92,18 @@ try {
       assert.ok(requests.slice(count).some(request => request.force === true && request.account === 'account-a' && request.provider === 'codex'))
     }
     const badge = page.locator('[data-composer-stats] button')
+    // Opening the dialog starts a second refresh, independent of Settings.
+    // Read the response only after this round finishes, not on dialog mount.
+    const settled = page.locator('[data-composer-stats] button:not([aria-busy="true"])')
+    await settled.waitFor()
+    const beforeClick = requests.length
     await badge.click()
     const panel = page.getByRole('dialog', { name: 'Subscription usage', exact: true })
     await panel.waitFor()
+    await settled.waitFor()
+    const badgeRequests = requests.slice(beforeClick)
+    assert.deepEqual(badgeRequests.map(r => r.account).sort(), scenario === 'multiple' ? ['account-a', 'account-b'] : ['account-a'])
+    assert.ok(badgeRequests.every(r => r.force === true && r.resetPoolHealth === false))
     const cardText = await card.innerText()
     const panelText = await panel.innerText()
     const last = requests.at(-1).result
@@ -142,8 +151,11 @@ try {
       await page.waitForTimeout(Math.max(0, last.value.retryAt - Date.now()) + 20)
       await refresh.click()
       await page.waitForFunction(() => !document.querySelector('[role="tabpanel"]:not([hidden]) button[disabled]'))
+      await page.locator('[data-composer-stats] button[data-refresh-state="idle"]').waitFor()
+      assert.doesNotMatch(await badge.getAttribute('title'), /Refresh failed/)
       await badge.click()
       await panel.waitFor()
+      await settled.waitFor()
       assert.doesNotMatch(await panel.innerText(), /refresh unavailable|Freshness unknown/)
       assert.ok(requests.at(-1).result.value.fetchedAt > first.fetchedAt)
     } else if (scenario === 'multiple') {
@@ -152,8 +164,9 @@ try {
       assert.match(panelText, /B \(synthetic\)/)
       assert.match(panelText, /28% used/)
       assert.match(panelText, /73% used/)
-      assert.equal(requests.filter(request => request.force).length, 1)
-      assert.equal(requests.find(request => request.force).account, 'account-a')
+      const manual = requests.slice(0, beforeClick).filter(r => r.force)
+      assert.deepEqual(manual.map(r => r.account), ['account-a'])
+      assert.equal(manual[0].resetPoolHealth, undefined)
     }
     assert.deepEqual(errors, [])
     await context.close()

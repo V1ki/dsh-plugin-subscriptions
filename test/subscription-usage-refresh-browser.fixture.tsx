@@ -10,6 +10,8 @@ import { createRoot } from 'react-dom/client'
 import { SubscriptionUsageBadge } from '../src/client/SubscriptionUsageBadge.js'
 import type { SubscriptionUsageBadgeInjected } from '../src/client/SubscriptionUsageBadge.js'
 import { UsageBadgeDisplaySetting } from '../src/client/UsageBadgeDisplaySetting.js'
+import { publishUsage } from '../src/client/usage-cache.js'
+import type { ProviderUsage } from '../src/client/SubscriptionsSection.js'
 import { en, zh } from '../src/client/locales.js'
 
 /**
@@ -31,14 +33,19 @@ interface Fixture {
   release: () => void
   /** When set, `usage` answers an error result with this message. */
   failUsage: string | undefined
+  /** Optional per-account error message overrides (keyed by account key). */
+  failUsageByAccount: Record<string, string>
   /** When set, `status` answers an error result with this message. */
   failStatus: string | undefined
+  /** Simulate another view (e.g. Settings) publishing usage directly into the shared client cache. */
+  publishAccount: (provider: string, account: string, usage: ProviderUsage) => void
 }
 
 let releaseHeld: (() => void)[] = []
 const fixture: Fixture = {
-  calls: [], percent: 19, hold: false, failUsage: undefined, failStatus: undefined,
+  calls: [], percent: 19, hold: false, failUsage: undefined, failUsageByAccount: {}, failStatus: undefined,
   release: () => { const held = releaseHeld; releaseHeld = []; for (const resume of held) resume() },
+  publishAccount: (provider, account, usage) => { publishUsage(rpc, `${provider}:${account}`, usage) },
 }
 ;(window as unknown as { usageFixture: Fixture }).usageFixture = fixture
 
@@ -52,7 +59,9 @@ const rpc = { call: async (_channel: string, method: string, payload: Record<str
   }
   if (endpoint === 'usage') {
     if (fixture.hold) await new Promise<void>(resume => { releaseHeld.push(resume) })
-    if (fixture.failUsage !== undefined) return { ok: false, error: { code: 'internal', message: fixture.failUsage } }
+    const accountKey = String(payload.account ?? '')
+    const accountError = fixture.failUsageByAccount[accountKey] ?? fixture.failUsage
+    if (accountError !== undefined) return { ok: false, error: { code: 'internal', message: accountError } }
     return { ok: true, value: { supported: true, refreshFailed: fixture.refreshFailed, stale: fixture.refreshFailed, windows: [
       { kind: 'session', usedPercent: fixture.percent },
       { kind: 'weekly', usedPercent: 5 },
@@ -67,17 +76,31 @@ const currentModel = async () => ({ provider: selectedProvider, model: `${select
 
 function App() {
   const [locale, setLocale] = useState<'en' | 'zh'>('en')
+  const [showSibling, setShowSibling] = useState(false)
+  const [badgeGeneration, setBadgeGeneration] = useState(0)
   const dictionary = locale === 'en' ? en : zh
   const t = (key: keyof typeof en, params?: Record<string, unknown>) => dictionary[key]
     .replace(/\{(\w+)\}/g, (_, name: string) => String(params?.[name] ?? ''))
   return <>
     <button onClick={() => setLocale(locale === 'en' ? 'zh' : 'en')}>Locale</button>
+    <button onClick={() => setShowSibling(previous => !previous)}>Toggle sibling badge</button>
+    <button onClick={() => setBadgeGeneration(previous => previous + 1)}>Remount primary badge</button>
     <UsageBadgeDisplaySetting t={t} />
-    <p>Outside area</p>
+    <p style={{ position: 'fixed', top: 8, right: 8, margin: 0 }}>Outside area</p>
+    {showSibling && (
+      <div data-sibling-badge style={{ position: 'fixed', right: 8, bottom: 8 }}>
+        <SubscriptionUsageBadge
+          rpc={rpc}
+          selectedModel={{ provider: 'codex', model: 'codex-test' }}
+          t={t}
+          headerPlacement
+        />
+      </div>
+    )}
     {/* Pinned to the bottom like the host composer, so the popover opens above the pill instead of covering it. */}
     <div style={{ position: 'fixed', left: 8, bottom: 8 }}>
       <div data-composer-stats />
-      <SubscriptionUsageBadge rpc={rpc} currentModel={currentModel} t={t} />
+      <SubscriptionUsageBadge key={badgeGeneration} rpc={rpc} currentModel={currentModel} t={t} />
     </div>
   </>
 }

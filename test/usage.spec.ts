@@ -8,9 +8,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync } from 'node:fs'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
+import { LlmRuntime } from '@deepseek-ai/dsh-llm'
 import type { SubscriptionsRpcHandler as ConnectionRpcHandler } from '../src/auth/rpc.js'
 import { createFakeConnection } from './fake-connection.js'
 import type { RpcResult } from '../src/compat.js'
@@ -25,9 +27,12 @@ const plugin = await import('../src/index.js')
 const { SubscriptionsAuthController } = plugin
 const { OAuthFlowManager } = await import('../src/auth/oauth-flow.js')
 const { DeviceFlowManager } = await import('../src/auth/device-flow.js')
+const { BADGE_FORCE_MIN_INTERVAL_MS } = await import('../src/usage/refresh-policy.js')
 const { PoolUsageTracker } = await import('../src/providers/pool-usage.js')
 const { PoolHealthRegistry, accountKey, memberKey } = await import('../src/providers/pool-health.js')
-const { usageRefreshFailure } = await import('../src/client/usage-refresh.js')
+const { recordAccountRefreshResults, resolveUsageRefreshFailure } = await import('../src/client/usage-refresh.js')
+const { WindowStore } = await import('../src/usage/window-store.js')
+const { saveAccountSession } = await import('../src/auth/store.js')
 
 import { OAuthEndpointError } from '../src/providers/common.js'
 import type { FetchFn, ProviderUsage } from '../src/providers/common.js'
@@ -582,7 +587,7 @@ test('ST: a forced usage RPC during a live cooldown with no prior snapshot answe
   assert.equal(route.calls.count, 1)
 })
 
-test('usage(): with no pool tracker (pool disabled), every call hits the raw fetcher directly', async () => {
+test('usage(): a standalone controller without a tracker calls its injected fetcher directly', async () => {
   let calls = 0
   const controller = new SubscriptionsAuthController(
     new OAuthFlowManager(), new DeviceFlowManager(), () => {}, () => undefined,
@@ -643,14 +648,204 @@ test('real fallback metadata reports failure on the first failed recheck and thr
   const round = async (force: boolean) => {
     const result = await route.usage({ force, resetPoolHealth: false })
     assert.ok(result.ok)
-    return usageRefreshFailure([{ status: 'fulfilled', value: { usage: result.value as ProviderUsage } }])
+    return resolveUsageRefreshFailure(recordAccountRefreshResults(['claude:a1'], [
+      { status: 'fulfilled', value: { usage: result.value as ProviderUsage } },
+    ]))
   }
   assert.equal(await round(false), undefined)
   fail = true
-  assert.equal(await round(true), 'Latest quota unavailable')
-  assert.equal(await round(true), 'Latest quota unavailable')
+  assert.deepEqual(await round(true), { kind: 'unavailable' })
+  assert.deepEqual(await round(true), { kind: 'unavailable' })
   assert.equal(route.calls.count, 2, 'usage cooldown is respected')
   fail = false
   route.tracker.invalidate('claude', 'a1') // simulate expiration without waiting five minutes
   assert.equal(await round(true), undefined)
+})
+
+test('usage RPC: enforces per-account 60s minimum for forced badge refreshes across tabs without changing Settings force or expire', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 })
+  let percent = 10
+  let healthClears = 0
+  const route = await sharedUsageRoute(
+    () => Promise.resolve({ supported: true, windows: [{ kind: 'session', usedPercent: percent }] }),
+    () => { healthClears += 1 },
+  )
+
+  // Initial plain read.
+  assert.deepEqual(content(await route.usage({})), content({ ok: true, value: { supported: true, windows: [{ kind: 'session', usedPercent: 10 }] } }))
+  assert.equal(route.calls.count, 1)
+
+  // Tab 1 badge click forces past fresh cache.
+  percent = 25
+  assert.deepEqual(
+    content(await route.usage({ force: true, resetPoolHealth: false })),
+    content({ ok: true, value: { supported: true, windows: [{ kind: 'session', usedPercent: 25 }] } }),
+  )
+  assert.equal(route.calls.count, 2)
+  assert.equal(healthClears, 0)
+
+  // Tab 2 badge click inside 60s reuses the cached snapshot without hitting the provider.
+  percent = 40
+  t.mock.timers.tick(BADGE_FORCE_MIN_INTERVAL_MS - 1)
+  assert.deepEqual(
+    content(await route.usage({ force: true, resetPoolHealth: false })),
+    content({ ok: true, value: { supported: true, windows: [{ kind: 'session', usedPercent: 25 }] } }),
+  )
+  assert.equal(route.calls.count, 2, 'second tab forced badge click inside 60s does not re-hit provider')
+
+  // Settings manual Refresh (resetPoolHealth omitted/true) still forces immediately and clears pool health.
+  assert.deepEqual(
+    content(await route.usage({ force: true })),
+    content({ ok: true, value: { supported: true, windows: [{ kind: 'session', usedPercent: 40 }] } }),
+  )
+  assert.equal(route.calls.count, 3)
+  assert.equal(healthClears, 1)
+
+  // At exactly 60s from Tab 1's forced badge click, badge force is allowed again.
+  percent = 55
+  t.mock.timers.tick(1)
+  assert.deepEqual(
+    content(await route.usage({ force: true, resetPoolHealth: false })),
+    content({ ok: true, value: { supported: true, windows: [{ kind: 'session', usedPercent: 55 }] } }),
+  )
+  assert.equal(route.calls.count, 4)
+
+  // Inference cache invalidation (`expire`) is never suppressed by the 60s badge floor.
+  percent = 70
+  route.tracker.expire('claude', 'a1')
+  assert.deepEqual(
+    content(await route.usage({ force: true, resetPoolHealth: false })),
+    content({ ok: true, value: { supported: true, windows: [{ kind: 'session', usedPercent: 70 }] } }),
+  )
+  assert.equal(route.calls.count, 5)
+})
+
+test('production path with pool.enabled=false: shares TTL, inflight, negative cache, telemetry, auth invalidation, and badge force floor while keeping pooling disabled', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'router-usage-nopool-'))
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  const far = Date.now() + 30 * 24 * 60 * 60_000
+  await saveAccountSession('claude', 'a1', { accessToken: 'at-1', refreshToken: 'rt-1', expiresAt: far, scopes: 'user:profile' })
+
+  const originalFetch = globalThis.fetch
+  const observe = t.mock.method(WindowStore.prototype, 'observe')
+  let usageFetches = 0
+  let utilization = 15
+  let mode: 'ok' | 'hold' | '429' = 'ok'
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input)
+    if (url.includes('registry.npmjs.org')) return Response.json({ version: '2.1.999' })
+    if (url.includes('/api/oauth/usage')) {
+      usageFetches += 1
+      if (mode === 'hold') { started.resolve(); await release.promise }
+      if (mode === '429') {
+        return new Response(JSON.stringify({ error: 'rate_limited' }), {
+          status: 429,
+          headers: { 'content-type': 'application/json', 'retry-after': '60' },
+        })
+      }
+      return new Response(JSON.stringify({
+        five_hour: { utilization },
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    throw new Error(`Unexpected request: ${url}`)
+  }) as typeof fetch
+
+  const ctx = new Context()
+  const llm = new LlmRuntime(ctx)
+  const fake = createFakeConnection()
+  ctx.provide('connection', fake.connection)
+  const runtime = ctx.plugin(plugin, {
+    providers: ['claude'],
+    models: { claude: [{ id: 'claude-test' }] },
+    pool: { enabled: false, tiers: { 'extra-tier': [{ provider: 'claude', account: 'a1', model: 'claude-test' }] } },
+  })
+  try {
+    for (let i = 0; i < 100 && !fake.registered(); i++) await new Promise(resolve => setTimeout(resolve, 10))
+    assert.ok(fake.registered())
+    const callUsage = (payload: Record<string, unknown>) =>
+      fake.handler('usage', { provider: 'claude', account: 'a1', ...payload }, new AbortController().signal)
+
+    // 1. The configured tier would add a picker row if pool routing were active.
+    const listed = await llm.listModels('claude')
+    assert.deepEqual(listed.map(m => m.id), ['claude-test'], 'pool.enabled=false must keep the extra tier out of the picker')
+
+    // 2. In-flight dedupe + telemetry: two concurrent cold reads trigger one upstream fetch and one observe().
+    mode = 'hold'
+    const obsBefore = observe.mock.callCount()
+    const first = callUsage({})
+    await Promise.race([started.promise, first.then(() => assert.fail('cold read did not call the provider'))])
+    const second = callUsage({})
+    await new Promise(resolve => setImmediate(resolve))
+    mode = 'ok'
+    release.resolve()
+    const [r1, r2] = await Promise.all([first, second])
+    assert.equal(usageFetches, 1, 'concurrent reads share one in-flight fetch')
+    assert.equal(r1.ok && r2.ok, true)
+    assert.equal((r1.ok ? (r1.value as ProviderUsage).windows?.[0]?.usedPercent : -1), 15)
+    assert.equal(observe.mock.callCount() - obsBefore, 1, 'telemetry observes the single upstream fetch')
+
+    // 3. Shared TTL cache: plain read reuses fresh snapshot with zero extra fetches or telemetry calls.
+    utilization = 25
+    const cached = await callUsage({})
+    assert.equal(cached.ok, true)
+    assert.equal((cached.ok ? (cached.value as ProviderUsage).windows?.[0]?.usedPercent : -1), 15)
+    assert.equal(usageFetches, 1)
+    assert.equal(observe.mock.callCount() - obsBefore, 1)
+
+    // 4. Server-side forced badge minimum (`resetPoolHealth: false`): first forces, second within 60s reuses cache.
+    const badge1 = await callUsage({ force: true, resetPoolHealth: false })
+    assert.equal(badge1.ok, true)
+    assert.equal((badge1.ok ? (badge1.value as ProviderUsage).windows?.[0]?.usedPercent : -1), 25)
+    assert.equal(usageFetches, 2)
+
+    utilization = 35
+    const badge2 = await callUsage({ force: true, resetPoolHealth: false })
+    assert.equal(badge2.ok, true)
+    assert.equal((badge2.ok ? (badge2.value as ProviderUsage).windows?.[0]?.usedPercent : -1), 25)
+    assert.equal(usageFetches, 2, 'forced badge click inside 60s does not re-hit provider even with pooling disabled')
+
+    // 5. Settings explicit manual force (`force: true`) bypasses fresh cache immediately.
+    const manual = await callUsage({ force: true })
+    assert.equal(manual.ok, true)
+    assert.equal((manual.ok ? (manual.value as ProviderUsage).windows?.[0]?.usedPercent : -1), 35)
+    assert.equal(usageFetches, 3, 'Settings manual force still bypasses fresh snapshot')
+
+    // 6. Negative cache after 429: subsequent plain and forced reads return fallback without re-hitting provider.
+    mode = '429'
+    const limited = await callUsage({ force: true })
+    assert.equal(limited.ok, true, 'prior snapshot is preserved as fallback on 429')
+    assert.equal(freshness(limited).refreshFailed, true)
+    assert.equal(usageFetches, 4)
+
+    const duringCooldownPlain = await callUsage({})
+    const duringCooldownBadge = await callUsage({ force: true, resetPoolHealth: false })
+    const duringCooldownManual = await callUsage({ force: true })
+    assert.equal(duringCooldownPlain.ok && duringCooldownBadge.ok && duringCooldownManual.ok, true)
+    assert.equal(freshness(duringCooldownPlain).refreshFailed, true)
+    assert.equal(usageFetches, 4, 'active 429 negative-cache cooldown blocks plain, badge, and manual retries')
+
+    // 7. Auth invalidation clears the cache/cooldown so a fresh login immediately re-fetches.
+    mode = 'ok'
+    utilization = 45
+    const logoutRes = await fake.handler('logout', { provider: 'claude', account: 'a1' }, new AbortController().signal)
+    assert.equal(logoutRes.ok, true)
+    await saveAccountSession('claude', 'a1', {
+      accessToken: 'at-1-new', refreshToken: 'rt-1-new', expiresAt: far, scopes: 'user:profile', emailAddress: 'a1@example.com',
+    })
+    const afterAuth = await callUsage({})
+    assert.equal(afterAuth.ok, true)
+    assert.equal((afterAuth.ok ? (afterAuth.value as ProviderUsage).windows?.[0]?.usedPercent : -1), 45)
+    assert.equal(freshness(afterAuth).refreshFailed, false)
+    assert.equal(usageFetches, 5, 'auth invalidation dropped the cooldown and fetched fresh usage')
+  } finally {
+    await runtime.dispose()
+    globalThis.fetch = originalFetch
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    await rm(home, { recursive: true, force: true })
+  }
 })

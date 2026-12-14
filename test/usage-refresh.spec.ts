@@ -1,6 +1,6 @@
 /**
  * Black-box tests of the status-bar click refresh gate (`UsageRefreshGate`)
- * and the per-round failure reducer (`usageRefreshFailure`), derived from the
+ * and per-account failure handling, derived from the
  * feature requirements:
  *   R1 a click asks for a forced (cache-bypassing) refresh; polls never force.
  *   R2 a request while a round is in flight joins it — except that ONE forced
@@ -13,8 +13,18 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { USAGE_REFRESH, UsageRefreshGate, usageRefreshFailure } from '../src/client/usage-refresh.js'
+import {
+  emptyUsageRefreshErrors,
+  reconcileUsageRefreshErrors,
+  recordAccountRefreshResults,
+  recordStatusRefreshError,
+  resolveUsageRefreshFailure,
+  SharedUsageRefresh,
+  USAGE_REFRESH,
+  UsageRefreshGate,
+} from '../src/client/usage-refresh.js'
 import type { UsageRefreshRun } from '../src/client/usage-refresh.js'
+import { en, zh } from '../src/client/locales.js'
 
 /** Feature interval under test (R3), named once for the boundary cases below. */
 const INTERVAL_MS = 60_000
@@ -221,6 +231,13 @@ test('EP: an ineligible click during a plain refresh joins it and resolves with 
   await h.drain()
   assert.deepEqual(h.forces(), [true, false], 'no forced round queued within the interval')
 })
+
+// Drive the same reducer used by the badge with one synthetic key per result.
+function usageRefreshFailure(results: Parameters<typeof recordAccountRefreshResults>[1], fallback: string = en.usageBadgeLatestQuotaUnavailable) {
+  const state = recordAccountRefreshResults(results.map((_, index) => String(index)), results)
+  const failure = resolveUsageRefreshFailure(state)
+  return failure?.kind === 'unavailable' ? fallback : failure?.message
+}
 
 test('EP: usageRefreshFailure — every account fulfilled (or none listed) is a success', () => {
   assert.equal(usageRefreshFailure([]), undefined)
@@ -456,8 +473,186 @@ test('failed-refresh metadata is an error even with fulfilled last-known quota',
   const healthy = { status: 'fulfilled' as const, value: { usage: { refreshFailed: false } } }
   assert.equal(usageRefreshFailure([healthy, fallback]), 'Latest quota unavailable')
   assert.equal(usageRefreshFailure([fallback, healthy]), 'Latest quota unavailable')
+  assert.equal(usageRefreshFailure([fallback], zh.usageBadgeLatestQuotaUnavailable), zh.usageBadgeLatestQuotaUnavailable)
+  assert.equal(usageRefreshFailure([fallback], en.usageBadgeLatestQuotaUnavailable), 'Latest quota unavailable')
   assert.equal(usageRefreshFailure([healthy]), undefined, 'a later successful round clears the warning')
   assert.equal(usageRefreshFailure([{ status: 'fulfilled', value: { usage: {} } }]), undefined, 'old servers may omit metadata')
   assert.equal(usageRefreshFailure([fallback, { status: 'rejected', reason: new Error('transport offline') }]),
     'transport offline', 'prefer an actionable rejection message when available')
+})
+
+// ---------------------------------------------------------------------------
+// Shared RPC refresh coordination across sibling and remounted badges
+// ---------------------------------------------------------------------------
+
+test('SharedUsageRefresh: sibling badges join one round, share the 60s forced floor, and drop unmounted listeners', async () => {
+  const clock = { now: ORIGIN_MS }
+  const rounds: { force: boolean; done: { promise: Promise<string>; resolve: (value: string) => void } }[] = []
+  const shared = new SharedUsageRefresh<string>((force) => {
+    const done = Promise.withResolvers<string>()
+    rounds.push({ force, done })
+    return done.promise
+  }, () => clock.now)
+
+  const eventsA: string[] = []
+  const eventsB: string[] = []
+  const unsubA = shared.subscribe({
+    onStart: () => eventsA.push('start'),
+    onOutcome: value => eventsA.push(`outcome:${value}`),
+    onSettled: () => eventsA.push('settled'),
+  })
+  const unsubB = shared.subscribe({
+    onStart: () => eventsB.push('start'),
+    onOutcome: value => eventsB.push(`outcome:${value}`),
+    onSettled: () => eventsB.push('settled'),
+  })
+
+  // Concurrent mount polls share one plain round and notify both badges.
+  const mountA = shared.request(POLL)
+  const mountB = shared.request(POLL)
+  assert.equal(rounds.length, 1)
+  assert.equal(rounds[0]!.force, false)
+  assert.equal(shared.isBusy(), true)
+  rounds[0]!.done.resolve('r1')
+  await Promise.all([mountA, mountB])
+  assert.equal(shared.isBusy(), false)
+  assert.deepEqual(eventsA, ['start', 'outcome:r1', 'settled'])
+  assert.deepEqual(eventsB, ['start', 'outcome:r1', 'settled'])
+
+  // Badge A clicks -> forced round; Badge B clicks 5s later -> plain round.
+  const clickA = shared.request(CLICK)
+  assert.equal(rounds.length, 2)
+  assert.equal(rounds[1]!.force, true)
+  rounds[1]!.done.resolve('r2')
+  await clickA
+
+  clock.now += 5_000
+  const clickB = shared.request(CLICK)
+  assert.equal(rounds.length, 3)
+  assert.equal(rounds[2]!.force, false, 'sibling badge shares the 60s forced floor')
+  rounds[2]!.done.resolve('r3')
+  await clickB
+
+  // Unmount Badge A and remount Badge C on the same coordinator within 60s.
+  const aCountBeforeUnmount = eventsA.length
+  unsubA()
+  const eventsC: string[] = []
+  const unsubC = shared.subscribe({
+    onStart: () => eventsC.push('start'),
+    onOutcome: value => eventsC.push(`outcome:${value}`),
+    onSettled: () => eventsC.push('settled'),
+  })
+
+  clock.now = ORIGIN_MS + INTERVAL_MS - 1
+  const clickC1 = shared.request(CLICK)
+  assert.equal(rounds.length, 4)
+  assert.equal(rounds[3]!.force, false, 'remount within 60s still respects the shared forced floor')
+  rounds[3]!.done.resolve('r4')
+  await clickC1
+  assert.equal(eventsA.length, aCountBeforeUnmount, 'unmounted badge listener is never invoked')
+  assert.deepEqual(eventsC, ['start', 'outcome:r4', 'settled'])
+
+  // At exactly 60s from Badge A's forced start, Badge C can force again.
+  clock.now = ORIGIN_MS + INTERVAL_MS
+  const clickC2 = shared.request(CLICK)
+  assert.equal(rounds.length, 5)
+  assert.equal(rounds[4]!.force, true)
+  rounds[4]!.done.resolve('r5')
+  await clickC2
+
+  unsubB()
+  unsubC()
+})
+
+test('SharedUsageRefresh: stays busy seamlessly when a forced round is queued behind a plain round', async () => {
+  const clock = { now: ORIGIN_MS }
+  const rounds: { force: boolean; done: { promise: Promise<string>; resolve: (value: string) => void } }[] = []
+  const shared = new SharedUsageRefresh<string>((force) => {
+    const done = Promise.withResolvers<string>()
+    rounds.push({ force, done })
+    return done.promise
+  }, () => clock.now)
+
+  const events: string[] = []
+  const unsub = shared.subscribe({
+    onStart: () => events.push('start'),
+    onOutcome: value => events.push(`outcome:${value}`),
+    onSettled: () => events.push('settled'),
+  })
+
+  const poll = shared.request(POLL)
+  const click = shared.request(CLICK)
+  rounds[0]!.done.resolve('plain')
+  await poll
+  await settle()
+  assert.equal(shared.isBusy(), true, 'still busy while queued forced round runs')
+  assert.equal(events.includes('settled'), false, 'no idle flicker between plain and queued forced rounds')
+  assert.deepEqual(rounds.map(r => r.force), [false, true])
+  rounds[1]!.done.resolve('forced')
+  await click
+  assert.equal(shared.isBusy(), false)
+  assert.deepEqual(events, ['start', 'outcome:plain', 'start', 'outcome:forced', 'settled'])
+  unsub()
+})
+
+// ---------------------------------------------------------------------------
+// Per-account error reconciliation on cache-only updates
+// ---------------------------------------------------------------------------
+
+test('reconcileUsageRefreshErrors: clears recovered accounts, preserves unrelated failures and status errors', () => {
+  const live = new Set(['claude:a1', 'codex:c1', 'codex:c2'])
+  const cache = new Map<string, { refreshFailed?: boolean }>()
+
+  // Partial failure: claude:a1 rejected, codex:c1 metadata-only fallback, codex:c2 healthy.
+  let state = recordAccountRefreshResults(
+    ['claude:a1', 'codex:c1', 'codex:c2'],
+    [
+      { status: 'rejected', reason: new Error('Claude 429') },
+      { status: 'fulfilled', value: { usage: { refreshFailed: true } } },
+      { status: 'fulfilled', value: { usage: { refreshFailed: false } } },
+    ],
+  )
+  cache.set('claude:a1', { refreshFailed: true })
+  cache.set('codex:c1', { refreshFailed: true })
+  cache.set('codex:c2', { refreshFailed: false })
+  assert.deepEqual(resolveUsageRefreshFailure(state), { kind: 'message', message: 'Claude 429' })
+
+  // Unrelated account update (codex:c2) leaves both failures intact.
+  state = reconcileUsageRefreshErrors(state, live, key => cache.get(key))
+  assert.deepEqual(resolveUsageRefreshFailure(state), { kind: 'message', message: 'Claude 429' })
+
+  // Settings recovers claude:a1 -> codex:c1's metadata-only failure remains!
+  cache.set('claude:a1', { refreshFailed: false })
+  state = reconcileUsageRefreshErrors(state, live, key => cache.get(key))
+  assert.deepEqual(resolveUsageRefreshFailure(state), { kind: 'unavailable' })
+
+  // Settings refreshes codex:c1 while still in cooldown (refreshFailed: true) -> still unavailable.
+  cache.set('codex:c1', { refreshFailed: true })
+  state = reconcileUsageRefreshErrors(state, live, key => cache.get(key))
+  assert.deepEqual(resolveUsageRefreshFailure(state), { kind: 'unavailable' })
+
+  // Settings recovers codex:c1 -> all failures cleared!
+  cache.set('codex:c1', { refreshFailed: false })
+  state = reconcileUsageRefreshErrors(state, live, key => cache.get(key))
+  assert.equal(resolveUsageRefreshFailure(state), undefined)
+
+  // Missing cache entry never clears a recorded account failure.
+  let uncached = recordAccountRefreshResults(
+    ['claude:a1'],
+    [{ status: 'rejected', reason: new Error('No prior snapshot') }],
+  )
+  uncached = reconcileUsageRefreshErrors(uncached, live, () => undefined)
+  assert.deepEqual(resolveUsageRefreshFailure(uncached), { kind: 'message', message: 'No prior snapshot' })
+
+  // Logging out drops that account's failure.
+  uncached = reconcileUsageRefreshErrors(uncached, new Set(['codex:c1']), () => undefined)
+  assert.equal(resolveUsageRefreshFailure(uncached), undefined)
+
+  // Status error is preserved across cache-only updates even when every account has fresh cache.
+  let statusErr = recordStatusRefreshError(new Error('Status unavailable'))
+  statusErr = reconcileUsageRefreshErrors(statusErr, live, key => cache.get(key))
+  assert.deepEqual(resolveUsageRefreshFailure(statusErr), { kind: 'message', message: 'Status unavailable' })
+
+  // Empty initial state resolves to undefined.
+  assert.equal(resolveUsageRefreshFailure(emptyUsageRefreshErrors()), undefined)
 })

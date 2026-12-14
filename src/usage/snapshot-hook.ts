@@ -1,8 +1,8 @@
 /**
  * The single snapshot hook of the usage window tracker.
  *
- * Wrap the shared Settings fetchers so each completed fetch is observed once.
- * The Claude and Grok pool fetchers report separately.
+ * Settings, the usage badge and pool routing use the same fetcher table.
+ * Observe each completed fetch once, regardless of how many callers joined it.
  */
 import type { ProviderId } from '../auth/store.js'
 import { errorMessage } from '../http.js'

@@ -12,6 +12,7 @@ import assert from 'node:assert/strict'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import { OAuthEndpointError } from '../src/providers/common.js'
 import type { ProviderUsage } from '../src/providers/common.js'
+import { BADGE_FORCE_MIN_INTERVAL_MS } from '../src/usage/refresh-policy.js'
 import { normalizedWindowUrgency, PoolUsageTracker } from '../src/providers/pool-usage.js'
 import type { ProviderId } from '../src/auth/store.js'
 
@@ -426,4 +427,93 @@ test('quotaFor: a lookup started before an inference failure cannot release its 
   assert.equal((await lookup).freshEvidence, undefined)
   assert.equal((await tracker.quotaFor(CODEX_MEMBER, false, { fresh: true })).freshEvidence, true)
   assert.equal(calls.count, 2)
+})
+
+test('snapshotFor: minForceIntervalMs paces per-account forced badge refreshes without affecting manual force or expire', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 })
+  let callsA = 0
+  let callsB = 0
+  let usedA = 10
+  let usedB = 20
+  const tracker = new PoolUsageTracker((provider, account) => {
+    if (provider !== 'claude') return undefined
+    if (account === 'a1') return async () => { callsA += 1; return { supported: true, windows: [{ kind: 'session', usedPercent: usedA }] } }
+    if (account === 'a2') return async () => { callsB += 1; return { supported: true, windows: [{ kind: 'session', usedPercent: usedB }] } }
+    return undefined
+  })
+
+  // Plain poll does not consume the forced badge slot.
+  assert.equal((await tracker.snapshotFor('claude', 'a1')).windows?.[0]?.usedPercent, 10)
+  assert.equal(callsA, 1)
+
+  // First forced badge click bypasses the fresh cache.
+  usedA = 30
+  assert.equal((await tracker.snapshotFor('claude', 'a1', true, { minForceIntervalMs: BADGE_FORCE_MIN_INTERVAL_MS })).windows?.[0]?.usedPercent, 30)
+  assert.equal(callsA, 2)
+
+  // Second forced badge click (e.g. another tab) inside 60s reuses the fresh cache.
+  usedA = 40
+  t.mock.timers.tick(BADGE_FORCE_MIN_INTERVAL_MS - 1)
+  assert.equal((await tracker.snapshotFor('claude', 'a1', true, { minForceIntervalMs: BADGE_FORCE_MIN_INTERVAL_MS })).windows?.[0]?.usedPercent, 30)
+  assert.equal(callsA, 2)
+
+  // Per-account isolation: account a2 is unaffected by a1's forced interval.
+  await tracker.snapshotFor('claude', 'a2')
+  usedB = 55
+  assert.equal((await tracker.snapshotFor('claude', 'a2', true, { minForceIntervalMs: BADGE_FORCE_MIN_INTERVAL_MS })).windows?.[0]?.usedPercent, 55)
+  assert.equal(callsB, 2)
+
+  // Settings manual force (no minForceIntervalMs) bypasses the fresh cache immediately.
+  assert.equal((await tracker.snapshotFor('claude', 'a1', true)).windows?.[0]?.usedPercent, 40)
+  assert.equal(callsA, 3)
+
+  // At exactly 60s after a1's first forced badge click, another forced badge click bypasses again.
+  usedA = 50
+  t.mock.timers.tick(1)
+  assert.equal((await tracker.snapshotFor('claude', 'a1', true, { minForceIntervalMs: BADGE_FORCE_MIN_INTERVAL_MS })).windows?.[0]?.usedPercent, 50)
+  assert.equal(callsA, 4)
+
+  // Inference cache invalidation (`expire`) is never suppressed by the badge interval.
+  usedA = 60
+  tracker.expire('claude', 'a1')
+  assert.equal((await tracker.snapshotFor('claude', 'a1', true, { minForceIntervalMs: BADGE_FORCE_MIN_INTERVAL_MS })).windows?.[0]?.usedPercent, 60)
+  assert.equal(callsA, 5)
+
+  // Auth/reset invalidation clears the entry and resets the forced interval.
+  usedA = 70
+  tracker.invalidate('claude', 'a1')
+  assert.equal((await tracker.snapshotFor('claude', 'a1')).windows?.[0]?.usedPercent, 70)
+  usedA = 80
+  assert.equal((await tracker.snapshotFor('claude', 'a1', true, { minForceIntervalMs: BADGE_FORCE_MIN_INTERVAL_MS })).windows?.[0]?.usedPercent, 80)
+  assert.equal(callsA, 7)
+})
+
+test('snapshotFor: concurrent forced badge refreshes join the single in-flight fetch', async () => {
+  const pending = Promise.withResolvers<ProviderUsage>()
+  let count = 0
+  const tracker = new PoolUsageTracker((provider, account) =>
+    provider === 'claude' && account === 'a1'
+      ? () => (++count === 1 ? Promise.resolve(OK_USAGE) : pending.promise)
+      : undefined)
+  await tracker.snapshotFor('claude', 'a1')
+  const updated: ProviderUsage = { supported: true, windows: [{ kind: 'session', usedPercent: 44 }] }
+  const tab1 = tracker.snapshotFor('claude', 'a1', true, { minForceIntervalMs: BADGE_FORCE_MIN_INTERVAL_MS })
+  const tab2 = tracker.snapshotFor('claude', 'a1', true, { minForceIntervalMs: BADGE_FORCE_MIN_INTERVAL_MS })
+  assert.equal(count, 2, 'two concurrent tabs share one forced provider fetch')
+  pending.resolve(updated)
+  assert.deepEqual(await tab1, updated)
+  assert.deepEqual(await tab2, updated)
+})
+
+test('snapshotFor: a missing login does not consume the next forced badge refresh', async () => {
+  let calls = 0
+  const tracker = new PoolUsageTracker(() => async () => {
+    if (++calls === 1) throw new LlmError('logged out', 'MISSING_CREDENTIAL')
+    return OK_USAGE
+  })
+  const badge = () => tracker.snapshotFor('claude', 'a1', true, { minForceIntervalMs: BADGE_FORCE_MIN_INTERVAL_MS })
+  await assert.rejects(badge(), /logged out/)
+  await tracker.snapshotFor('claude', 'a1')
+  await badge()
+  assert.equal(calls, 3)
 })

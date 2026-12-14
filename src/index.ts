@@ -122,6 +122,7 @@ import { buildAccountPools, poolKey } from './providers/pool-family.js'
 import type { PoolDefinition, PoolMemberRef } from './providers/pool-family.js'
 import { PoolHealthRegistry } from './providers/pool-health.js'
 import { PoolUsageTracker } from './providers/pool-usage.js'
+import { BADGE_FORCE_MIN_INTERVAL_MS } from './usage/refresh-policy.js'
 import { observeUsageFetchers, type SnapshotObserver, type UsageFetchers } from './usage/snapshot-hook.js'
 import { WindowStore } from './usage/window-store.js'
 import type { HostSessionQuery } from './usage/host-events.js'
@@ -589,11 +590,12 @@ export class SubscriptionsAuthController implements AuthController {
      */
     private readonly readClaudeCreds: () => ClaudeSession | undefined = readClaudeCodeCredentials,
     /**
-     * The pool's usage cache, when the pool is enabled. Routing `usage`
-     * through it (instead of the raw fetcher) means the Settings page shares
-     * the same negative cache as `quota_aware` selection — reopening the
-     * page can no longer re-hit an endpoint that is still cooling down from
-     * a 429.
+     * Shared usage cache (TTL, in-flight dedupe, negative-cache cooldown, and
+     * badge forced-refresh pacing). Routing `usage` through it (instead of the
+     * raw fetcher) means Settings, the status-bar badge, and `quota_aware`
+     * selection share the same negative cache even when account pooling is
+     * disabled — reopening the page or clicking the badge cannot re-hit an
+     * endpoint that is still cooling down from a 429.
      */
     private readonly poolUsage: PoolUsageTracker | undefined = undefined,
     private readonly googleCredentials: () => GoogleAiUltraCredentials = () => resolveGoogleAiUltraCredentials(),
@@ -630,7 +632,12 @@ export class SubscriptionsAuthController implements AuthController {
       const fetchedAt = Date.now()
       return { ...snapshot, fetchedAt, staleAt: fetchedAt + 5 * 60_000 }
     })
-    return this.poolUsage.displaySnapshotFor(provider, account, force)
+    return this.poolUsage.displaySnapshotFor(
+      provider,
+      account,
+      force,
+      force && !resetPoolHealth ? { minForceIntervalMs: BADGE_FORCE_MIN_INTERVAL_MS } : undefined,
+    )
   }
 
   async readImage(ref: ImageAttachmentRef, signal: AbortSignal): Promise<ImageBytesResult> {
@@ -1700,6 +1707,19 @@ export function apply(ctx: Context, config: Config): void {
   }
   observeUsageFetchers(usageFetchers, trackUsage)
 
+  // Every usage poll gets a hard timeout: a cold usage cache AWAITS the first
+  // fetch during member selection, and a hanging usage endpoint must degrade
+  // gracefully rather than stalling a request. Constructed even when account
+  // pooling is disabled so Settings and the status-bar badge still share the
+  // TTL, in-flight dedupe, negative cache, and forced-refresh floor while pool
+  // routing itself stays gated on `pool.enabled !== false` below.
+  const usageFetcherFor = (provider: ProviderId, account: string): (() => Promise<ProviderUsage>) | undefined => {
+    const fetcher = usageFetchers[provider]
+    return fetcher === undefined ? undefined : () =>
+      fetcher(account, AbortSignal.timeout(POOL_USAGE_TIMEOUT_MS))
+  }
+  poolUsage = new PoolUsageTracker(usageFetcherFor)
+
   // Same-subscription account pools: a catalog model with ≥2 accounts of
   // that provider is served through the pool (same id, same picker group).
   // Configured tiers are extra picker rows. Built whenever enabled; a
@@ -1707,55 +1727,7 @@ export function apply(ctx: Context, config: Config): void {
   const poolConfig = config.pool
   const autoAccounts = poolConfig?.autoAccounts ?? poolConfig?.autoFamilies ?? true
   if (poolConfig?.enabled !== false && adapters.size >= 1) {
-    // Every poll gets a hard timeout: a cold usage cache AWAITS the first
-    // fetch during member selection, and a hanging usage endpoint must
-    // degrade the strategy (zero urgency), not stall the user's request.
-    // Copilot has no usage endpoint, so its accounts resolve no fetcher and
-    // score zero urgency — the natural last resort.
-    const rawFetcherFor = (provider: ProviderId, account: string): (() => Promise<ProviderUsage>) | undefined => {
-      switch (provider) {
-        case 'kimi':
-        case 'glm':
-        case 'qwen':
-        case 'codex': {
-          // Settings reads the pool cache too: use the complete usage fetcher
-          // so reset credits (and optional lookup errors) survive this path.
-          const fetcher = usageFetchers[provider]
-          return fetcher === undefined ? undefined : () =>
-            fetcher(account, AbortSignal.timeout(POOL_USAGE_TIMEOUT_MS))
-        }
-        case 'claude': {
-          const tokens = claudeTokens
-          return tokens === undefined ? undefined : async () =>
-            fetchClaudeUsage(
-              await tokens.session(account),
-              proxiedFetch,
-              AbortSignal.timeout(POOL_USAGE_TIMEOUT_MS),
-              () => claudeVersion.resolve(),
-            )
-        }
-        case 'grok': {
-          const tokens = grokTokens
-          return tokens === undefined ? undefined : async () =>
-            fetchGrokUsage(await tokens.session(account), proxiedFetch, AbortSignal.timeout(POOL_USAGE_TIMEOUT_MS))
-        }
-        case 'google-ai-ultra':
-        case 'copilot':
-          return undefined
-      }
-    }
-    // Only these two pool fetchers bypass the already-observed fetcher table.
-    const fetcherFor = (provider: ProviderId, account: string): (() => Promise<ProviderUsage>) | undefined => {
-      const fetch = rawFetcherFor(provider, account)
-      if (fetch === undefined || (provider !== 'claude' && provider !== 'grok')) return fetch
-      return async () => {
-        const snapshot = await fetch()
-        trackUsage(provider, account, snapshot, Date.now())
-        return snapshot
-      }
-    }
     poolHealth = new PoolHealthRegistry()
-    poolUsage = new PoolUsageTracker(fetcherFor)
     const families = async (): Promise<Map<string, PoolDefinition>> => {
       const pools = new Map<string, PoolDefinition>()
       if (autoAccounts) {

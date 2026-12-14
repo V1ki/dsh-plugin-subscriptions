@@ -6,6 +6,7 @@
 // first falls inside that interval and must re-read plainly; one extra page with
 // Playwright's clock checks the poll timer and the 59 s / 60 s boundary end to end.
 import assert from 'node:assert/strict'
+import { choosePreference, preferenceValue } from './preference-menu-browser.mjs'
 import { readdir } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -68,7 +69,7 @@ try {
   await badge.waitFor()
   await waitState('idle')
   // Single-account provider: the pill carries the default account's windows.
-  assert.equal(await badge.innerText(), 'Claude · Default account 5h 19% used · Wk 5% used')
+  assert.equal(await badge.innerText(), 'Claude · 19% used / 5% used')
   let since = await callsSince(0)
   assert.equal(since.status, 1, 'mount polls once')
   assert.deepEqual(since.usage, plainPayloads, 'background poll: every account, no force key')
@@ -176,14 +177,69 @@ try {
   assert.equal(await callCount(), mark, 'Escape/outside close is not a pill click')
   console.log('80%: status failure and recovery verified; Escape and outside click still close')
 
-  // Localized failure text (zh).
+  // Localized failure text (zh): explicit error and metadata-only fallback.
   await page.getByRole('button', { name: 'Locale', exact: true }).click()
   await fixture(() => { usageFixture.failUsage = '限流' })
   await clickAndSettle('error')
   assert.ok((await badge.getAttribute('title') ?? '').includes(failedTextZh('限流')), 'zh title carries the localized failure')
   assert.ok((await badge.getAttribute('aria-label') ?? '').includes(failedTextZh('限流')))
-  await fixture(() => { usageFixture.failUsage = undefined })
+  await fixture(() => { usageFixture.failUsage = undefined; usageFixture.refreshFailed = true })
+  await clickAndSettle('error')
+  assert.ok((await badge.getAttribute('title') ?? '').includes(failedTextZh('最新额度暂不可用')), 'zh title localizes metadata-only fallback')
+  assert.ok((await badge.getAttribute('aria-label') ?? '').includes(failedTextZh('最新额度暂不可用')))
+  await fixture(() => { usageFixture.refreshFailed = false })
+  await clickAndSettle('idle')
   await page.getByRole('button', { name: 'Locale', exact: true }).click()
+
+  // Cache-only recovery from another view (e.g. Settings) reconciles per-account
+  // errors with zero extra RPCs, preserving partial failures and status errors.
+  await fixture(() => { usageFixture.failUsageByAccount = { 'claude-a': 'Claude 429', 'codex-a': 'Codex 500' } })
+  await clickAndSettle('error')
+  assert.ok((await badge.getAttribute('title') ?? '').includes(failedText('Claude 429')))
+  mark = await callCount()
+  await fixture(() => {
+    usageFixture.publishAccount('claude', 'claude-a', {
+      supported: true, refreshFailed: false, stale: false,
+      windows: [{ kind: 'session', usedPercent: 61 }, { kind: 'weekly', usedPercent: 5 }],
+    })
+  })
+  await page.waitForFunction(() => /61%/.test(document.querySelector('[data-composer-stats] button')?.textContent ?? ''))
+  assert.equal(await state(), 'error', 'remaining codex failure stays active after partial recovery')
+  assert.ok((await badge.getAttribute('title') ?? '').includes(failedText('Codex 500')), 'surfaces the remaining account error')
+  assert.equal(await callCount(), mark, 'partial cache-only recovery triggers zero extra RPCs')
+  await fixture(() => {
+    usageFixture.publishAccount('codex', 'codex-a', {
+      supported: true, refreshFailed: false, stale: false,
+      windows: [{ kind: 'session', usedPercent: 22 }, { kind: 'weekly', usedPercent: 5 }],
+    })
+  })
+  await waitState('idle')
+  assert.equal((await badge.getAttribute('title') ?? '').includes('Refresh failed'), false)
+  assert.equal(await callCount(), mark, 'full cache-only recovery clears refreshError with zero extra RPCs')
+  // Status errors must NOT be cleared by cache-only account publications.
+  await fixture(() => { usageFixture.failUsageByAccount = {}; usageFixture.failStatus = 'Status offline' })
+  await clickAndSettle('error')
+  assert.ok((await badge.getAttribute('title') ?? '').includes(failedText('Status offline')))
+  mark = await callCount()
+  await fixture(() => {
+    for (const [provider, account] of [['claude', 'claude-a'], ['codex', 'codex-a'], ['codex', 'codex-b']]) {
+      usageFixture.publishAccount(provider, account, {
+        supported: true, refreshFailed: false, stale: false,
+        windows: [{ kind: 'session', usedPercent: 63 }, { kind: 'weekly', usedPercent: 5 }],
+      })
+    }
+  })
+  await page.waitForFunction(() => /63%/.test(document.querySelector('[data-composer-stats] button')?.textContent ?? ''))
+  assert.equal(await state(), 'error', 'status error survives cache-only account updates')
+  assert.ok((await badge.getAttribute('title') ?? '').includes(failedText('Status offline')))
+  assert.equal(await callCount(), mark, 'no extra RPC on cache-only update during status error')
+  await fixture(() => { usageFixture.failStatus = undefined })
+  await clickAndSettle('idle')
+  if (await panel.count() > 0) {
+    await page.keyboard.press('Escape')
+    await panel.waitFor({ state: 'detached' })
+  }
+  console.log('82%: localized zh fallback and cache-only recovery (partial failure + status error) verified')
 
   // A click during a slow background poll queues exactly one forced round
   // that starts after the plain one; more clicks join it (R2). Playwright's
@@ -235,8 +291,36 @@ try {
   assert.deepEqual(await clickTimed(), plainPayloads, '59 s after the forced start: plain')
   await timed.clock.fastForward('00:01')
   assert.deepEqual(await clickTimed(), forcedPayloads, '60 s after the forced start: forced again')
+
+  // Shared RPC coordination across sibling badges and remount within 60s.
+  const siblingBadge = timed.locator('[data-sibling-badge] button')
+  await timed.getByRole('button', { name: 'Toggle sibling badge', exact: true }).click()
+  await siblingBadge.waitFor()
+  await timed.waitForFunction(() => document.querySelector('[data-sibling-badge] button')?.getAttribute('data-refresh-state') === 'idle')
+  assert.equal(await siblingBadge.innerText(), 'Codex · 2 signed-in accounts')
+  await timed.clock.fastForward('00:10')
+  let beforeShared = (await usageCalls()).length
+  await siblingBadge.click()
+  await usageCallsAtLeast(beforeShared + ACCOUNTS.length)
+  await timed.waitForFunction(() => document.querySelector('[data-sibling-badge] button')?.getAttribute('data-refresh-state') === 'idle')
+  assert.deepEqual((await usageCalls()).slice(beforeShared).sort(byAccount), plainPayloads, 'sibling badge on same RPC shares the 60s forced floor')
+
+  // Remounting the primary badge within 60s preserves the shared RPC throttle and drops stale closures.
+  await timed.getByRole('button', { name: 'Remount primary badge', exact: true }).click()
+  await timedBadge.waitFor()
+  await timedState('idle')
+  await timed.clock.fastForward('00:10')
+  beforeShared = (await usageCalls()).length
+  await timedBadge.click()
+  await usageCallsAtLeast(beforeShared + ACCOUNTS.length)
+  await timedState('idle')
+  assert.deepEqual((await usageCalls()).slice(beforeShared).sort(byAccount), plainPayloads, 'remounted badge on same RPC shares the 60s forced floor')
+
+  // Once 60s have elapsed since the previous forced start, the remounted badge forces again.
+  await timed.clock.fastForward('00:40')
+  assert.deepEqual(await clickTimed(), forcedPayloads, 'remounted badge forces again once 60s elapse')
   await timed.close()
-  console.log('90%: forced interval boundary verified with the page clock')
+  console.log('90%: forced interval boundary, shared sibling RPC, and remount verified with the page clock')
 
   // A multi-account provider's pill shows only the account count (no
   // percentages); a click still forces every account's usage (R1).
@@ -255,10 +339,13 @@ try {
   console.log('95%: multi-account pill shows the account count; click still forces every account')
 
   // Hidden display mode: no pill and no polling (R7).
-  await page.getByRole('combobox', { name: 'Status-bar quota display', exact: true }).selectOption('hidden')
+  const displayControl = page.getByRole('button', { name: /^Status-bar quota display · / })
+  await choosePreference(displayControl, 'hidden')
   await badge.waitFor({ state: 'detached' })
   const hidden = await open('http://subscription-usage.test/')
-  await hidden.getByRole('combobox', { name: 'Status-bar quota display', exact: true }).waitFor()
+  const hiddenControl = hidden.getByRole('button', { name: /^Status-bar quota display · / })
+  await hiddenControl.waitFor()
+  assert.equal(await preferenceValue(hiddenControl), 'hidden')
   await hidden.waitForTimeout(SETTLE_MS)
   assert.equal(await hidden.locator('[data-composer-stats] button').count(), 0)
   assert.deepEqual(await hidden.evaluate(() => usageFixture.calls), [], 'hidden mode polls nothing')

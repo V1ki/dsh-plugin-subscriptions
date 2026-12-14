@@ -35,8 +35,16 @@ import * as primitives from '@deepseek-ai/dsh-client-ui-primitives'
 import { useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useBadgePosition } from './use-badge-position.js'
 import { callSubscriptionsAuth, usageBarColor } from './SubscriptionsSection.js'
-import { messageOf } from './subscriptions-rpc.js'
-import { UsageRefreshGate, usageRefreshFailure } from './usage-refresh.js'
+import {
+  emptyUsageRefreshErrors,
+  reconcileUsageRefreshErrors,
+  recordAccountRefreshResults,
+  recordStatusRefreshError,
+  resolveUsageRefreshFailure,
+  SharedUsageRefresh,
+  type UsageAccountFailure,
+  type UsageRefreshErrorState,
+} from './usage-refresh.js'
 import type { AccountStatus, ProviderStatus, ProviderUsage, SubscriptionProvider, UsageWindow } from './SubscriptionsSection.js'
 import type { ModelDirectoriesLike } from './SpeedSelect.js'
 import { en } from './locales.js'
@@ -379,6 +387,51 @@ function fallbackTranslate(key: SubscriptionsKey, params?: Record<string, unknow
 
 type Translate = (key: SubscriptionsKey, params?: Record<string, unknown>) => string
 
+type BadgeRpc = ConnectionHandle['rpc']
+type StatusPayload = { providers: Record<SubscriptionProvider, ProviderStatus> }
+type BadgeRosterEntry = { provider: SubscriptionProvider; account: AccountStatus }
+type BadgeRoundOutcome =
+  | {
+    kind: 'completed'
+    status: StatusPayload
+    roster: readonly BadgeRosterEntry[]
+    results: readonly PromiseSettledResult<{ usage: ProviderUsage }>[]
+  }
+  | {
+    kind: 'status-error'
+    error: unknown
+  }
+
+// Connection-local refresh coordinator: sibling badges and remounts on one RPC
+// share the 60 s forced-refresh floor and join in-flight rounds without
+// retaining unmounted component closures.
+const sharedBadgeRefreshes = new WeakMap<BadgeRpc, SharedUsageRefresh<BadgeRoundOutcome>>()
+
+function sharedBadgeRefresh(rpc: BadgeRpc): SharedUsageRefresh<BadgeRoundOutcome> {
+  let shared = sharedBadgeRefreshes.get(rpc)
+  if (shared === undefined) {
+    shared = new SharedUsageRefresh<BadgeRoundOutcome>(async (force) => {
+      try {
+        const status = await callSubscriptionsAuth<StatusPayload>(rpc, 'status', {})
+        const roster = enabledBadgeRoster(status.providers)
+        const results = await Promise.allSettled(
+          roster.map(async ({ provider, account }) => ({
+            usage: await callSubscriptionsAuth<ProviderUsage>(rpc, 'usage', {
+              // Quota-only refresh: preserve inference health; Settings keeps its retry-now action.
+              provider, account: account.key, ...force ? { force: true, resetPoolHealth: false } : {},
+            }),
+          })),
+        )
+        return { kind: 'completed', status, roster, results }
+      } catch (error) {
+        return { kind: 'status-error', error }
+      }
+    })
+    sharedBadgeRefreshes.set(rpc, shared)
+  }
+  return shared
+}
+
 /**
  * The composer subscription-usage badge: a pill reading e.g. `Codex · 13% used / 25% used`
  * for the current model's provider, opening a dialog with every provider's
@@ -403,12 +456,10 @@ export function SubscriptionUsageBadge({
   const [open, setOpen] = useState(false)
   const [hover, setHover] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
-  // Message of the last failed network round; cleared by the next successful one.
-  const [refreshError, setRefreshError] = useState<string | undefined>(undefined)
-  // Settles when the running round (network or local cache sync) finishes.
-  const inflightRef = useRef<Promise<void> | undefined>(undefined)
+  // Active failure from the last failed round, reconciled on cache-only updates.
+  const [refreshFailure, setRefreshFailure] = useState<UsageAccountFailure | undefined>(undefined)
+  const errorStateRef = useRef<UsageRefreshErrorState>(emptyUsageRefreshErrors())
   const cacheSyncRequested = useRef(false)
-  const mountedRef = useRef(true)
   const rootRef = useRef<HTMLSpanElement | null>(null)
   const panelRef = useRef<HTMLDivElement | null>(null)
   // Always-rendered, invisible marker in the dock: locates the composer bar
@@ -425,150 +476,149 @@ export function SubscriptionUsageBadge({
   const lastKnownRef = useRef(new Map<string, ProviderUsage>())
   const failedAccountsRef = useRef(new Set<string>())
   const namesRevision = useRef(0)
+  const roundStartRevisionRef = useRef(0)
+  const statusRevisionRef = useRef(0)
   const recentNames = useRef(new Map<SubscriptionProvider, { revision: number; name: string }>())
 
-  const statusRef = useRef<{ providers: Record<SubscriptionProvider, ProviderStatus> }>()
-  // One round. `cacheOnly` re-renders from the client usage cache (no RPC);
-  // otherwise it re-reads status and every account's usage, and `force` (a
-  // click) bypasses the server's fresh shared cache, which the forced fetch
-  // then replaces for every other view. Resolves with a network round's
-  // failure message, or undefined.
-  const refresh = useCallback(async (cacheOnly = false, force = false): Promise<string | undefined> => {
-    if (rpc === undefined) return undefined
-    if (inflightRef.current && cacheOnly) {
-      cacheSyncRequested.current = true
-      return undefined
+  const statusRef = useRef<StatusPayload>()
+
+  // A new connection may use the same account keys for a different user.
+  // Don't carry the previous connection's snapshots across a failed first poll.
+  useEffect(() => {
+    statusRef.current = undefined
+    lastKnownRef.current.clear()
+    failedAccountsRef.current.clear()
+    recentNames.current.clear()
+    cacheSyncRequested.current = false
+    errorStateRef.current = emptyUsageRefreshErrors()
+    setRefreshFailure(undefined)
+    setDisplays([])
+    setOpen(false)
+  }, [rpc])
+
+  const buildDisplays = useCallback((
+    statusResp: StatusPayload,
+    roster: readonly BadgeRosterEntry[],
+    revision: number,
+  ): ProviderUsageDisplay[] => {
+    const lastKnown = lastKnownRef.current
+    const failedAccounts = failedAccountsRef.current
+    const byProvider = new Map<SubscriptionProvider, ProviderUsageDisplay>()
+    for (const { provider, account } of roster) {
+      const key = `${provider}:${account.key}`
+      const usage = lastKnown.get(key)
+      const windows = usage?.windows ?? []
+      const plan = usage?.plan ?? account.plan
+      const row: AccountUsageDisplay = {
+        key: account.key,
+        loadFailed: failedAccounts.has(key),
+        ...usage === undefined ? {} : { usage },
+        isDefault: account.isDefault,
+        ...account.account === undefined ? {} : { account: account.account },
+        ...plan === undefined ? {} : { plan },
+        // Filter only the display row, not lastKnown: restoring visibility
+        // must also work when the next usage request fails and uses the cache.
+        windows,
+      }
+      const display = byProvider.get(provider)
+      if (display === undefined) byProvider.set(provider, { provider, name: statusResp.providers[provider]?.displayName || PROVIDER_NAMES[provider], accounts: [row] })
+      else display.accounts.push(row)
     }
-    // Network rounds are serialized by the gate, so anything still in flight
-    // here is a local cache sync: wait for it instead of dropping a click.
-    while (inflightRef.current) await inflightRef.current
-    let settle!: () => void
-    inflightRef.current = new Promise<void>((resolve) => { settle = resolve })
-    const revision = namesRevision.current
-    try {
-      const statusResp = cacheOnly ? statusRef.current : await callSubscriptionsAuth<{
-        providers: Record<SubscriptionProvider, ProviderStatus>
-      }>(rpc, 'status', {})
-      if (!statusResp) return undefined
-      statusRef.current = statusResp
-      if (!mountedRef.current) return undefined
+    // A save during a slow quota poll wins over that poll's old status snapshot.
+    return [...byProvider.values()].map(row => {
+      const saved = recentNames.current.get(row.provider)
+      return saved && saved.revision > revision ? { ...row, name: saved.name } : row
+    })
+  }, [])
 
-      // Every logged-in account of every enabled provider, in a stable order (the
-      // `status` provider order, default account first) so rows don't jump
-      // around as polls settle at different times.
-      const roster = enabledBadgeRoster(statusResp.providers)
-      const keyOf = (provider: SubscriptionProvider, account: AccountStatus): string => `${provider}:${account.key}`
+  // Re-render from the client usage cache (no RPC) and reconcile per-account
+  // errors when another view (e.g. Settings) publishes recovered usage.
+  const syncFromCache = useCallback((): void => {
+    if (rpc === undefined) return
+    if (sharedBadgeRefresh(rpc).isBusy()) {
+      cacheSyncRequested.current = true
+      return
+    }
+    const statusResp = statusRef.current
+    if (!statusResp) return
+    const roster = enabledBadgeRoster(statusResp.providers)
+    const lastKnown = lastKnownRef.current
+    const failedAccounts = failedAccountsRef.current
+    const live = new Set(roster.map(({ provider, account }) => `${provider}:${account.key}`))
+    // Only a successful status round changes the roster and prunes accounts.
+    for (const { provider, account } of roster) {
+      const key = `${provider}:${account.key}`
+      const cached = readUsageCache(rpc, key)
+      if (cached === undefined) continue
+      lastKnown.set(key, cached)
+      if (cached.refreshFailed !== true) failedAccounts.delete(key)
+    }
+    errorStateRef.current = reconcileUsageRefreshErrors(
+      errorStateRef.current,
+      live,
+      key => readUsageCache(rpc, key),
+    )
+    setRefreshFailure(resolveUsageRefreshFailure(errorStateRef.current))
+    setDisplays(buildDisplays(statusResp, roster, statusRevisionRef.current))
+  }, [rpc, buildDisplays])
 
-      const lastKnown = lastKnownRef.current
-      const failedAccounts = failedAccountsRef.current
-      // Drop last-known state for anything no longer logged in — that is a
-      // real signal, unlike a fetch failure.
-      const live = new Set(roster.map(({ provider, account }) => keyOf(provider, account)))
-      for (const key of failedAccounts) if (!live.has(key)) failedAccounts.delete(key)
-      for (const key of lastKnown.keys()) {
-        if (!live.has(key)) lastKnown.delete(key)
+  const applyRoundOutcome = useCallback((outcome: BadgeRoundOutcome): void => {
+    if (rpc === undefined) return
+    if (outcome.kind === 'status-error') {
+      for (const [key, previous] of lastKnownRef.current) {
+        failUsage(rpc, key)
+        lastKnownRef.current.set(key, { ...previous, stale: true, refreshFailed: true })
       }
-
-      if (roster.length === 0) {
-        setDisplays([])
-        return undefined
-      }
-
-      const results = await Promise.allSettled(
-        roster.map(async ({ provider, account }) => {
-          const usage = cacheOnly ? readUsageCache(rpc, keyOf(provider, account))
-            : await callSubscriptionsAuth<ProviderUsage>(rpc, 'usage', {
-              // Quota-only refresh: preserve inference health; Settings keeps its retry-now action.
-              provider, account: account.key, ...force ? { force: true, resetPoolHealth: false } : {},
-            })
-          if (!usage) throw new Error('No cached quota')
-          return { provider, account, usage }
-        }),
-      )
-      if (!mountedRef.current) return undefined
-
-      for (const [index, result] of results.entries()) {
-        const { provider, account } = roster[index]!
-        const key = keyOf(provider, account)
-        if (result.status === 'fulfilled') {
-          lastKnown.set(key, result.value.usage)
-          failedAccounts.delete(key)
-        } else {
-          if (!cacheOnly) failedAccounts.add(key)
-          const previous = lastKnown.get(key)
-          if (previous) lastKnown.set(key, { ...previous, stale: true, refreshFailed: true })
-        }
-      }
-
-      const byProvider = new Map<SubscriptionProvider, ProviderUsageDisplay>()
-      for (const { provider, account } of roster) {
-        const key = keyOf(provider, account)
-        const usage = lastKnown.get(key)
-        const windows = usage?.windows ?? []
-        const plan = usage?.plan ?? account.plan
-        const row: AccountUsageDisplay = {
-          key: account.key,
-          loadFailed: failedAccounts.has(key),
-          ...usage === undefined ? {} : { usage },
-          isDefault: account.isDefault,
-          ...account.account === undefined ? {} : { account: account.account },
-          ...plan === undefined ? {} : { plan },
-          // Filter only the display row, not lastKnown: restoring visibility
-          // must also work when the next usage request fails and uses the cache.
-          windows: windows,
-        }
-        const display = byProvider.get(provider)
-        if (display === undefined) byProvider.set(provider, { provider, name: statusResp.providers[provider]?.displayName || PROVIDER_NAMES[provider], accounts: [row] })
-        else display.accounts.push(row)
-      }
-      // A save during a slow quota poll wins over that poll's old status snapshot.
-      setDisplays([...byProvider.values()].map(row => {
-        const saved = recentNames.current.get(row.provider)
-        return saved && saved.revision > revision ? { ...row, name: saved.name } : row
-      }))
-      return cacheOnly ? undefined : usageRefreshFailure(results)
-    } catch (error) {
-      for (const key of lastKnownRef.current.keys()) failUsage(rpc, key)
+      errorStateRef.current = recordStatusRefreshError(outcome.error)
+      setRefreshFailure(resolveUsageRefreshFailure(errorStateRef.current))
       // A failed status read retains values but must not present them as fresh.
-      if (mountedRef.current) setDisplays(previous => previous.map(display => ({ ...display,
+      setDisplays(previous => previous.map(display => ({ ...display,
         accounts: display.accounts.map(account => ({ ...account,
           ...(account.usage ? { usage: { ...account.usage, stale: true, refreshFailed: true } } : {}),
         })),
       })))
-      return messageOf(error)
-    } finally {
-      inflightRef.current = undefined
-      settle()
-      if (cacheSyncRequested.current && mountedRef.current) {
-        cacheSyncRequested.current = false
-        queueMicrotask(() => { void refresh(true) })
+      return
+    }
+
+    const { status: statusResp, roster, results } = outcome
+    statusRef.current = statusResp
+    statusRevisionRef.current = roundStartRevisionRef.current
+
+    const lastKnown = lastKnownRef.current
+    const failedAccounts = failedAccountsRef.current
+    const keys = roster.map(({ provider, account }) => `${provider}:${account.key}`)
+    // Drop last-known state for anything no longer logged in — that is a
+    // real signal, unlike a fetch failure.
+    const live = new Set(keys)
+    for (const key of failedAccounts) if (!live.has(key)) failedAccounts.delete(key)
+    for (const key of lastKnown.keys()) {
+      if (!live.has(key)) lastKnown.delete(key)
+    }
+
+    for (const [index, result] of results.entries()) {
+      const key = keys[index]!
+      if (result.status === 'fulfilled') {
+        lastKnown.set(key, result.value.usage)
+        failedAccounts.delete(key)
+      } else {
+        failedAccounts.add(key)
+        const previous = lastKnown.get(key)
+        if (previous) lastKnown.set(key, { ...previous, stale: true, refreshFailed: true })
       }
     }
-  }, [rpc])
+
+    errorStateRef.current = recordAccountRefreshResults(keys, results)
+    setRefreshFailure(resolveUsageRefreshFailure(errorStateRef.current))
+    setDisplays(buildDisplays(statusResp, roster, statusRevisionRef.current))
+  }, [rpc, buildDisplays])
 
   useEffect(() => {
     if (!rpc || displayMode === 'hidden') return
-    const sync = () => { void refresh(true) }
+    const sync = () => { syncFromCache() }
     const unsubscribe = subscribeUsage(rpc, sync)
     window.addEventListener('focus', sync)
     return () => { unsubscribe(); window.removeEventListener('focus', sync) }
-  }, [rpc, displayMode, refresh])
-
-  // Network rounds (polls and clicks) go through one gate that outlives
-  // re-renders; it reads the latest `refresh` through a ref.
-  const refreshRef = useRef(refresh)
-  refreshRef.current = refresh
-  const gateRef = useRef<UsageRefreshGate | undefined>(undefined)
-  gateRef.current ??= new UsageRefreshGate(async (force) => {
-    setRefreshing(true)
-    try {
-      const failure = await refreshRef.current(false, force)
-      if (mountedRef.current) setRefreshError(failure)
-    } finally {
-      if (mountedRef.current) setRefreshing(false)
-    }
-  })
-  const gate = gateRef.current
+  }, [rpc, displayMode, syncFromCache])
 
   useEffect(() => {
     const update = (event: Event) => {
@@ -581,19 +631,45 @@ export function SubscriptionUsageBadge({
     return () => { window.removeEventListener(DISPLAY_NAME_CHANGED, update) }
   }, [])
 
-  useEffect(() => {
-    mountedRef.current = true
-    return () => { mountedRef.current = false }
-  }, [])
-
   // Hidden renders nothing, so it polls nothing; showing it again refreshes at once.
-  // `refresh` is a dependency so a new `rpc` re-polls at once, as before.
+  // Subscribing before requesting guarantees sibling mounts join one round and
+  // receive its outcome without retaining unmounted component closures.
   useEffect(() => {
-    if (displayMode === 'hidden') return
-    void gate.request(false)
-    const timer = setInterval(() => { void gate.request(false) }, USAGE_POLL_INTERVAL_MS)
-    return () => { clearInterval(timer) }
-  }, [gate, refresh, displayMode])
+    if (!rpc || displayMode === 'hidden') return
+    let active = true
+    const shared = sharedBadgeRefresh(rpc)
+    const unsubscribe = shared.subscribe({
+      onStart: () => {
+        if (!active) return
+        roundStartRevisionRef.current = namesRevision.current
+        setRefreshing(true)
+      },
+      onOutcome: (outcome) => {
+        if (!active) return
+        applyRoundOutcome(outcome)
+      },
+      onSettled: () => {
+        if (!active) return
+        setRefreshing(false)
+        if (cacheSyncRequested.current) {
+          cacheSyncRequested.current = false
+          syncFromCache()
+        }
+      },
+    })
+    if (shared.isBusy()) {
+      roundStartRevisionRef.current = namesRevision.current
+      setRefreshing(true)
+    }
+    void shared.request(false)
+    const timer = setInterval(() => { void shared.request(false) }, USAGE_POLL_INTERVAL_MS)
+    return () => {
+      active = false
+      clearInterval(timer)
+      unsubscribe()
+      setRefreshing(false)
+    }
+  }, [rpc, displayMode, applyRoundOutcome, syncFromCache])
 
   useEffect(() => {
     if (!pollModel) return
@@ -678,17 +754,19 @@ export function SubscriptionUsageBadge({
   const expanded = expandedDisplays(displays, badgeSelection?.provider)
   const title = translate('usageBadgeTitle')
   const compactTitle = compact ? `${title}: ${collapsed[0]!.name} · ${translate('quotaDefaultAccount')} · ${compactSummary}` : undefined
-  const refreshState: UsageRefreshState = refreshing ? 'refreshing' : refreshError === undefined ? 'idle' : 'error'
+  const refreshState: UsageRefreshState = refreshing ? 'refreshing' : refreshFailure === undefined ? 'idle' : 'error'
+  const refreshErrorText = refreshFailure === undefined ? undefined
+    : refreshFailure.kind === 'message' ? refreshFailure.message : translate('usageBadgeLatestQuotaUnavailable')
   const refreshNote = refreshState === 'refreshing'
     ? translate('usageBadgeRefreshing')
-    : refreshState === 'error' ? translate('usageBadgeRefreshFailed', { message: refreshError }) : undefined
+    : refreshState === 'error' ? translate('usageBadgeRefreshFailed', { message: refreshErrorText }) : undefined
   const PillIcon = refreshState === 'refreshing' ? RefreshingIcon : refreshState === 'error' ? RefreshFailedIcon : UsageBadgeIcon
 
-  // Every click (opening or closing) asks for fresh quota; the gate joins a
-  // round in flight and limits how often a click may bypass the server cache.
+  // Every click (opening or closing) asks for fresh quota; the shared RPC gate
+  // joins a round in flight and limits how often clicks bypass the server cache.
   const toggle = (): void => {
     setOpen(!open)
-    void gate.request(true)
+    if (rpc !== undefined) void sharedBadgeRefresh(rpc).request(true)
   }
 
   const pill = (

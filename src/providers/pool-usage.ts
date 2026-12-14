@@ -65,6 +65,16 @@ export interface QuotaLookupOptions {
   minFetchedAt?: number
 }
 
+/** Options controlling cache-bypass pacing for {@link PoolUsageTracker.snapshotFor}. */
+export interface UsageSnapshotOptions {
+  /**
+   * Minimum interval in ms between forced cache bypasses for one account
+   * (used by status-bar badge clicks with `resetPoolHealth: false`).
+   * Omitted by Settings' manual Refresh, which always bypasses a fresh snapshot.
+   */
+  minForceIntervalMs?: number
+}
+
 /** A successful snapshot, cached until `ttlMs` (or the entry's own `cooldownMs`) elapses. */
 interface SnapshotEntry {
   snapshot: ProviderUsage
@@ -112,6 +122,8 @@ export class PoolUsageTracker {
   private readonly entries = new Map<string, CacheEntry>()
   private readonly inflight = new Map<string, Promise<ProviderUsage>>()
   private readonly expiredFetches = new WeakSet<Promise<ProviderUsage>>()
+  /** Start timestamp of the last rate-limited forced refresh per `provider/account`. */
+  private readonly lastLimitedForceAt = new Map<string, number>()
 
   constructor(
     private readonly fetcherFor: (provider: ProviderId, account: string) => (() => Promise<ProviderUsage>) | undefined,
@@ -186,16 +198,28 @@ export class PoolUsageTracker {
    *   manual Refresh button). A live failure cooldown is never bypassed —
    *   retrying through it is exactly what turns a 429 into a permanent
    *   lockout, so even a forced call still answers from the negative cache.
+   * @param options - optionally limit repeated cache bypasses for a badge.
    * @returns `{ supported: false }` when the provider has no usage fetcher.
    */
-  async snapshotFor(provider: ProviderId, account: string, force = false): Promise<ProviderUsage> {
+  async snapshotFor(
+    provider: ProviderId,
+    account: string,
+    force = false,
+    options?: UsageSnapshotOptions,
+  ): Promise<ProviderUsage> {
     const fetcher = this.fetcherFor(provider, account)
     if (fetcher === undefined) return { supported: false }
     const key = `${provider}/${account}`
+    const now = Date.now()
     const entry = this.entries.get(key)
-    if (entry !== undefined && Date.now() - entry.at < (entry.cooldownMs ?? this.ttlMs)) {
+    const interval = force ? options?.minForceIntervalMs : undefined
+    const last = this.lastLimitedForceAt.get(key)
+    const limited = interval !== undefined && last !== undefined && now - last < interval
+    if (entry !== undefined && now - entry.at < (entry.cooldownMs ?? this.ttlMs)) {
       if (entry.snapshot !== undefined) {
-        if (!force) return entry.snapshot
+        // A second tab joins the first tab's pending refresh, even when it
+        // cannot initiate a new one. Expired snapshots always fall through.
+        if (!force || (limited && !this.inflight.has(key))) return entry.snapshot
       } else if (entry.lastSnapshot !== undefined) {
         // A stale-but-real snapshot beats surfacing the cooldown error to
         // every display surface — this is what was previously showing, so
@@ -206,6 +230,7 @@ export class PoolUsageTracker {
         throw entry.error
       }
     }
+    if (interval !== undefined && !limited) this.lastLimitedForceAt.set(key, now)
     try {
       return await this.refresh(key, fetcher)
     } catch (error: unknown) {
@@ -219,8 +244,13 @@ export class PoolUsageTracker {
   }
 
   /** Decorate a copy for UI consumers; raw snapshots and routing stay unchanged. */
-  async displaySnapshotFor(provider: ProviderId, account: string, force = false): Promise<ProviderUsage> {
-    const snapshot = await this.snapshotFor(provider, account, force)
+  async displaySnapshotFor(
+    provider: ProviderId,
+    account: string,
+    force = false,
+    options?: UsageSnapshotOptions,
+  ): Promise<ProviderUsage> {
+    const snapshot = await this.snapshotFor(provider, account, force, options)
     const entry = this.entries.get(`${provider}/${account}`)
     if (!entry) return snapshot
     const fetchedAt = entry.snapshot !== undefined ? (entry.fetchedAt ?? entry.at) : entry.lastSnapshotAt
@@ -248,11 +278,16 @@ export class PoolUsageTracker {
   /** Drop cached snapshots: one account, or a whole provider when `account` is omitted. */
   invalidate(provider: ProviderId, account?: string): void {
     if (account !== undefined) {
-      this.entries.delete(`${provider}/${account}`)
+      const key = `${provider}/${account}`
+      this.entries.delete(key)
+      this.lastLimitedForceAt.delete(key)
       return
     }
     for (const key of [...this.entries.keys()]) {
       if (key.startsWith(`${provider}/`)) this.entries.delete(key)
+    }
+    for (const key of [...this.lastLimitedForceAt.keys()]) {
+      if (key.startsWith(`${provider}/`)) this.lastLimitedForceAt.delete(key)
     }
   }
 
@@ -283,7 +318,11 @@ export class PoolUsageTracker {
           return snapshot
         },
         (error: unknown) => {
-          if (!isMissingOrInvalidCredential(error)) {
+          if (isMissingOrInvalidCredential(error)) {
+            // A missing login never reaches the provider and must not consume
+            // the next badge refresh after the credentials become available.
+            this.lastLimitedForceAt.delete(key)
+          } else {
             this.entries.set(key, {
               error,
               at: Date.now(),
