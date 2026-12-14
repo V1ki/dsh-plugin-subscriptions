@@ -21,12 +21,13 @@ let releaseStatus!: () => void
 const firstStatus = new Promise<void>(resolve => { releaseStatus = resolve })
 state.releaseStatus = releaseStatus
 let statusCalls = 0
+state.usageCalls = 0
 state.poolCooldown = true
 const rpc = { call: async (_channel: string, method: string, payload: any) => {
   const endpoint = method.split('.').at(-1)
   if (endpoint === 'status') {
-    if (state.reopenPending) await state.reopenPending
-    if (state.rejectReads) throw new Error('Status unavailable')
+    if (state.statusPending) await state.statusPending
+    if (state.rejectStatus) throw new Error('Status unavailable')
     if (++statusCalls === 1) await firstStatus
     const value = { providers: structuredClone(state.providers), poolCooldown: state.poolCooldown }
     if (state.delayStatus) await new Promise<void>(resolve => { state.resumeStatus = resolve })
@@ -61,9 +62,11 @@ const rpc = { call: async (_channel: string, method: string, payload: any) => {
     state.providers[payload.provider].accounts = []
     return { ok: true, value: {} }
   }
-  if (endpoint === 'proxyGet' && state.reopenPending) await state.reopenPending
-  if (endpoint === 'proxyGet' && state.rejectReads) throw new Error('Proxy unavailable')
-  if (endpoint === 'proxyGet') return { ok: true, value: { enabled: false, url: '', bypass: [], passwordSet: false } }
+  if (endpoint === 'proxyGet') {
+    if (state.proxyPending) await state.proxyPending
+    if (state.rejectProxy) throw new Error('Proxy unavailable')
+    return { ok: true, value: { enabled: false, url: '', bypass: [], passwordSet: false } }
+  }
   if (endpoint === 'prepareReset') {
     state.preparedReset = payload
     return { ok: true, value: { ticket: 'test-ticket', expiresAt: Date.now() + 60_000,
@@ -74,6 +77,7 @@ const rpc = { call: async (_channel: string, method: string, payload: any) => {
     return { ok: true, value: { ok: true, outcome: state.resetOutcome ?? 'reset' } }
   }
   if (endpoint === 'usage') {
+    state.usageCalls += 1
     if (payload.provider === 'google-ai-ultra') state.googleUsageCalls = (state.googleUsageCalls ?? 0) + 1
     if (payload.provider === 'codex') {
       const now = Date.now()

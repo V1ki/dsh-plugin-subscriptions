@@ -694,7 +694,8 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
     if (previous.element.isConnected) previous.element.focus()
     else tabRefs.current[previous.provider]?.focus()
   }, [statuses])
-  const previousStatuses = statuses === pendingStatuses ? preview.providers : undefined
+  const statusPending = statuses === pendingStatuses
+  const previousStatuses = statusPending ? preview.providers : undefined
   const showingPreview = previousStatuses !== undefined
   const displayedStatuses = previousStatuses ?? statuses
   const sortedProviders = sortedSubscriptionProviders(displayedStatuses)
@@ -1156,7 +1157,7 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
         return (
           <div key={id} role="tabpanel" data-subscription-provider={id} id={`${tabIdPrefix}-panel-${id}`}
             aria-labelledby={`${tabIdPrefix}-tab-${id}`} hidden={activeProvider !== id} tabIndex={0}>
-          <fieldset disabled={showingPreview} aria-busy={showingPreview} className="dsh-subscription-settings-card" style={{ ...styles.card, minWidth: 0, margin: 0 }}>
+          <fieldset disabled={statusPending} aria-busy={statusPending && errors[id] === undefined} className="dsh-subscription-settings-card" style={{ ...styles.card, minWidth: 0, margin: 0 }}>
             <div className="dsh-subscription-provider-header">
               <div className="dsh-subscription-provider-identity">
                 <div style={{ ...styles.cardHeader, flexWrap: 'wrap' }}>
