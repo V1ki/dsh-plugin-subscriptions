@@ -23,6 +23,25 @@ test('manual reset blocks low/missing usage and selects earliest expiry', async 
   await assert.rejects(service.prepare('a', signal), /80%/)
 })
 
+test('exhausted 5-hour window redeems a credit expiring within 3 days', async () => {
+  const day = 24 * 60 * 60_000
+  let creditExpiry = Date.now() + 4 * day
+  const snapshot = (): ProviderUsage => ({ supported: true, windows: [
+    { kind: 'session', usedPercent: 100, resetsAt: Date.now() + 60 * 60_000 },
+    { kind: 'weekly', usedPercent: 40, resetsAt: Date.now() + 5 * day },
+  ], resetCredits: [{ id: 'soon', expiresAt: creditExpiry }] })
+  const calls: string[] = []
+  const service = new ResetRedemption(async () => snapshot(), async (_, id) => { calls.push(id) }, () => {})
+  await assert.rejects(service.prepare('a', signal), /5-hour/)
+  creditExpiry = Date.now() + 90 * 60_000
+  const confirmation = await service.prepare('a', signal)
+  assert.equal(confirmation.basis, 'sessionExhausted')
+  assert.equal(confirmation.sessionUsedPercent, 100)
+  assert.equal(confirmation.weeklyUsedPercent, 40)
+  await service.redeem('a', confirmation.ticket, signal)
+  assert.deepEqual(calls, ['soon'])
+})
+
 test('manual reset rechecks usage, binds account and parks uncertain submissions', async () => {
   let snapshot = usage()
   let calls = 0

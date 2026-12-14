@@ -678,7 +678,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
   const [usages, setUsages] = useState<Record<string, ProviderUsage>>({})
   const [usageErrors, setUsageErrors] = useState<Record<string, string>>({})
   const [usageLoading, setUsageLoading] = useState<Record<string, boolean>>({})
-  const [resetConfirmation, setResetConfirmation] = useState<{ account: string; ticket: string; expiresAt: number; creditExpiresAt?: number; weeklyUsedPercent: number }>()
+  const [resetConfirmation, setResetConfirmation] = useState<{ account: string; ticket: string; expiresAt: number; creditExpiresAt?: number; weeklyUsedPercent?: number; sessionUsedPercent?: number }>()
   const [resetBusy, setResetBusy] = useState(false)
   const [resetAcknowledged, setResetAcknowledged] = useState(false)
   const [resetMessage, setResetMessage] = useState('')
@@ -1419,9 +1419,12 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
         {resetConfirmation && <>
           <h3 id="subscriptions-reset-title" style={{ ...styles.modalTitle, margin: 0 }}>{t('resetUseConfirmTitle')}</h3>
           <p style={{ ...styles.statusLine, overflowWrap: 'anywhere' }}>{statuses.codex?.accounts.find(a => a.key === resetConfirmation.account)?.account ?? resetConfirmation.account}</p>
-          <div style={{ ...styles.usageMeta, gap: 12 }}>
+          {resetConfirmation.weeklyUsedPercent !== undefined && <div style={{ ...styles.usageMeta, gap: 12 }}>
             <span>{t('usageWeekly')}</span><strong>{Math.round(resetConfirmation.weeklyUsedPercent)}%</strong>
-          </div>
+          </div>}
+          {resetConfirmation.sessionUsedPercent !== undefined && <div style={{ ...styles.usageMeta, gap: 12 }}>
+            <span>{t('usageSession')}</span><strong>{Math.round(resetConfirmation.sessionUsedPercent)}%</strong>
+          </div>}
           <div style={styles.usageMeta}>
             <span>{resetConfirmation.creditExpiresAt === undefined ? t('resetCreditExpiryUnknown') : t('resetCreditExpires', { date: new Date(resetConfirmation.creditExpiresAt).toLocaleString() })}</span>
           </div>
