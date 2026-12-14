@@ -16,6 +16,8 @@ import {
   AUTH_COOLDOWN_MS,
   classifyPoolFailure,
   DEFAULT_QUOTA_COOLDOWN_MS,
+  isQuotaCooldownReason,
+  MAX_QUOTA_COOLDOWN_MS,
   memberKey,
   PoolHealthRegistry,
   TRANSIENT_COOLDOWN_MS,
@@ -55,6 +57,21 @@ test('classifyPoolFailure: the provider retry-after wins over the default cooldo
   })
 })
 
+test('classifyPoolFailure: a disclosed window reset is capped instead of parking for days', () => {
+  // The reported case: a weekly-window 429 carried a ~41 h reset, which used to
+  // park the whole account for that exact span on the strength of ONE response.
+  const error = new LlmError('usage limit reached', 'RATE_LIMIT', { providerRetryAfterMs: 41 * 3_600_000 })
+  const action = classifyPoolFailure(error, 'codex')
+  assert.equal(action.action, 'switch')
+  assert.ok('cooldownMs' in action)
+  assert.equal(action.cooldownMs, MAX_QUOTA_COOLDOWN_MS)
+  assert.ok(MAX_QUOTA_COOLDOWN_MS < 41 * 3_600_000)
+  // Under the cap the provider's own shorter hint is still honoured exactly.
+  const short = classifyPoolFailure(new LlmError('slow', 'RATE_LIMIT', { providerRetryAfterMs: 90_000 }), 'codex')
+  assert.ok('cooldownMs' in short)
+  assert.equal(short.cooldownMs, 90_000)
+})
+
 test('classifyPoolFailure: Google monthly allowance cools the account only with a reset hint', () => {
   const failure = { message: 'monthly allowance', code: GOOGLE_ALLOWANCE_LIMIT_CODE }
   const error = llmErrorFromFailure({ ...failure, providerRetryAfterMs: 330_000 })
@@ -62,6 +79,11 @@ test('classifyPoolFailure: Google monthly allowance cools the account only with 
     action: 'switch', cooldownMs: 330_000, reason: GOOGLE_ALLOWANCE_LIMIT_CODE, scope: 'account',
   })
   assert.deepEqual(classifyPoolFailure(llmErrorFromFailure(failure), 'google-ai-ultra'), { action: 'switch' })
+  const resetMs = 7 * 86_400_000
+  assert.deepEqual(classifyPoolFailure(llmErrorFromFailure({ ...failure, providerRetryAfterMs: resetMs }), 'google-ai-ultra'), {
+    action: 'switch', cooldownMs: resetMs, reason: GOOGLE_ALLOWANCE_LIMIT_CODE, scope: 'account',
+  })
+  assert.equal(isQuotaCooldownReason(GOOGLE_ALLOWANCE_LIMIT_CODE), false)
 })
 
 test('classifyPoolFailure: auth failures park the account until re-login', () => {
@@ -188,4 +210,39 @@ test('PoolHealthRegistry: clear drops one account, or the whole provider when no
   registry.clear('codex')
   assert.equal(registry.isMemberAvailable('codex', 'a2', 'a', 0), true)
   assert.equal(registry.isMemberAvailable('claude', 'a1', 'c', 0), false)
+})
+
+test('isQuotaCooldownReason: only window-shaped failures may be re-checked against usage', () => {
+  assert.equal(isQuotaCooldownReason('RATE_LIMIT'), true)
+  assert.equal(isQuotaCooldownReason('QUOTA'), true)
+  for (const reason of ['AUTH', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL', 'ACCOUNT_SUSPENDED', 'SERVER', 'TIMEOUT']) {
+    assert.equal(isQuotaCooldownReason(reason), false, `${reason} is a verdict about the account, not a window`)
+  }
+})
+
+test('PoolHealthRegistry: blockingRecords reports the live records that hold a member out', () => {
+  const registry = new PoolHealthRegistry()
+  assert.deepEqual(registry.blockingRecords('codex', 'a1', 'm', 0), [])
+  registry.markUnavailable(accountKey('codex', 'a1'), 45 * 3_600_000, 'RATE_LIMIT', 0)
+  assert.deepEqual(registry.blockingRecords('codex', 'a1', 'm', 1000), [
+    { key: accountKey('codex', 'a1'), unavailableUntil: 45 * 3_600_000, reason: 'RATE_LIMIT' },
+  ])
+  // An expired record is dropped rather than reported.
+  assert.deepEqual(registry.blockingRecords('codex', 'a1', 'm', 45 * 3_600_000), [])
+  // Another account's records are never reported for this member.
+  registry.markUnavailable(accountKey('codex', 'a2'), 60_000, 'AUTH', 0)
+  assert.deepEqual(registry.blockingRecords('codex', 'a1', 'm', 0), [])
+})
+
+test('PoolHealthRegistry: clearQuotaCooldowns drops quota parks and keeps account verdicts', () => {
+  const registry = new PoolHealthRegistry()
+  registry.markUnavailable(accountKey('codex', 'a1'), 45 * 3_600_000, 'RATE_LIMIT', 0)
+  registry.markUnavailable(memberKey('codex', 'a1', 'm'), 30 * 3_600_000, 'QUOTA', 0)
+  registry.markUnavailable(memberKey('codex', 'a1', 'n'), 60_000, 'SERVER', 0)
+  registry.markUnavailable(accountKey('codex', 'a2'), 45 * 3_600_000, 'RATE_LIMIT', 0)
+  assert.equal(registry.clearQuotaCooldowns('codex', 'a1'), 2, 'both quota records are released')
+  assert.equal(registry.isMemberAvailable('codex', 'a1', 'm', 1000), true)
+  assert.equal(registry.isMemberAvailable('codex', 'a1', 'n', 1000), false, 'the server park survives')
+  assert.equal(registry.isMemberAvailable('codex', 'a2', 'm', 1000), false, 'the other account is untouched')
+  assert.equal(registry.clearQuotaCooldowns('codex', 'a1'), 0, 'idempotent once nothing quota-shaped remains')
 })

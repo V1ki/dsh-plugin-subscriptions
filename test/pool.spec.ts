@@ -455,6 +455,85 @@ test('priority: a sticky session keeps its account after the leader recovers', a
   assert.deepEqual(codex.accounts, ['a2', 'a2'])
 })
 
+test('select: a quota park the usage snapshot contradicts is released, not waited out', async () => {
+  // The reported outage: one 429 carried the weekly window's rollover, so the
+  // account was parked for 40+ hours while its usage endpoint still reported
+  // quota. The snapshot is authoritative — the park must not outlive it.
+  const codex = new FakeAdapter((_options, account) => serveOk(account))
+  const { pool, health, warnings } = makePool({ codex }, {
+    usage: usageFetchers({
+      'codex/a1': windowUsage(30, 4 * 24 * 60 * 60_000),
+      'codex/a2': windowUsage(80, 4 * 24 * 60 * 60_000),
+    }),
+  })
+  health.markUnavailable(accountKey('codex', 'a1'), 45 * 3_600_000, 'RATE_LIMIT')
+  await collect(pool.stream(OPTIONS))
+  assert.equal(health.isMemberAvailable('codex', 'a1', 'm'), true, 'the contradicted record was dropped')
+  assert.ok(warnings.some(w => w.includes('released') && w.includes('a1')), 'the release is reported')
+})
+
+test('select: once released, a contradicted account rejoins failover', async () => {
+  // Same park, but the healthy account cannot serve: the released one must
+  // pick the request up instead of the pool failing outright.
+  const codex = new FakeAdapter(async function* (_options, account) {
+    if (account === 'a2') {
+      yield { type: 'finish', reason: { kind: 'error', failure: { code: 'TRANSPORT', message: 'link down' } } }
+      return
+    }
+    yield* serveOk(account)
+  })
+  const { pool, health } = makePool({ codex }, {
+    usage: usageFetchers({
+      'codex/a1': windowUsage(30, 4 * 24 * 60 * 60_000),
+      'codex/a2': windowUsage(10, 4 * 24 * 60 * 60_000),
+    }),
+  })
+  health.markUnavailable(accountKey('codex', 'a1'), 45 * 3_600_000, 'RATE_LIMIT')
+  const chunks = await collect(pool.stream(OPTIONS))
+  assert.deepEqual(codex.accounts, ['a2', 'a1'])
+  assert.equal((chunks[0] as { text: string }).text, 'a1')
+})
+
+test('select: a quota park the snapshot corroborates is kept', async () => {
+  const codex = new FakeAdapter((_options, account) => serveOk(account))
+  const { pool, health } = makePool({ codex }, {
+    usage: usageFetchers({
+      'codex/a1': windowUsage(100, 3 * 24 * 60 * 60_000),
+      'codex/a2': windowUsage(10, 3 * 24 * 60 * 60_000),
+    }),
+  })
+  health.markUnavailable(accountKey('codex', 'a1'), 45 * 3_600_000, 'RATE_LIMIT')
+  const chunks = await collect(pool.stream(OPTIONS))
+  assert.equal((chunks[0] as { text: string }).text, 'a2')
+  assert.deepEqual(codex.accounts, ['a2'], 'an exhausted window still keeps the account out')
+})
+
+test('select: an auth park is never released by a healthy usage snapshot', async () => {
+  // A rejected credential is a verdict about the account; the usage endpoint
+  // answering proves nothing about the login the inference call needs.
+  const codex = new FakeAdapter((_options, account) => serveOk(account))
+  const { pool, health } = makePool({ codex }, {
+    usage: usageFetchers({ 'codex/a1': windowUsage(0, 5 * 60 * 60_000) }),
+  })
+  health.markUnavailable(accountKey('codex', 'a1'), 12 * 3_600_000, 'AUTH')
+  await collect(pool.stream(OPTIONS))
+  assert.deepEqual(codex.accounts, ['a2'])
+  assert.equal(health.isMemberAvailable('codex', 'a1', 'm'), false, 'the auth record survives')
+})
+
+test('select: a member parked by a non-quota record alongside a quota one stays parked', async () => {
+  // Only a park that is quota-derived all the way down may be re-checked:
+  // the account-level SERVER record here is not something usage can contradict.
+  const codex = new FakeAdapter((_options, account) => serveOk(account))
+  const { pool, health } = makePool({ codex }, {
+    usage: usageFetchers({ 'codex/a1': windowUsage(0, 5 * 60 * 60_000) }),
+  })
+  health.markUnavailable(accountKey('codex', 'a1'), 60_000, 'SERVER')
+  health.markUnavailable(memberKey('codex', 'a1', 'm'), 45 * 3_600_000, 'RATE_LIMIT')
+  await collect(pool.stream(OPTIONS))
+  assert.deepEqual(codex.accounts, ['a2'])
+})
+
 /** Usage fetchers reading a mutable snapshot, keyed by provider or provider/account. */
 function usageFetchers(data: Record<string, ProviderUsage>) {
   return (provider: ProviderId, account: string): (() => Promise<ProviderUsage>) | undefined => {
