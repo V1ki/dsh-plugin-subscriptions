@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { SubscriptionsSection } from '../src/client/SubscriptionsSection.js'
 import { en, zh } from '../src/client/locales.js'
@@ -24,6 +25,8 @@ state.poolCooldown = true
 const rpc = { call: async (_channel: string, method: string, payload: any) => {
   const endpoint = method.split('.').at(-1)
   if (endpoint === 'status') {
+    if (state.reopenPending) await state.reopenPending
+    if (state.rejectReads) throw new Error('Status unavailable')
     if (++statusCalls === 1) await firstStatus
     const value = { providers: structuredClone(state.providers), poolCooldown: state.poolCooldown }
     if (state.delayStatus) await new Promise<void>(resolve => { state.resumeStatus = resolve })
@@ -58,6 +61,8 @@ const rpc = { call: async (_channel: string, method: string, payload: any) => {
     state.providers[payload.provider].accounts = []
     return { ok: true, value: {} }
   }
+  if (endpoint === 'proxyGet' && state.reopenPending) await state.reopenPending
+  if (endpoint === 'proxyGet' && state.rejectReads) throw new Error('Proxy unavailable')
   if (endpoint === 'proxyGet') return { ok: true, value: { enabled: false, url: '', bypass: [], passwordSet: false } }
   if (endpoint === 'prepareReset') {
     state.preparedReset = payload
@@ -87,4 +92,17 @@ const rpc = { call: async (_channel: string, method: string, payload: any) => {
 const dictionary = document.documentElement.lang === 'zh' ? zh : en
 const t = (key: keyof typeof en, params?: Record<string, unknown>) => dictionary[key]
   .replace(/\{(\w+)\}/g, (_, name: string) => String(params?.[name] ?? ''))
-createRoot(document.getElementById('root')!).render(<SubscriptionsSection rpc={rpc} t={t} />)
+
+function SettingsFixture() {
+  const [open, setOpen] = useState(true)
+  const [connection, setConnection] = useState(rpc)
+  const [dashboardOpen, setDashboardOpen] = useState(false)
+  return <>
+    <button onClick={() => setConnection({ ...rpc })}>Switch connection</button>
+    <button onClick={() => setOpen(!open)}>Toggle settings</button>
+    {open && <SubscriptionsSection rpc={connection} t={t}
+      openUsageDashboard={() => setDashboardOpen(true)} close={() => setOpen(false)} />}
+    {dashboardOpen && <h1>Usage dashboard</h1>}
+  </>
+}
+createRoot(document.getElementById('root')!).render(<SettingsFixture />)

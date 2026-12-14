@@ -18,6 +18,8 @@
 
 ![订阅设置页](https://raw.githubusercontent.com/V1ki/dsh-plugin-subscriptions/main/docs/images/subscriptions.png)
 
+在同一连接中再次打开设置时，页面先显示上次读取的账号和代理状态。账号和代理配置各自刷新完成后，即可操作对应项。
+
 在 **编辑模型列表** 中集中配置模型显示开关、自定义显示名、默认推理档、上下文预算与 Codex 子代理默认速度，统一保存或取消：
 
 ![模型设置](https://raw.githubusercontent.com/V1ki/dsh-plugin-subscriptions/main/docs/images/model-settings.png)
