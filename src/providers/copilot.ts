@@ -1339,36 +1339,18 @@ export class CopilotAdapter extends LlmAdapter {
       // replayScope); a Copilot-token refresh preserves the GitHub token, so
       // the 401 retry below reuses it too.
       const scope = this.replayScope(session.refreshToken, options)
-      let sent = await this.request(options, session, watchdog.signal, wire, scope, maxOutputTokens)
-      if (sent.response.status === 401) {
+      let response = await this.request(options, session, watchdog.signal, wire, scope, maxOutputTokens)
+      if (response.status === 401) {
         // One forced refresh + retry on an unexpired-but-rejected token. The
         // editor version is force-refreshed too: a 401 `IDE token expired`
         // means GitHub raised its minimum VS Code version, and only a fresh
         // Editor-Version header fixes that (a new token does not).
         await latestVsCodeVersion(this.options.fetchFn ?? proxiedFetch, true)
         session = await this.options.tokens.session(account, true)
-        sent = await this.request(options, session, watchdog.signal, wire, scope, maxOutputTokens)
+        response = await this.request(options, session, watchdog.signal, wire, scope, maxOutputTokens)
       }
-      if (!sent.response.ok) {
-        if (sent.response.status === 413 && hostSupportsImageOffload()) {
-          // Copilot's gateway body-size cap is undocumented and differs by
-          // endpoint/model (e.g. ~5 MiB on `/chat/completions`, higher on
-          // `/responses`). Rather than hardcoding every gateway limit, convert
-          // a 413 carrying retained inline images into IMAGE_OFFLOAD_REQUIRED
-          // so the host's image-offload executor drops the oldest images and
-          // retries automatically.
-          const offloadImages = reactiveImageOffloadCount(sent.messages)
-          if (offloadImages > 0) {
-            await sent.response.body?.cancel().catch(() => {})
-            throw new LlmError(
-              `copilot API rejected the request as too large (HTTP 413); `
-              + `offloading ${offloadImages} oldest image(s) to retry`,
-              IMAGE_OFFLOAD_REQUIRED,
-              { status: 413, offloadImages } as ErrorOptions,
-            )
-          }
-        }
-        throw await httpLlmError(sent.response, 'copilot API', {
+      if (!response.ok) {
+        throw await httpLlmError(response, 'copilot API', {
           // Copilot has no provider-specific reset reader yet. The shared
           // mapper still honors its generic retry-after header and warns with
           // rate-limit-shaped headers/body when GitHub sends another signal.
@@ -1376,7 +1358,7 @@ export class CopilotAdapter extends LlmAdapter {
           requestIdHeader: 'x-github-request-id',
         })
       }
-      if (sent.response.body === null) {
+      if (response.body === null) {
         throw new LlmError('copilot API returned no response body', EMPTY_RESPONSE_CODE)
       }
       const pulse = (): void => { watchdog.pulse() }
@@ -1385,9 +1367,9 @@ export class CopilotAdapter extends LlmAdapter {
         const normalizer = new CopilotResponsesItemNormalizer((callIds, items) => {
           this.captureReasoning(scope, callIds, items)
         })
-        yield* streamResponses(sent.response.body, pulse, event => normalizer.push(event))
+        yield* streamResponses(response.body, pulse, event => normalizer.push(event))
       } else {
-        yield* streamChatCompletions(sent.response.body, pulse)
+        yield* streamChatCompletions(response.body, pulse)
       }
     } catch (error: unknown) {
       throw mapFetchFailure('copilot API', error, watchdog, options.signal)
@@ -1403,7 +1385,7 @@ export class CopilotAdapter extends LlmAdapter {
     wire: CopilotWire,
     replayScopeKey: string | undefined,
     maxOutputTokens?: number,
-  ): Promise<{ response: Response; messages: readonly TranslatableMessage[] }> {
+  ): Promise<Response> {
     const messages = await resolveImages(
       options.messages,
       this.options.resolveAttachments?.(),
@@ -1436,6 +1418,24 @@ export class CopilotAdapter extends LlmAdapter {
       body: JSON.stringify(body),
       signal,
     })
-    return { response, messages }
+    if (response.status === 413 && hostSupportsImageOffload()) {
+      // Copilot's gateway body-size cap is undocumented and differs by
+      // endpoint/model (e.g. ~5 MiB on `/chat/completions`, higher on
+      // `/responses`). Rather than hardcoding every gateway limit, convert
+      // a 413 carrying retained inline images into IMAGE_OFFLOAD_REQUIRED
+      // so the host's image-offload executor drops the oldest images and
+      // retries automatically.
+      const offloadImages = reactiveImageOffloadCount(messages)
+      if (offloadImages > 0) {
+        await response.body?.cancel().catch(() => {})
+        throw new LlmError(
+          `copilot API rejected the request as too large (HTTP 413); `
+          + `offloading ${offloadImages} oldest image(s) to retry`,
+          IMAGE_OFFLOAD_REQUIRED,
+          { status: 413, offloadImages } as ErrorOptions,
+        )
+      }
+    }
+    return response
   }
 }

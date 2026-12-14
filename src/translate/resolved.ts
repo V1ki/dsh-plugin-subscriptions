@@ -159,21 +159,20 @@ export function requiredImageOffloadCount(messages: readonly TranslatableMessage
 /**
  * How many of the oldest retained input images to offload after a gateway
  * rejects a request with HTTP 413 (Payload Too Large), when the gateway's exact
- * body limit is unknown. Offloads the oldest prefix covering at least half of
- * the inline image bytes (and at least one image) so recovery converges in
- * O(log N) retries instead of one round-trip per image, while preserving the
- * newest image(s) whenever a smaller reduction fits. Returns 0 when the
- * request has no retained input images (nothing for the executor to offload).
+ * body limit is unknown. Aim to remove half the inline image bytes, oldest
+ * first. Always give the newest image one retry on its own if reaching that
+ * target would remove every image. A 413 with just one image offloads it.
+ * With no retained input images, return zero to preserve the HTTP error.
  * @param messages - the resolved request, after {@link resolveImages}.
  */
 export function reactiveImageOffloadCount(messages: readonly TranslatableMessage[]): number {
   const lengths = retainedInputImageLengths(messages)
-  if (lengths.length === 0) return 0
+  if (lengths.length <= 1) return lengths.length
   const total = lengths.reduce((sum, bytes) => sum + bytes, 0)
   const targetDrop = Math.ceil(total / 2)
   let dropped = 0
   let count = 0
-  while (dropped < targetDrop && count < lengths.length) {
+  while (dropped < targetDrop && count < lengths.length - 1) {
     dropped += lengths[count]!
     count += 1
   }
