@@ -433,6 +433,9 @@ export async function* streamChatCompletions(
   for await (const sseEvent of parseSse(stream, onActivity)) {
     if (sseEvent.data === '[DONE]') {
       yield* translator.flush()
+      if (!translator.terminated) {
+        throw new LlmError('chat completions SSE stream ended before a finish chunk', 'STREAM_CLOSED')
+      }
       return
     }
     let event: ChatCompletionsStreamEvent

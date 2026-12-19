@@ -63,14 +63,21 @@ export function formatTokens(count: number): string {
 /** Compact human-readable token count (e.g. `12.4K`, `1.85M`, `2.3B`). */
 export function formatCompactTokens(count: number): string {
   if (!Number.isFinite(count) || count <= 0) return '0'
-  if (count < 1_000) return String(Math.round(count))
+  if (count < 1_000) {
+    const rounded = Math.round(count)
+    // Rounding can cross the unit boundary (e.g. 999.5 → 1000); promote to K.
+    return rounded >= 1_000 ? formatCompactTokens(rounded) : String(rounded)
+  }
   if (count < 1_000_000) {
     const val = count / 1_000
-    return `${val >= 100 ? Math.round(val) : Number(val.toFixed(1))}K`
+    const formatted = val >= 100 ? Math.round(val) : Number(val.toFixed(1))
+    // e.g. 999500 → 1000K; promote to the next unit instead.
+    return formatted >= 1_000 ? formatCompactTokens(formatted * 1_000) : `${formatted}K`
   }
   if (count < 1_000_000_000) {
     const val = count / 1_000_000
-    return `${val >= 100 ? Math.round(val) : Number(val.toFixed(val >= 10 ? 1 : 2))}M`
+    const formatted = val >= 100 ? Math.round(val) : Number(val.toFixed(val >= 10 ? 1 : 2))
+    return formatted >= 1_000 ? formatCompactTokens(formatted * 1_000_000) : `${formatted}M`
   }
   const val = count / 1_000_000_000
   return `${val >= 100 ? Math.round(val) : Number(val.toFixed(2))}B`
