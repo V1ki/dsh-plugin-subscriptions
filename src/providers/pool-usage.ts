@@ -15,6 +15,7 @@ import { isMissingOrInvalidCredential, OAuthEndpointError } from './common.js'
 import type { ProviderUsage, UsageWindow } from './common.js'
 import type { ProviderId } from '../auth/store.js'
 import type { ConcretePoolMember } from './pool-family.js'
+import { accountKey, isModelScopedQuotaProvider, memberKey } from './pool-health.js'
 
 /** Near-full members are tried only after members below this fill level. */
 export const QUOTA_FULL_PERCENT = 95
@@ -25,6 +26,18 @@ export const QUOTA_FULL_PERCENT = 95
 export const QUOTA_EXHAUSTED_PERCENT = 100
 /** How long a usage snapshot is trusted before a background refresh. */
 export const USAGE_TTL_MS = 5 * 60_000
+/**
+ * Shortest time between two usage lookups of one account that are made to end
+ * a cooldown. Each rejected request restarts its cooldown and so asks for a
+ * newer lookup; without a spacing, sessions rejected one after another would
+ * each send one, and Claude's usage endpoint limits its callers quickly.
+ */
+export const RECHECK_SPACING_MS = 15_000
+/** How soon to look again if usage still shows a window as exhausted after its reset time. */
+const RESET_CONFIRM_MS = 60_000
+
+/** Claude model families, as model ids and usage scopes both spell them. */
+const CLAUDE_MODEL_FAMILIES: readonly string[] = ['opus', 'sonnet', 'haiku', 'fable', 'mythos']
 
 /** Assumed window length when the provider discloses no `resetsAt`. */
 const FALLBACK_HORIZON_MS: Record<UsageWindow['kind'], number> = {
@@ -39,6 +52,16 @@ export interface MemberQuota {
   available: boolean
   /** A known exhausted window with no remaining Codex credits. */
   exhausted?: true
+  /**
+   * Epoch ms at which the last of the exhausted windows resets. Absent when
+   * the member is not exhausted, or when one of them names no reset time.
+   */
+  recoversAt?: number
+  /**
+   * Epoch ms at which to look again. Set when {@link recoversAt} has passed but
+   * usage still reports the windows as exhausted, so only a lookup can tell.
+   */
+  recheckAt?: number
   /**
    * Included windows are exhausted, but Codex still reports spendable credits.
    * Ranked after every account that still has included quota.
@@ -55,13 +78,24 @@ export interface MemberQuota {
    * reads, and snapshots without an applicable window.
    */
   freshEvidence?: true
+  /**
+   * True only when {@link freshEvidence} also shows quota left in every limit
+   * that can apply to this member, so a quota cooldown may end on it. The two
+   * differ for Claude: one applicable window proves nothing about a
+   * model-specific limit the snapshot leaves out or names unclearly.
+   */
+  quotaConfirmed?: true
 }
 
 /** Options controlling freshness requirements for {@link PoolUsageTracker.quotaFor}. */
 export interface QuotaLookupOptions {
   /** Await a live refresh when the cached snapshot is stale instead of serving SWR. */
   fresh?: boolean
-  /** Require a snapshot fetched at or after this epoch ms (still respects failure cooldowns). */
+  /**
+   * Require a lookup that can answer for a cooldown of this member that began
+   * at this epoch ms: one started since, and after the rejection last reported
+   * through {@link PoolUsageTracker.expire} (still respects failure cooldowns).
+   */
   minFetchedAt?: number
 }
 
@@ -75,10 +109,20 @@ export interface UsageSnapshotOptions {
   minForceIntervalMs?: number
 }
 
+/** One usage lookup. The number orders it among rejections, which can fall into the same millisecond. */
+interface Lookup {
+  number: number
+  startedAt: number
+}
+
 /** A successful snapshot, cached until `ttlMs` (or the entry's own `cooldownMs`) elapses. */
 interface SnapshotEntry {
   snapshot: ProviderUsage
+  /** The lookup that brought it. */
+  lookup?: Lookup
   fetchedAt?: number
+  /** When a lookup first showed a window as exhausted after its reset, if all since then did. */
+  lateSince?: number
   error?: undefined
   at: number
   cooldownMs?: undefined
@@ -106,6 +150,8 @@ interface FailureEntry {
   /** The last successful snapshot before this failure, when one exists. */
   lastSnapshot?: ProviderUsage
   lastSnapshotAt?: number
+  /** See {@link SnapshotEntry.lateSince}. */
+  lateSince?: number
 }
 
 type CacheEntry = SnapshotEntry | FailureEntry
@@ -122,6 +168,11 @@ export class PoolUsageTracker {
   private readonly entries = new Map<string, CacheEntry>()
   private readonly inflight = new Map<string, Promise<ProviderUsage>>()
   private readonly expiredFetches = new WeakSet<Promise<ProviderUsage>>()
+  /** The last lookup started per `provider/account`, whatever asked for it. */
+  private readonly lastLookup = new Map<string, Lookup>()
+  private lookupCount = 0
+  /** Per health registry key, how many lookups had started when it was last rejected. None of them can answer for it. */
+  private readonly rejections = new Map<string, number>()
   /** Start timestamp of the last rate-limited forced refresh per `provider/account`. */
   private readonly lastLimitedForceAt = new Map<string, number>()
 
@@ -147,15 +198,21 @@ export class PoolUsageTracker {
    * @returns availability plus the urgency score.
    */
   async quotaFor(member: ConcretePoolMember, normalized = false, options?: QuotaLookupOptions): Promise<MemberQuota> {
+    const quota = await this.lookUpQuota(member, normalized, options)
+    if (quota.recoversAt === undefined || quota.recoversAt > Date.now()) return quota
+    const entry = this.entries.get(`${member.provider}/${member.account}`)
+    return entry === undefined ? quota : { ...quota, recheckAt: contradictedUntil(quota.recoversAt, entry) }
+  }
+
+  private async lookUpQuota(member: ConcretePoolMember, normalized: boolean, options?: QuotaLookupOptions): Promise<MemberQuota> {
     const key = `${member.provider}/${member.account}`
     const fetcher = this.fetcherFor(member.provider, member.account)
     if (fetcher === undefined) return { available: true, urgency: 0, fetchedAt: 0 }
     const entry = this.entries.get(key)
-    const minFetchedAt = options?.minFetchedAt ?? Number.NEGATIVE_INFINITY
+    const minFetchedAt = options?.minFetchedAt
     if (entry !== undefined) {
-      const withinWindow = Date.now() - entry.at < (entry.cooldownMs ?? this.ttlMs)
+      const fresh = this.answers(entry, member, minFetchedAt)
       if (entry.snapshot !== undefined) {
-        const fresh = withinWindow && entry.at >= minFetchedAt
         const quota = this.score(member, entry, normalized, fresh)
         if (fresh) return quota
         if (options?.fresh !== true && !quota.exhausted && !quota.creditFunded && entry.at !== Number.NEGATIVE_INFINITY) {
@@ -163,8 +220,8 @@ export class PoolUsageTracker {
           return quota
         }
         // A reset may have restored the subscription since the last lookup.
-      } else if (withinWindow) {
-        return this.failedQuota(member, entry.error, entry.lastSnapshot)
+      } else if (fresh) {
+        return this.failedQuota(member, entry.error, entry)
       }
       // The cooldown expired: fall through to a fresh, blocking attempt.
     }
@@ -172,18 +229,86 @@ export class PoolUsageTracker {
       const snapshot = await this.refresh(key, fetcher)
       const stored = this.entries.get(key)
       const current = stored?.snapshot === snapshot ? stored : undefined
-      const fresh = current !== undefined && Number.isFinite(current.at) && current.at >= minFetchedAt
+      const fresh = current !== undefined
+        && (minFetchedAt === undefined ? Number.isFinite(current.at) : this.answersFor(member, current.lookup, minFetchedAt))
       return this.score(member, { snapshot, at: current?.fetchedAt ?? Date.now() }, normalized, fresh)
     } catch (error: unknown) {
-      return this.failedQuota(member, error, entry?.snapshot ?? entry?.lastSnapshot)
+      return this.failedQuota(member, error, entry)
     }
   }
 
-  /** Keep a known blocked or credit-funded state through usage-endpoint failures. */
-  private failedQuota(member: ConcretePoolMember, error: unknown, snapshot?: ProviderUsage): MemberQuota {
+  /** Whether a cached outcome still stands, and answers for a cooldown that began at `minFetchedAt` if one is given. */
+  private answers(entry: CacheEntry, member: ConcretePoolMember, minFetchedAt?: number): boolean {
+    // Another model's rejection expires the entry, but not what it says about this one.
+    const forCooldown = entry.snapshot !== undefined && minFetchedAt !== undefined
+    const at = forCooldown ? entry.fetchedAt ?? entry.at : entry.at
+    // Its age is unknown, and negative, after the system clock was set back.
+    return at <= Date.now() && Date.now() < this.standsUntil(entry, at)
+      && (!forCooldown || this.answersFor(member, entry.lookup, minFetchedAt))
+  }
+
+  /** Whether a lookup began late enough to say something about a cooldown of this member that began at `since`. */
+  private answersFor({ provider, account, model }: ConcretePoolMember, lookup: Lookup | undefined, since: number): boolean {
+    return lookup !== undefined && lookup.startedAt >= since
+      && [accountKey(provider, account), memberKey(provider, account, model)]
+        .every(key => lookup.number > (this.rejections.get(key) ?? 0))
+  }
+
+  /**
+   * How long an outcome cached at `at` stands: a failure through its cooldown, a
+   * snapshot through its TTL. An exhausted window ends that when it resets, and
+   * a snapshot taken later that still shows it exhausted is soon checked again.
+   */
+  private standsUntil(entry: CacheEntry, at = entry.at): number {
+    if (entry.snapshot === undefined) return at + entry.cooldownMs
+    const passed = lastPassedReset(entry.snapshot, Date.now())
+    if (passed === undefined) return at + this.ttlMs
+    return passed > at ? at : at + Math.min(this.ttlMs, RESET_CONFIRM_MS)
+  }
+
+  /**
+   * Space out the lookups that check whether a cooldown can end. Call it right
+   * before {@link quotaFor}, which then reads the cache, joins the pending
+   * lookup, or starts the one lookup that all waiting callers share.
+   * @param minFetchedAt - when the cooldown began; an older answer is no use.
+   * @param wait - hold the caller until a lookup is due, instead of declining.
+   * @returns false when a lookup is not due yet and the caller did not wait, or
+   *   when the member was rejected again while it waited. One caller never
+   *   waits longer than {@link RECHECK_SPACING_MS}.
+   */
+  async recheckTurn(member: ConcretePoolMember, minFetchedAt: number, wait: boolean): Promise<boolean> {
+    const key = `${member.provider}/${member.account}`
+    const waitMs = (): number => {
+      const entry = this.entries.get(key)
+      if (entry !== undefined && this.answers(entry, member, minFetchedAt)) return 0
+      const last = this.lastLookup.get(key)
+      // A pending lookup that began before the latest rejection cannot answer for it.
+      if (last === undefined || this.inflight.has(key) && this.answersFor(member, last, minFetchedAt)) return 0
+      const sinceMs = Date.now() - last.startedAt
+      // Negative after the system clock was set back, which says nothing about the spacing.
+      return sinceMs < 0 ? 0 : Math.max(0, RECHECK_SPACING_MS - sinceMs)
+    }
+    const untilDue = waitMs()
+    if (untilDue === 0) return true
+    if (!wait) return false
+    await new Promise(resolve => setTimeout(resolve, untilDue))
+    return waitMs() === 0
+  }
+
+  /**
+   * Keep a known blocked or credit-funded state through usage-endpoint failures.
+   * A blocked one ends with the reset, or the account would stay out for as
+   * long as the lookups fail: a request then finds out.
+   */
+  private failedQuota(member: ConcretePoolMember, error: unknown, entry?: CacheEntry): MemberQuota {
     const degraded = degradedQuota(error)
+    const snapshot = entry?.snapshot ?? entry?.lastSnapshot
     const previous = snapshot === undefined ? undefined : this.score(member, { snapshot, at: 0 })
-    if (previous?.exhausted) return { ...degraded, available: false, exhausted: true }
+    if (previous?.exhausted) {
+      const { recoversAt } = previous
+      if (entry !== undefined && recoversAt !== undefined && Date.now() >= contradictedUntil(recoversAt, entry)) return degraded
+      return { ...degraded, available: false, exhausted: true, ...recoversAt === undefined ? {} : { recoversAt } }
+    }
     if (previous?.creditFunded) return { ...degraded, available: false, urgency: 0, creditFunded: true }
     return degraded
   }
@@ -263,9 +388,13 @@ export class PoolUsageTracker {
     }
   }
 
-  /** Recheck after an inference quota failure without erasing another model lane's exhaustion. */
-  expire(provider: ProviderId, account: string): void {
+  /**
+   * Recheck after an inference quota failure without erasing another model lane's exhaustion.
+   * @param rejected - the health registry key the failure put a cooldown on.
+   */
+  expire(provider: ProviderId, account: string, rejected = accountKey(provider, account)): void {
     const key = `${provider}/${account}`
+    this.rejections.set(rejected, this.lookupCount)
     const entry = this.entries.get(key)
     // A background lookup started before this failure can finish after it.
     // Preserve its result for display, but never use it to lift the new cooldown.
@@ -279,15 +408,13 @@ export class PoolUsageTracker {
   invalidate(provider: ProviderId, account?: string): void {
     if (account !== undefined) {
       const key = `${provider}/${account}`
-      this.entries.delete(key)
-      this.lastLimitedForceAt.delete(key)
+      for (const state of [this.entries, this.lastLimitedForceAt, this.lastLookup]) state.delete(key)
       return
     }
-    for (const key of [...this.entries.keys()]) {
-      if (key.startsWith(`${provider}/`)) this.entries.delete(key)
-    }
-    for (const key of [...this.lastLimitedForceAt.keys()]) {
-      if (key.startsWith(`${provider}/`)) this.lastLimitedForceAt.delete(key)
+    for (const state of [this.entries, this.lastLimitedForceAt, this.lastLookup]) {
+      for (const key of [...state.keys()]) {
+        if (key.startsWith(`${provider}/`)) state.delete(key)
+      }
     }
   }
 
@@ -310,11 +437,17 @@ export class PoolUsageTracker {
       const prior = this.entries.get(key)
       const lastSnapshot = prior?.snapshot ?? prior?.lastSnapshot
       const lastSnapshotAt = prior?.snapshot !== undefined ? (prior.fetchedAt ?? prior.at) : prior?.lastSnapshotAt
+      const lookup: Lookup = { number: ++this.lookupCount, startedAt: Date.now() }
+      this.lastLookup.set(key, lookup)
       pending = fetcher().then(
         (snapshot) => {
           const fetchedAt = Date.now()
           const at = pending && this.expiredFetches.has(pending) ? Number.NEGATIVE_INFINITY : fetchedAt
-          this.entries.set(key, { snapshot, at, fetchedAt })
+          const passed = lastPassedReset(snapshot, fetchedAt)
+          // A reset later than the first late look belongs to another window.
+          const lateSince = passed === undefined ? undefined
+            : prior?.lateSince !== undefined && passed <= prior.lateSince ? prior.lateSince : fetchedAt
+          this.entries.set(key, { snapshot, lookup, at, fetchedAt, ...lateSince === undefined ? {} : { lateSince } })
           return snapshot
         },
         (error: unknown) => {
@@ -329,6 +462,7 @@ export class PoolUsageTracker {
               cooldownMs: cooldownFor(error, this.ttlMs),
               ...lastSnapshot === undefined ? {} : { lastSnapshot },
               ...lastSnapshotAt === undefined ? {} : { lastSnapshotAt },
+              ...prior?.lateSince === undefined ? {} : { lateSince: prior.lateSince },
             })
           }
           throw error
@@ -353,15 +487,22 @@ export class PoolUsageTracker {
       if (window.usedPercent >= QUOTA_FULL_PERCENT) available = false
       urgency = Math.max(urgency, normalized ? normalizedWindowUrgency(window, Date.now()) : windowUrgency(window))
     }
-    const windowExhausted = windows.some(window => window.usedPercent >= QUOTA_EXHAUSTED_PERCENT)
+    const usedUp = windows.filter(isUsedUp)
+    const windowExhausted = usedUp.length > 0
     const creditFunded = windowExhausted && codexCreditsFunded(entry.snapshot, member.provider)
     const exhausted = windowExhausted && !creditFunded
+    const resets = usedUp.map(window => window.resetsAt).filter(at => at !== undefined && Number.isFinite(at)) as number[]
+    const freshEvidence = fresh && windows.length > 0
+    const quotaConfirmed = freshEvidence && !exhausted
+      && (!isModelScopedQuotaProvider(member.provider) || modelLimitsClear(entry.snapshot, member.model))
     return {
       available: available && !creditFunded,
       urgency: creditFunded ? 0 : urgency,
       fetchedAt: entry.at,
-      ...fresh && windows.length > 0 ? { freshEvidence: true as const } : {},
+      ...freshEvidence ? { freshEvidence: true as const } : {},
+      ...quotaConfirmed ? { quotaConfirmed: true as const } : {},
       ...exhausted ? { exhausted: true as const } : {},
+      ...exhausted && resets.length === usedUp.length ? { recoversAt: Math.max(...resets) } : {},
       ...creditFunded ? { creditFunded: true as const } : {},
     }
   }
@@ -410,6 +551,49 @@ function cooldownFor(error: unknown, defaultTtlMs: number): number {
 export function windowApplies(window: Pick<UsageWindow, 'scope'>, model: string, provider: ProviderId): boolean {
   if (window.scope === undefined) return true
   return model.toLowerCase().includes(window.scope.toLowerCase())
+}
+
+/** The latest reset, up to `now`, of a window that a snapshot shows as exhausted. */
+function lastPassedReset(snapshot: ProviderUsage, now: number): number | undefined {
+  const passed = (snapshot.windows ?? []).filter(isUsedUp).map(window => window.resetsAt ?? Number.NaN).filter(reset => reset <= now)
+  return passed.length === 0 ? undefined : Math.max(...passed)
+}
+
+/**
+ * Until when a snapshot that shows a window as exhausted outweighs its reset
+ * time: until the reset itself, unless the snapshot is newer. Then the usage
+ * numbers are late, by an unknown time, so each look waits twice as long as
+ * they have been seen to be. At even steps a session would spend its retries within
+ * minutes and miss the known reset of another account; at these, they last
+ * beyond the longest wait a session accepts by default.
+ */
+function contradictedUntil(resetsAt: number, entry: CacheEntry): number {
+  const seenAt = (entry.snapshot === undefined ? entry.lastSnapshotAt : entry.fetchedAt) ?? entry.at
+  return seenAt < resetsAt ? resetsAt : seenAt + Math.max(RESET_CONFIRM_MS, 2 * (seenAt - (entry.lateSince ?? seenAt)))
+}
+
+/** Whether a window has nothing left, by the provider's own figure. */
+function isUsedUp(window: UsageWindow): boolean {
+  return window.usedPercent >= QUOTA_EXHAUSTED_PERCENT
+}
+
+/**
+ * Whether a Claude snapshot rules out every limit that could reject `model`:
+ * it read all reported limits, includes the account-wide ones that apply to
+ * every model, and every exhausted window clearly belongs to another model.
+ */
+function modelLimitsClear(snapshot: ProviderUsage, model: string): boolean {
+  const windows = snapshot.windows ?? []
+  return snapshot.partial !== true
+    && windows.some(window => window.scope === undefined)
+    && windows.every(window => !isUsedUp(window)
+      || (window.scope !== undefined && namesOtherModel(window.scope, model)))
+}
+
+/** Whether a scope names a known Claude family and none of its names is this model's. */
+function namesOtherModel(scope: string, model: string): boolean {
+  const named = CLAUDE_MODEL_FAMILIES.filter(family => scope.toLowerCase().includes(family))
+  return named.length > 0 && !named.some(family => model.toLowerCase().includes(family))
 }
 
 /** Dimensionless urgency for the opt-in strategy. Missing timing adds no reset bonus. */

@@ -11,10 +11,11 @@
  * (the request itself is at fault and another account would fail alike).
  */
 
-import { ACCOUNT_SUSPENDED_CODE } from './common.js'
+import { ACCOUNT_SUSPENDED_CODE, TokenRefreshError } from './common.js'
 import { GOOGLE_ALLOWANCE_LIMIT_CODE } from './google-ai-ultra-errors.js'
 import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError, QUOTA_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
 import type { ProviderId } from '../auth/store.js'
+import { RESET_GRACE_MS } from './rate-limit.js'
 
 /** Registry key for one pool member. */
 export function memberKey(provider: ProviderId, account: string, model: string): string {
@@ -24,6 +25,11 @@ export function memberKey(provider: ProviderId, account: string, model: string):
 /** Registry key parking EVERY member of one account (account-level failures). */
 export function accountKey(provider: ProviderId, account: string): string {
   return `${provider}/${account}/*`
+}
+
+/** Whether a registry key parks a whole account rather than one model of it. */
+function isAccountKey(key: string): boolean {
+  return key.endsWith('/*')
 }
 
 /** Default cooldown when a quota/rate failure carries no `retry-after`. */
@@ -85,6 +91,27 @@ export function isQuotaCooldownReason(reason: string): boolean {
   return reason === QUOTA_EXCEEDED_CODE || reason === 'RATE_LIMIT'
 }
 
+/**
+ * The longest quota wait that is always served in full, whatever usage shows.
+ * An account-wide park never lasts longer than its cap anyway. A model-scoped
+ * one is uncapped, so only waits no longer than the default backoff count as
+ * burst limits; a longer one names a window that may reopen early. The limits
+ * apply to what the provider named, to which the adapters add a grace.
+ */
+function mandatoryWaitMs(key: string): number {
+  return (isAccountKey(key) ? MAX_QUOTA_COOLDOWN_MS : DEFAULT_QUOTA_COOLDOWN_MS) + RESET_GRACE_MS
+}
+
+/** Failures that rule an account out for the model until someone acts; the end of their cooldown is only a recheck. */
+const UNUSABLE_MEMBER_CODES: ReadonlySet<string> = new Set([
+  ACCOUNT_SUSPENDED_CODE, 'AUTH', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL', 'HTTP_402', 'HTTP_404',
+])
+
+/** Whether a failure means the member cannot serve at all, rather than not right now. */
+export function isUnusableMemberCode(code: string): boolean {
+  return UNUSABLE_MEMBER_CODES.has(code)
+}
+
 /** The `retry-after` an adapter propagated through `httpLlmError`, when any. */
 function retryAfterMs(error: LlmError): number | undefined {
   return error.failure.providerRetryAfterMs
@@ -96,9 +123,10 @@ function retryAfterMs(error: LlmError): number | undefined {
  * any fixed guess) — account-wide for account-metered providers, per-member
  * for model-scoped ones; auth failures park the account until re-login
  * (credentials are account-level); server/timeout failures get a short
- * per-member cooldown; transport failures and empty completions switch
- * without a record (an empty completion can follow from the request, and a
- * shared cooldown would stall other sessions that never sent it);
+ * per-member cooldown; so does a token refresh that failed for now, for as long
+ * as the token is not sent again; other transport failures and empty
+ * completions switch without a record (an empty completion can follow from the
+ * request, and a shared cooldown would stall other sessions that never sent it);
  * everything else — most importantly CONTEXT_WINDOW_EXCEEDED and ABORTED —
  * is the request's own fault and is rethrown untouched.
  * @param error - the failure thrown by a member adapter's stream.
@@ -142,8 +170,14 @@ export function classifyPoolFailure(error: unknown, provider: ProviderId): PoolF
     case 'TIMEOUT':
       return { action: 'switch', cooldownMs: TRANSIENT_COOLDOWN_MS, reason: error.code, scope: 'member' }
     case 'EMPTY_RESPONSE':
-    case 'TRANSPORT':
-      return { action: 'switch' }
+    case 'TRANSPORT': {
+      // Per member although the token is the account's: after a 401 for one model
+      // the access token may still serve the others, and if not, the token
+      // manager answers for them without a request. Without a delay the renewed
+      // login only has to be saved, which any request may try.
+      const cooldownMs = error instanceof TokenRefreshError ? retryAfterMs(error) : undefined
+      return cooldownMs === undefined ? { action: 'switch' } : { action: 'switch', cooldownMs, reason: error.code, scope: 'member' }
+    }
     case 'HTTP_402':
     case 'HTTP_404':
       // Plan/model availability is account-shaped: another account of the
@@ -165,12 +199,20 @@ interface HealthRecord {
   /** Concurrent short rate limits still apply even if a longer quota hint is disproved. */
   backoffUntil: number
   reason: string
+  assumed?: true
+  advice?: string
 }
 
 /** Options for {@link PoolHealthRegistry.markUnavailable}. */
 export interface MarkUnavailableOptions {
   /** Genuine upstream retry delay when longer than the capped internal cooldown. */
   retryAfterMs?: number
+  /** The provider named no wait: the cooldown is a guess at when to try again, not a recovery time. */
+  assumed?: boolean
+  /** The login could not be renewed; {@link PoolHealthRegistry.clearRefreshBlocks} lifts this block. */
+  refresh?: boolean
+  /** What the user has to do about it, for requests that find the member blocked. */
+  advice?: string
 }
 
 /** One cooling record, named by its registry key (feeds the exhausted-pool diagnosis). */
@@ -181,9 +223,13 @@ export interface CoolingRecord {
   retryUntil?: number
   /** The failure code that parked the member (`RATE_LIMIT`, `AUTH`, `SERVER`, …). */
   reason: string
+  /** Set when the provider named no wait (see {@link MarkUnavailableOptions.assumed}). */
+  assumed?: true
+  /** See {@link MarkUnavailableOptions.advice}. */
+  advice?: string
 }
 
-/** A captured long account-wide quota park eligible for usage reconciliation. */
+/** A captured quota park eligible for usage reconciliation. */
 export interface ReconcilableQuotaRecord {
   key: string
   id: number
@@ -201,6 +247,8 @@ function toCoolingRecord(key: string, record: HealthRecord): CoolingRecord {
     unavailableUntil: record.unavailableUntil,
     ...record.retryUntil > record.unavailableUntil ? { retryUntil: record.retryUntil } : {},
     reason: record.reason,
+    ...record.assumed ? { assumed: true } : {},
+    ...record.advice === undefined ? {} : { advice: record.advice },
   }
 }
 
@@ -217,6 +265,10 @@ export interface PoolHealthOptions {
  */
 export class PoolHealthRegistry {
   private readonly records = new Map<string, HealthRecord>()
+  /** Blocks left by failed token refreshes. They are kept apart so that a renewed login lifts them and nothing else. */
+  private readonly refreshBlocks = new Map<string, HealthRecord>()
+  /** The last usage-based release of each model-scoped lane, and until when a rejection right after it bars another. */
+  private readonly releases = new Map<string, { at: number; barredUntil: number }>()
   private nextId = 0
   private enabled: boolean
 
@@ -231,7 +283,11 @@ export class PoolHealthRegistry {
    */
   setEnabled(enabled: boolean): void {
     this.enabled = enabled
-    if (!enabled) this.records.clear()
+    if (!enabled) {
+      this.records.clear()
+      this.refreshBlocks.clear()
+      this.releases.clear()
+    }
   }
 
   /** Whether a member may serve: neither it nor its whole account is cooling. */
@@ -241,8 +297,8 @@ export class PoolHealthRegistry {
   }
 
   /**
-   * The records currently blocking one member — the account-wide one and the
-   * member-level one, whichever exist and have not expired.
+   * The records currently blocking one member — account-wide and member-level
+   * ones, whichever exist and have not expired.
    *
    * Lets a caller distinguish "parked because a request was rejected" from
    * "parked because the provider says this account cannot serve", which is the
@@ -255,23 +311,21 @@ export class PoolHealthRegistry {
    * @returns every live blocking record, oldest expiry first; empty when clear.
    */
   blockingRecords(provider: ProviderId, account: string, model: string, now = Date.now()): CoolingRecord[] {
-    const blocking: CoolingRecord[] = []
-    for (const key of [accountKey(provider, account), memberKey(provider, account, model)]) {
-      const record = this.activeRecord(key, now)
-      if (record === undefined) continue
-      blocking.push(toCoolingRecord(key, record))
-    }
-    return blocking.sort((a, b) => a.unavailableUntil - b.unavailableUntil)
+    return [accountKey(provider, account), memberKey(provider, account, model)]
+      .flatMap(key => this.activeRecords(key, now).map(record => toCoolingRecord(key, record)))
+      .sort((a, b) => a.unavailableUntil - b.unavailableUntil)
   }
 
   /**
-   * Return the captured long account-wide quota park blocking this member, if
-   * and only if it is eligible for usage reconciliation:
-   * - not a model-scoped quota provider (Claude per-model resets stay respected)
-   * - no member-level blocker (transient, availability, or model-scoped)
-   * - the account-wide blocker is a quota/rate-limit park whose genuine wait
-   *   exceeded {@link MAX_QUOTA_COOLDOWN_MS} (short Retry-After and default
-   *   burst backoffs are never defeated by remaining weekly quota)
+   * Return the captured quota park blocking this member, if and only if it is
+   * eligible for usage reconciliation:
+   * - it is recorded at the scope the provider meters quota by: the account,
+   *   or one model of it for a model-scoped provider (Claude)
+   * - nothing else blocks the member at the other scope (auth, transient, or
+   *   availability)
+   * - it is a quota/rate-limit park with no mandatory backoff left. Waits up
+   *   to {@link mandatoryWaitMs} are always served: remaining quota says
+   *   nothing about a burst limit
    */
   reconcilableQuotaRecord(
     provider: ProviderId,
@@ -279,44 +333,43 @@ export class PoolHealthRegistry {
     model: string,
     now = Date.now(),
   ): ReconcilableQuotaRecord | undefined {
-    if (isModelScopedQuotaProvider(provider)) return undefined
-    if (this.activeRecord(memberKey(provider, account, model), now) !== undefined) return undefined
-    const key = accountKey(provider, account)
-    const record = this.activeRecord(key, now)
-    if (record === undefined || !isQuotaCooldownReason(record.reason)) return undefined
+    const scopes = [accountKey(provider, account), memberKey(provider, account, model)]
+    const [key, other] = isModelScopedQuotaProvider(provider) ? scopes.reverse() : scopes
+    const [record, ...others] = [...this.activeRecords(key, now), ...this.activeRecords(other, now)]
+    if (record === undefined || others.length > 0 || !isQuotaCooldownReason(record.reason)) return undefined
     if (record.backoffUntil > now) return undefined
     return { key, id: record.id, recordedAt: record.recordedAt }
   }
 
   /** Latest `recordedAt` across live blocking records for one member, if any. */
   latestBlockingRecordedAt(provider: ProviderId, account: string, model: string, now = Date.now()): number | undefined {
-    let latest: number | undefined
-    for (const key of [accountKey(provider, account), memberKey(provider, account, model)]) {
-      const record = this.activeRecord(key, now)
-      if (record === undefined) continue
-      if (latest === undefined || record.recordedAt > latest) latest = record.recordedAt
-    }
-    return latest
+    const recordedAt = [accountKey(provider, account), memberKey(provider, account, model)]
+      .flatMap(key => this.activeRecords(key, now)).map(record => record.recordedAt)
+    return recordedAt.length === 0 ? undefined : Math.max(...recordedAt)
   }
 
   /** Whether one registry key is clear right now. */
   isAvailable(key: string, now = Date.now()): boolean {
-    return this.activeRecord(key, now) === undefined
+    return this.activeRecords(key, now).length === 0
   }
 
   /** The reason and recovery time for one key, while its cooldown is active. */
   coolingRecord(key: string, now = Date.now()): CoolingRecord | undefined {
-    const record = this.activeRecord(key, now)
+    const [record] = this.activeRecords(key, now)
     return record === undefined ? undefined : toCoolingRecord(key, record)
   }
 
-  private activeRecord(key: string, now: number): HealthRecord | undefined {
-    const record = this.records.get(key)
+  private activeRecord(key: string, now: number, records = this.records): HealthRecord | undefined {
+    const record = records.get(key)
     if (record !== undefined && record.unavailableUntil <= now) {
-      this.records.delete(key)
+      records.delete(key)
       return undefined
     }
     return record
+  }
+
+  private activeRecords(key: string, now: number): HealthRecord[] {
+    return [this.records, this.refreshBlocks].flatMap(records => this.activeRecord(key, now, records) ?? [])
   }
 
   /** Park a member for `cooldownMs`; a longer existing cooldown wins. */
@@ -328,25 +381,52 @@ export class PoolHealthRegistry {
     options?: MarkUnavailableOptions,
   ): void {
     if (!this.enabled) return
+    const records = options?.refresh ? this.refreshBlocks : this.records
     const until = now + cooldownMs
     const retryUntil = now + Math.max(cooldownMs, options?.retryAfterMs ?? cooldownMs)
-    const existing = this.activeRecord(key, now)
-    const accountQuota = key.endsWith('/*') && isQuotaCooldownReason(reason)
-    const priorQuota = existing && key.endsWith('/*') && isQuotaCooldownReason(existing.reason)
-      ? existing : undefined
+    const existing = this.activeRecord(key, now, records)
+    const accountWide = isAccountKey(key)
+    const quota = isQuotaCooldownReason(reason)
+    const priorQuota = existing && isQuotaCooldownReason(existing.reason) ? existing : undefined
     // Account verdicts take precedence over generic quota hints in either arrival order.
-    if (existing && !priorQuota && (accountQuota || existing.unavailableUntil > until)) return
+    if (existing && !priorQuota && (accountWide && quota || existing.unavailableUntil > until)) return
+    if (priorQuota && !accountWide && !quota && priorQuota.unavailableUntil > until) {
+      // The longer quota park stays, but usage cannot answer for this failure:
+      // no release before it has been waited out.
+      records.set(key, { ...priorQuota, id: ++this.nextId, backoffUntil: Math.max(priorQuota.backoffUntil, until) })
+      return
+    }
     // A shorter concurrent 429 must still invalidate an in-flight reconciliation.
     // Keep its mandatory backoff alongside the longer, potentially misleading reset.
-    const prior = accountQuota ? priorQuota : undefined
-    this.records.set(key, {
+    const prior = quota ? priorQuota : undefined
+    // A quota park that replaces another failure on the same lane inherits its wait.
+    const priorBackoff = prior?.backoffUntil ?? existing?.unavailableUntil ?? 0
+    const ownBackoff = retryUntil - now <= mandatoryWaitMs(key) ? until : 0
+    records.set(key, {
       id: ++this.nextId,
       recordedAt: now,
       unavailableUntil: Math.max(until, prior?.unavailableUntil ?? 0),
       retryUntil: Math.max(retryUntil, prior?.retryUntil ?? 0),
-      backoffUntil: Math.max(prior?.backoffUntil ?? 0, retryUntil - now <= MAX_QUOTA_COOLDOWN_MS ? until : 0),
+      backoffUntil: Math.max(priorBackoff, ownBackoff, quota ? this.releaseBarredUntil(key, now) : 0),
       reason,
+      // A wait the provider did name earlier still holds next to a guess.
+      ...options?.assumed && (prior === undefined || prior.assumed) ? { assumed: true as const } : {},
+      ...options?.advice === undefined ? {} : { advice: options.advice },
     })
+  }
+
+  /**
+   * Note a quota rejection of a lane that usage released, and return until when
+   * it may not be released again. A rejection this soon after the release means
+   * the usage numbers are wrong for the lane; without a bar every new request
+   * would read them, release the lane and be rejected again. It is kept apart
+   * from the record, which may expire sooner.
+   */
+  private releaseBarredUntil(key: string, now: number): number {
+    const release = this.releases.get(key)
+    if (release === undefined) return 0
+    if (now - release.at < DEFAULT_QUOTA_COOLDOWN_MS) release.barredUntil = now + DEFAULT_QUOTA_COOLDOWN_MS
+    return release.barredUntil
   }
 
   /**
@@ -370,25 +450,32 @@ export class PoolHealthRegistry {
    */
   earliestRecoveryRecord(keys: ReadonlySet<string>, now = Date.now()): CoolingRecord | undefined {
     let earliest: CoolingRecord | undefined
-    for (const [key, record] of this.records) {
-      if (record.unavailableUntil <= now) {
-        this.records.delete(key)
-        continue
-      }
-      if (!keys.has(key)) continue
-      const candidate = toCoolingRecord(key, record)
-      if (earliest === undefined || recoveryHintUntil(candidate) < recoveryHintUntil(earliest)) {
+    for (const key of keys) {
+      // A key recovers once all of its records are over.
+      const [candidate] = this.activeRecords(key, now).map(record => toCoolingRecord(key, record))
+        .sort((a, b) => recoveryHintUntil(b) - recoveryHintUntil(a))
+      if (candidate !== undefined && (earliest === undefined || recoveryHintUntil(candidate) < recoveryHintUntil(earliest))) {
         earliest = candidate
       }
     }
     return earliest
   }
 
+  /** The account's login was renewed: lift the blocks that failed refreshes left, and no others. */
+  clearRefreshBlocks(provider: ProviderId, account: string): void {
+    this.drop(`${provider}/${account}/`, this.refreshBlocks)
+  }
+
   /** Drop records of one provider, or of a single account when given (auth changes). */
   clear(provider: ProviderId, account?: string): void {
-    const prefix = account === undefined ? `${provider}/` : `${provider}/${account}/`
-    for (const key of [...this.records.keys()]) {
-      if (key.startsWith(prefix)) this.records.delete(key)
+    this.drop(account === undefined ? `${provider}/` : `${provider}/${account}/`, this.records, this.refreshBlocks, this.releases)
+  }
+
+  private drop(prefix: string, ...maps: Map<string, unknown>[]): void {
+    for (const entries of maps) {
+      for (const key of [...entries.keys()]) {
+        if (key.startsWith(prefix)) entries.delete(key)
+      }
     }
   }
 
@@ -397,10 +484,11 @@ export class PoolHealthRegistry {
    * record captured earlier. Prevents a slow usage check from erasing a newer
    * block written during an await.
    */
-  releaseQuotaRecord(key: string, id: number): boolean {
+  releaseQuotaRecord(key: string, id: number, now = Date.now()): boolean {
     const record = this.records.get(key)
     if (record === undefined || record.id !== id || !isQuotaCooldownReason(record.reason)) return false
     this.records.delete(key)
+    if (!isAccountKey(key)) this.releases.set(key, { at: now, barredUntil: 0 })
     return true
   }
 

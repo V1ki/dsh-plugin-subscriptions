@@ -15,7 +15,7 @@ import { unionAccountCatalogs } from '../src/providers/accounts.js'
 import { buildAccountPools, poolKey } from '../src/providers/pool-family.js'
 import type { PoolDefinition, PoolMemberRef, ProviderPoolSource } from '../src/providers/pool-family.js'
 import { accountKey, DEFAULT_QUOTA_COOLDOWN_MS, MAX_QUOTA_COOLDOWN_MS, memberKey, PoolHealthRegistry } from '../src/providers/pool-health.js'
-import { PoolUsageTracker } from '../src/providers/pool-usage.js'
+import { PoolUsageTracker, RECHECK_SPACING_MS } from '../src/providers/pool-usage.js'
 import { OAuthEndpointError } from '../src/providers/common.js'
 import { allowanceDecision, GOOGLE_ALLOWANCE_LIMIT_CODE, googleAiUltraLlmError } from '../src/providers/google-ai-ultra-errors.js'
 import type { ProviderUsage } from '../src/providers/common.js'
@@ -277,6 +277,38 @@ test('unionAccountCatalogs sits out an account that throws so siblings still lis
       : Promise.reject(new Error('refresh failed')),
   )
   assert.deepEqual(models.map(model => model.id), ['gpt-5.6-sol'])
+})
+
+for (const [code, name, lookedFor] of [['MISSING_CREDENTIAL', 'is logged out', false], ['INVALID_CREDENTIAL', 'has a refused login', true]] as const) {
+  test(`a member that ${name} is ${lookedFor ? 'looked for' : 'neither waited for nor named'} before another one's known reset`, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 })
+    t.mock.method(Math, 'random', () => 0)
+    const resetMs = 2 * 60 * 60_000
+    const adapter = new FakeAdapter(() => serveFail(new LlmError('limited', 'RATE_LIMIT', { providerRetryAfterMs: resetMs })))
+    const resolve = adapter.resolveOwnModel.bind(adapter)
+    adapter.resolveOwnModel = async (provider: string, model: string, account?: string) => {
+      if (account === 'a2') throw new LlmError('the login of a2', code)
+      return resolve(provider, model)
+    }
+    const { pool } = makePool({ codex: adapter })
+    const { stream } = await pool.prepareCall('codex', 'm')
+    await assert.rejects(collect(stream({ provider: 'codex', model: 'm', messages: [] })), (error: LlmError) => {
+      assert.equal(error.code, 'RATE_LIMIT')
+      assert.equal(error.failure.providerRetryAfterMs, lookedFor ? 60_000 : resetMs)
+      assert.equal(error.message.includes('a2'), lookedFor, error.message)
+      return true
+    })
+  })
+}
+
+test('unionAccountCatalogs lists the fallback for accounts without an answer', async () => {
+  const lists: Record<string, () => Promise<{ provider: string; id: string; name: string }[]>> = {
+    hangs: () => new Promise(() => {}), throws: () => Promise.reject(new Error('aborted')), answers: async () => [],
+  }
+  for (const [account, expected] of [['hangs', ['builtin']], ['throws', ['builtin']], ['answers', []]] as const) {
+    const models = await unionAccountCatalogs([account], name => lists[name](), { timeoutMs: 5, fallback: [{ provider: 'codex', id: 'builtin', name: 'Built-in' }] })
+    assert.deepEqual(models.map(({ id }) => id), expected, account)
+  }
 })
 
 test('unionAccountCatalogs sits out an account that exceeds the timeout', async () => {
@@ -701,8 +733,8 @@ test('select: reconciliation does not erase a newer block recorded while awaitin
 })
 
 test('select: Claude per-model cooldowns stay isolated and respect model-scoped provider resets', async t => {
-  const now = Date.now()
-  t.mock.timers.enable({ apis: ['Date'], now })
+  t.mock.method(Math, 'random', () => 0)
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
   const opusResetMs = 4 * 3_600_000
   const claude = new FakeAdapter((options, account) =>
     options.model === 'claude-opus-5'
@@ -725,9 +757,14 @@ test('select: Claude per-model cooldowns stay isolated and respect model-scoped 
       },
     }),
   })
-  // Opus hits a 4h model-scoped reset.
+  // Opus hits a 4h model-scoped reset. A lookup made after that still shows
+  // Opus quota, so it is retried once; the rejection restores its full reset.
+  const rejected = collect(pool.stream({ provider: 'claude', model: 'claude-opus-5', messages: [] }))
+  for (let turn = 0; turn < 10; turn++) await new Promise(resolve => setImmediate(resolve))
+  assert.equal(claude.calls, 1)
+  t.mock.timers.tick(RECHECK_SPACING_MS)
   await assert.rejects(
-    collect(pool.stream({ provider: 'claude', model: 'claude-opus-5', messages: [] })),
+    rejected,
     (error: unknown) => {
       assert.ok(error instanceof LlmError)
       assert.equal(error.code, 'RATE_LIMIT')
@@ -740,21 +777,25 @@ test('select: Claude per-model cooldowns stay isolated and respect model-scoped 
   assert.equal((sonnetChunks[0] as { text: string }).text, 'a1/claude-sonnet-5')
   assert.equal(health.isMemberAvailable('claude', 'a1', 'claude-opus-5'), false)
 
-  // Subsequent Opus call still respects the 4h model-scoped reset despite remaining usage.
+  // Later requests get one more try whenever that check may be made again.
   t.mock.timers.tick(10 * 60_000)
-  await assert.rejects(
-    collect(pool.stream({ provider: 'claude', model: 'claude-opus-5', messages: [] })),
-    (error: unknown) => {
-      assert.ok(error instanceof LlmError)
-      assert.equal(error.code, 'RATE_LIMIT')
-      assert.equal(error.failure.providerRetryAfterMs, opusResetMs - 10 * 60_000)
-      return true
-    },
-  )
-  assert.equal(claude.calls, 2, 'Opus was not re-called while its model-scoped reset was active')
+  for (const sinceRetryMs of [0, RECHECK_SPACING_MS]) {
+    t.mock.timers.tick(sinceRetryMs)
+    await assert.rejects(
+      collect(pool.stream({ provider: 'claude', model: 'claude-opus-5', messages: [] })),
+      (error: unknown) => {
+        assert.ok(error instanceof LlmError)
+        assert.equal(error.code, 'RATE_LIMIT')
+        assert.equal(error.failure.providerRetryAfterMs, opusResetMs - sinceRetryMs)
+        return true
+      },
+    )
+    assert.equal(claude.calls, 4, 'Opus is retried once and not re-called right after its rejection')
+  }
 })
 
 test('stream: 41h 429 reports genuine ~41h hint on first and subsequent exhaustion while re-probing after 1h', async t => {
+  t.mock.method(Math, 'random', () => 0)
   const now = Date.now()
   t.mock.timers.enable({ apis: ['Date'], now })
   const longResetMs = 41 * 3_600_000
@@ -798,6 +839,7 @@ test('stream: 41h 429 reports genuine ~41h hint on first and subsequent exhausti
 })
 
 test('stream: exhausted reports earliest applicable recovery across members even with shorter same-member blocker', async t => {
+  t.mock.method(Math, 'random', () => 0)
   const now = Date.now()
   t.mock.timers.enable({ apis: ['Date'], now })
   const codex = new FakeAdapter(() => serveOk())
@@ -819,7 +861,7 @@ test('stream: exhausted reports earliest applicable recovery across members even
   assert.equal(codex.calls, 0)
 })
 
-test('select: all quota-parked members confirmed 100% without credits return actionable QUOTA without adapter calls', async () => {
+test('select: all quota-parked members confirmed 100% without credits return an actionable wait without adapter calls', async () => {
   for (const parkMs of [41 * 3_600_000, 90_000]) {
     const codex = new FakeAdapter(() => serveOk('should not run'))
     const { pool, health, warnings } = makePool({ codex }, {
@@ -836,7 +878,8 @@ test('select: all quota-parked members confirmed 100% without credits return act
     })
     await assert.rejects(collect(pool.stream(OPTIONS)), (error: unknown) => {
       assert.ok(error instanceof LlmError)
-      assert.equal(error.code, 'QUOTA')
+      assert.equal(error.code, 'RATE_LIMIT')
+      assertWaitsUntilReset(error, 3 * 24 * 60 * 60_000)
       assert.match(error.message, /exhausted subscription quota/)
       assert.match(error.message, /Settings > Subscriptions/)
       return true
@@ -864,12 +907,19 @@ test('select: non-quota cooldowns stay meaningful even when another member is qu
     })
     await assert.rejects(collect(pool.stream(OPTIONS)), (error: unknown) => {
       assert.ok(error instanceof LlmError)
-      assert.equal(error.code, nonQuota.reason)
+      // A rejected login never recovers by itself, so the other account's reset decides.
+      assert.equal(error.code, nonQuota.reason === 'AUTH' ? 'RATE_LIMIT' : nonQuota.reason)
       return true
     })
     assert.equal(codex.calls, 0)
   }
 })
+
+/** The wait ends 2 to 12 seconds after the reset; the test itself may take a moment. */
+function assertWaitsUntilReset(error: LlmError, resetInMs: number): void {
+  const waitMs = error.failure.providerRetryAfterMs
+  assert.ok(waitMs !== undefined && waitMs > resetInMs && waitMs <= resetInMs + 12_000, String(waitMs))
+}
 
 /** Usage fetchers reading a mutable snapshot, keyed by provider or provider/account. */
 function usageFetchers(data: Record<string, ProviderUsage>) {
@@ -961,7 +1011,8 @@ for (const strategy of ['priority', 'quota_aware', 'quota_normalized'] as const)
     }) })
     await assert.rejects(collect(pool.stream(OPTIONS)), (error: unknown) => {
       assert.ok(error instanceof LlmError)
-      assert.equal(error.code, 'QUOTA')
+      assert.equal(error.code, 'RATE_LIMIT')
+      assertWaitsUntilReset(error, 60_000)
       assert.match(error.message, /all currently usable accounts.*exhausted subscription quota/)
       assert.match(error.message, /no remaining Codex credits/)
       assert.match(error.message, /Settings > Subscriptions/)
@@ -1314,7 +1365,8 @@ test('stream: an empty first stream counts as a transient failure', async () => 
   assert.equal((chunks[0] as { text: string }).text, 'a2')
 })
 
-test('stream: an exhausted pool throws RATE_LIMIT with the earliest recovery hint', async () => {
+test('stream: an exhausted pool throws RATE_LIMIT with the earliest recovery hint', async t => {
+  t.mock.method(Math, 'random', () => 0)
   const codex = new FakeAdapter((_options, account) =>
     serveFail(new LlmError(account, 'RATE_LIMIT', {
       providerRetryAfterMs: account === 'a1' ? 42_000 : 90_000,
@@ -1335,6 +1387,7 @@ test('stream: an exhausted pool throws RATE_LIMIT with the earliest recovery hin
 })
 
 test('Google pool skips exhausted accounts across models and preserves monthly allowance guidance', async t => {
+  t.mock.method(Math, 'random', () => 0)
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
   const provider = 'google-ai-ultra'
   const waitSeconds = 3 * 86_400 + 4 * 3600
@@ -1435,7 +1488,7 @@ test('stream: a pool whose every member is already cooling reports the cooling r
   assert.equal(codex.calls, 0)
 })
 
-test('stream: a mixed failover keeps the last member\'s code with the cooling member\'s recovery hint', async () => {
+test('stream: a mixed failover keeps the last member\'s code and names no wait while that member can serve', async () => {
   const codex = new FakeAdapter((_options, account) =>
     serveFail(account === 'a1'
       ? new LlmError('quota', 'QUOTA', { providerRetryAfterMs: 300_000 })
@@ -1446,8 +1499,8 @@ test('stream: a mixed failover keeps the last member\'s code with the cooling me
     (error: unknown) => {
       assert.ok(error instanceof LlmError)
       assert.equal(error.code, 'TRANSPORT')
-      assert.ok((error.failure.providerRetryAfterMs ?? 0) > 0, 'a1\'s quota cooldown still yields the hint')
-      assert.match(error.message, /last codex\/a2\/m \(TRANSPORT: socket hang up\); earliest member recovers in (5m00s|4m5\ds)/)
+      assert.equal(error.failure.providerRetryAfterMs, undefined, 'a dropped connection does not keep a2 from serving the next attempt')
+      assert.match(error.message, /last codex\/a2\/m \(TRANSPORT: socket hang up\)$/)
       return true
     },
   )
@@ -1685,6 +1738,7 @@ for (const cooldown of [true, false]) test(`stream: account-wide limits block pr
 })
 
 test('stream: with cooldown disabled the host gets the earliest upstream deadline, even after slow failover', async t => {
+  t.mock.method(Math, 'random', () => 0)
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
   for (const firstWait of [42_000, 41 * 3_600_000]) {
     const codex = new FakeAdapter((_, account) => {

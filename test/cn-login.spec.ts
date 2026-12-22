@@ -31,6 +31,7 @@ import {
   qwenSessionFromKey,
   refreshQwen,
 } from '../src/auth/qwen.js'
+import { OAuthEndpointError } from '../src/providers/common.js'
 import { isGlmPermanentRefreshError, mintKey, refreshGlm, startGlmLogin } from '../src/auth/zcode.js'
 import { accountKeyOf, listAccounts, saveAccountSession } from '../src/auth/store.js'
 import type { GlmSession, KimiSession, QwenSession } from '../src/auth/store.js'
@@ -131,10 +132,16 @@ test('kimi: refresh posts the rotating grant and keeps the account', async () =>
   assert.equal(body.get('client_id'), '17e5f671-d194-4dfb-9706-5516cb48c098')
 })
 
-test('kimi: 401 and invalid_grant are permanent refresh failures', async () => {
-  const { fetchFn } = stubFetch({ [KIMI_TOKEN]: [{ status: 401, body: { error: 'invalid_grant' } }] })
-  const error = await refreshKimi({ accessToken: 'a', refreshToken: 'r', expiresAt: 1 }, fetchFn).catch(value => value)
-  assert.equal(isKimiPermanentRefreshError(error), true)
+test('kimi: only invalid_grant is a permanent refresh failure, whatever the HTTP status', async () => {
+  for (const [status, code, permanent] of [
+    [400, 'invalid_grant', true], [401, 'invalid_grant', true], [403, 'invalid_grant', true],
+    [401, undefined, false], [403, undefined, false], [401, 'invalid_client', false], [500, undefined, false],
+  ] as const) {
+    const { fetchFn } = stubFetch({ [KIMI_TOKEN]: [{ status, body: { error: code } }] })
+    const error: unknown = await refreshKimi({ accessToken: 'a', refreshToken: 'r', expiresAt: 1 }, fetchFn).catch((reason: unknown) => reason)
+    assert.ok(error instanceof OAuthEndpointError, `HTTP ${status} ${code}`)
+    assert.deepEqual([error.status, error.oauthCode, isKimiPermanentRefreshError(error)], [status, code, permanent])
+  }
 })
 
 test('qwen-platform: the key product type selects the endpoint', () => {

@@ -10,6 +10,7 @@
  */
 import type { GlmSession } from '../auth/store.js'
 import { proxiedFetch } from '../http.js'
+import { EmptyCatalogError, oauthEndpointError } from './common.js'
 import type { FetchFn } from './common.js'
 
 /** OpenAI-compatible API root per station (no `/api/paas/v4` suffix). */
@@ -34,9 +35,9 @@ export async function fetchGlmModels(
     headers: { 'authorization': `Bearer ${session.accessToken}`, 'accept': 'application/json' },
     ...signal === undefined ? {} : { signal },
   })
-  if (!response.ok) throw new Error(`GLM model discovery failed (HTTP ${String(response.status)})`)
-  const body = await response.json() as { data?: unknown }
-  const rows = Array.isArray(body.data) ? body.data : []
+  if (!response.ok) throw await oauthEndpointError(response, 'GLM models endpoint')
+  const { data: rows } = await response.json() as { data?: unknown }
+  if (!Array.isArray(rows)) throw new Error('GLM models endpoint returned no data array')
   const ids: string[] = []
   const seen = new Set<string>()
   for (const row of rows) {
@@ -47,6 +48,6 @@ export async function fetchGlmModels(
     seen.add(id)
     ids.push(id)
   }
-  if (ids.length === 0) throw new Error('GLM model discovery returned no coding-plan models')
+  if (ids.length === 0) throw new EmptyCatalogError('GLM models endpoint returned no coding-plan models')
   return ids
 }

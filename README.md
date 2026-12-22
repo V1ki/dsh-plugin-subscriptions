@@ -84,7 +84,7 @@ The `video_generate` tool plays generated MP4 clips inline:
 
 > Google AI Ultra can sign in with the built-in Desktop OAuth client. For a custom client, the plugin checks **Settings → Subscriptions → Google AI Ultra → Edit OAuth override**, then `config.googleAiUltra`, then `GOOGLE_AI_ULTRA_CLIENT_ID` and `GOOGLE_AI_ULTRA_CLIENT_SECRET`, and finally the built-in client. Each override layer requires both fields. Clearing the Settings override uses the next configured layer or the built-in client. See [Configuration and storage](docs/configuration-and-storage.md#googleaiultra-options).
 
-Only logged-in providers appear in the model picker; catalogs refresh on login/logout, on startup (skipping snapshots newer than 5 minutes), every 60 minutes, or on demand via **Edit model list → Refresh**. Vision-capable models declare `['text', 'image']` input modalities and translate image attachments to each provider's wire format.
+Only logged-in providers appear in the model picker; catalogs refresh on login/logout, on startup (skipping snapshots newer than 5 minutes), every 60 minutes, or on demand via **Edit model list → Refresh**. The last good catalog [stays in use](docs/providers.md#model-lists-and-failed-lookups) until a new one has loaded. Vision-capable models declare `['text', 'image']` input modalities and translate image attachments to each provider's wire format.
 
 ### Built-in tools
 

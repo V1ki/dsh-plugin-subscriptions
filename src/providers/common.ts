@@ -9,6 +9,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import {
   CONTEXT_WINDOW_EXCEEDED_CODE,
+  errorChain,
   isContextWindowExceededError,
   isQuotaExceededError,
   LlmError,
@@ -222,15 +223,14 @@ export async function httpLlmError(
 }
 
 /**
- * Parse a response's `retry-after` header (seconds) into milliseconds.
+ * The delay a response's `retry-after` header asks for, in seconds or as a date.
  * @param response - the failed response.
- * @returns the delay in ms, or undefined when absent/unusable.
+ * @returns the delay in ms, or undefined when absent, unusable or over.
  */
-function parseRetryAfterMs(response: Response): number | undefined {
-  const retryAfter = response.headers.get('retry-after')
-  if (retryAfter === null) return undefined
-  const seconds = Number(retryAfter)
-  return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : undefined
+export function parseRetryAfterMs(response: Response): number | undefined {
+  const now = Date.now()
+  const instant = retryAfterInstant(response, now)
+  return instant === undefined || instant <= now ? undefined : instant - now
 }
 
 /** An idle watchdog: aborts its signal when no SSE activity arrives within the timeout. */
@@ -297,15 +297,18 @@ export function mapFetchFailure(
   watchdog: IdleWatchdog,
   caller: AbortSignal | undefined,
 ): LlmError {
-  if (watchdog.timedOut()) return new LlmError(`${label} stream idle timeout`, 'TIMEOUT', { cause: error })
+  // A refresh can outlast the idle timer without a stream to be idle; its own error names the cause.
+  if (watchdog.timedOut() && !isRefreshFailure(error)) {
+    return new LlmError(`${label} stream idle timeout`, 'TIMEOUT', { cause: error })
+  }
   if (caller?.aborted === true) return new LlmError(`${label} request aborted by caller`, 'ABORTED', { cause: error })
   if (error instanceof LlmError) return error
   return new LlmError(`${label} request failed`, 'TRANSPORT', { cause: error })
 }
 
-/** OAuth token-endpoint failure carrying the provider's `error` code when it sent one. */
+/** Failure of a token, usage or models endpoint, carrying the provider's `error` code when it sent one. */
 export class OAuthEndpointError extends Error {
-  /** HTTP status of the token endpoint response. */
+  /** HTTP status of the response. */
   readonly status: number
   /** The provider's OAuth `error` code (e.g. `invalid_grant`), when present. */
   readonly oauthCode: string | undefined
@@ -327,22 +330,28 @@ export class OAuthEndpointError extends Error {
   }
 }
 
+/** Whether an endpoint refused the token itself (HTTP 401). */
+export function isUnauthorized(error: unknown): boolean {
+  return error instanceof OAuthEndpointError && error.status === 401
+}
+
 /**
- * Read an OAuth JSON error body into an {@link OAuthEndpointError}. Two body
- * shapes are understood: RFC 6749 (`{ error: "invalid_grant", error_description }`)
- * and the OpenAI API envelope the auth.openai.com token endpoint now answers
- * with (`{ error: { code: "refresh_token_reused", message } }`). The code
+ * Read a JSON error body into an {@link OAuthEndpointError}. Three body
+ * shapes are understood: RFC 6749 (`{ error: "invalid_grant", error_description }`),
+ * the OpenAI API envelope the auth.openai.com token endpoint now answers
+ * with (`{ error: { code: "refresh_token_reused", message } }`), and GitHub's
+ * bare `{ message }`. The code
  * must land in `oauthCode` either way — the permanent-failure classifiers
  * key on it, and an unrecognized shape would keep a dead login forever.
- * @param response - the failed token-endpoint response.
- * @param label - diagnostic prefix naming the provider.
+ * @param response - the failed response.
+ * @param label - diagnostic prefix naming the provider and the endpoint.
  * @returns the error to throw.
  */
 export async function oauthEndpointError(response: Response, label: string): Promise<OAuthEndpointError> {
   let oauthCode: string | undefined
   let detail = ''
   try {
-    const parsed = await response.json() as { error?: unknown; error_description?: unknown }
+    const parsed = await response.json() as { error?: unknown; error_description?: unknown; message?: unknown }
     if (typeof parsed.error === 'string') {
       oauthCode = parsed.error
     } else if (typeof parsed.error === 'object' && parsed.error !== null) {
@@ -351,13 +360,14 @@ export async function oauthEndpointError(response: Response, label: string): Pro
       if (typeof nested.message === 'string') detail = nested.message
     }
     if (typeof parsed.error_description === 'string') detail = parsed.error_description
+    if (detail.length === 0 && typeof parsed.message === 'string') detail = parsed.message
     if (detail.length === 0) detail = oauthCode ?? ''
   } catch {
     // Only swallow error-body parsing: the HTTP status still identifies the failure.
   }
   const message = detail.length > 0
-    ? `${label} token endpoint error (HTTP ${String(response.status)}): ${detail}`
-    : `${label} token endpoint error (HTTP ${String(response.status)})`
+    ? `${label} error (HTTP ${String(response.status)}): ${detail}`
+    : `${label} error (HTTP ${String(response.status)})`
   return new OAuthEndpointError(message, response.status, oauthCode, parseRetryAfterMs(response))
 }
 
@@ -375,7 +385,7 @@ export interface TokenManagerOptions<S extends TimedSession> {
   /** Refresh this long before `expiresAt`. */
   preemptMs: number
   load(): Promise<S | undefined>
-  save(session: S, attempted: S): Promise<void>
+  save(session: S, attempted: S, mayRestore: () => boolean): Promise<void>
   remove(attempted?: S): Promise<void>
   /** Perform the provider's refresh-token grant. */
   refresh(session: S): Promise<S>
@@ -383,19 +393,94 @@ export interface TokenManagerOptions<S extends TimedSession> {
   isPermanent(error: unknown): boolean
   /** Called after a permanent refresh failure deleted the stored session. */
   onRemoved?(): void
+  /** Called once a renewed session is stored, or was found to have replaced one that could not be renewed. */
+  onRenewed?(): void
+}
+
+/**
+ * How long a refresh token stays unused after an attempt that failed. The next
+ * attempt is the first one that a request needs after that, so an outage costs
+ * at most one attempt per interval, whoever asks.
+ */
+const REFRESH_HOLD_MS = 60_000
+/** Ceiling on a token endpoint's own `retry-after`: a wait, never the loss of the account. */
+export const MAX_REFRESH_HOLD_MS = 5 * 60_000
+
+/** How long to leave the refresh token alone after this failure. Every provider's endpoint error names a `retryAfterMs`. */
+function refreshHoldMs(error: unknown): number {
+  const disclosed = error instanceof Error && 'retryAfterMs' in error ? error.retryAfterMs : undefined
+  return Math.min(Math.max(typeof disclosed === 'number' ? disclosed : 0, REFRESH_HOLD_MS), MAX_REFRESH_HOLD_MS)
+}
+
+/**
+ * The refresh grant failed for a reason that does not show the login to be bad:
+ * the network, the token endpoint (403, 429, 5xx), or an answer that cannot be
+ * read. `TRANSPORT` is what this is to the host (temporary, retried) and to the
+ * pool (try another member); the retry delay is when the token may be sent again,
+ * and absent when nothing needs to be sent. The message holds the whole cause
+ * chain, so a `cause` would only repeat it.
+ */
+export class TokenRefreshError extends LlmError {
+  constructor(displayName: string, cause: unknown, retryAfterMs?: number) {
+    super(`${displayName} token refresh failed: ${errorChain(cause)}`, 'TRANSPORT',
+      retryAfterMs === undefined ? {} : { providerRetryAfterMs: retryAfterMs })
+  }
+}
+
+/**
+ * The provider did not renew the login, and only a new one helps. The code is
+ * not `AUTH`, for which DSH shows "API key is invalid" in place of the message.
+ */
+export class LoginRefusedError extends LlmError {
+  constructor(message: string, cause: unknown) {
+    super(`${message}; log in again via Settings → Subscriptions`, 'INVALID_CREDENTIAL', { cause })
+  }
+}
+
+/** Whether a request failed because its account's login could not be renewed, so that a renewal solves it. */
+export function isRefreshFailure(error: unknown): error is TokenRefreshError | LoginRefusedError {
+  return error instanceof TokenRefreshError || error instanceof LoginRefusedError
+}
+
+/** What is left of the last refresh attempt that did not end in a stored session. */
+interface HeldRefresh<S> {
+  /** The session whose refresh token the attempt spent, or may have spent. */
+  attempted: S
+  error: unknown
+  /** Epoch ms before which the token is not sent again. */
+  until: number
+  /** The session the provider did grant, when only storing it failed. */
+  granted?: S
+}
+
+/** A refresh in progress. It goes with its callers, so no session outlives a login change in it. */
+interface RefreshRun<S> {
+  /** The session whose refresh token it is spending. */
+  attempted: S
+  /** The login changed since: what comes of it is not kept. */
+  forgotten?: boolean
 }
 
 /**
  * Per-provider session freshness: loads the stored session, refreshes
  * proactively inside the preempt window or on demand after a 401, and
- * coalesces concurrent refreshes behind one in-flight promise. Permanent
- * refresh failures delete the stored session and surface INVALID_CREDENTIAL
- * with a re-login hint; transient failures fall back to a still-valid token.
+ * coalesces concurrent refreshes behind one in-flight promise. Failures:
+ * - Permanent: delete the stored session and surface a {@link LoginRefusedError}.
+ * - Any other: serve a still-valid access token. Without one, a bare 401 is a
+ *   {@link LoginRefusedError} too, but the session is kept, and everything else,
+ *   including what cannot be told apart, is a temporary {@link TokenRefreshError}.
+ *
+ * Refresh tokens can be single-use, and a dropped connection does not tell
+ * whether the provider already spent this one. An attempt is therefore never
+ * repeated on the spot: its failure answers every caller for
+ * {@link REFRESH_HOLD_MS}. After that the token is sent once more, because only
+ * the provider can tell: it either grants a session or rejects the token, which
+ * is the permanent case. A token that was spent lost its successor with the
+ * answer, and then only a new login helps, whether or not it is sent again.
  */
 export class TokenManager<S extends TimedSession> {
-  private inflight: Promise<S> | undefined
-  /** The session whose refresh token the in-flight refresh is spending. */
-  private attempted: S | undefined
+  private inflight: { run: RefreshRun<S>; result: Promise<S> } | undefined
+  private held: HeldRefresh<S> | undefined
 
   constructor(private readonly options: TokenManagerOptions<S>) {
     this.options = options
@@ -422,11 +507,18 @@ export class TokenManager<S extends TimedSession> {
    * Resolve a usable session, refreshing proactively or on demand.
    * @param forceRefresh - refresh regardless of expiry (used after a 401).
    * @returns the persisted session to send.
-   * @throws LlmError MISSING_CREDENTIAL when logged out, INVALID_CREDENTIAL
-   *   when the refresh grant is permanently rejected.
+   * @throws LlmError MISSING_CREDENTIAL when logged out, LoginRefusedError
+   *   when the provider does not renew the login, TokenRefreshError when the
+   *   refresh failed for now.
    */
   async session(forceRefresh = false): Promise<S> {
+    const { held } = this
     const session = await this.options.load()
+    if (held !== undefined && this.held === held && !isSameLogin(session, held.attempted)) {
+      // Replaced since by a login, or by another process that renewed it.
+      this.held = undefined
+      if (session !== undefined) this.options.onRenewed?.()
+    }
     if (session === undefined) {
       throw new LlmError(
         `dsh-plugin-subscriptions: not logged in to ${this.options.displayName}; `
@@ -434,58 +526,119 @@ export class TokenManager<S extends TimedSession> {
         'MISSING_CREDENTIAL',
       )
     }
-    if (!forceRefresh && session.expiresAt - Date.now() > this.options.preemptMs) {
-      return session
-    }
-    this.inflight ??= this.doRefresh(session).finally(() => {
-      this.inflight = undefined
-    })
+    if (!forceRefresh && this.isFresh(session)) return session
+    this.inflight ??= this.startRefresh(session)
+    const { run, result } = this.inflight
     try {
-      return await this.inflight
+      return await result
     } catch (error) {
       if (this.options.isPermanent(error)) {
         // A re-login may have landed while this refresh was failing: its
         // session carries a different refresh token, and deleting it would
         // log out an account that just signed in. Serve it instead.
-        const attempted = this.attempted
+        const { attempted } = run
         const stored = await this.options.load()
-        if (stored !== undefined && attempted !== undefined && stored.refreshToken !== attempted.refreshToken) {
+        if (stored !== undefined && stored.refreshToken !== attempted.refreshToken) {
           return stored
         }
         await this.options.remove(attempted)
         this.options.onRemoved?.()
-        throw new LlmError(
-          `${this.options.displayName} login expired or was revoked; log in again via Settings → Subscriptions`,
-          'INVALID_CREDENTIAL',
-          { cause: error },
-        )
+        throw new LoginRefusedError(`${this.options.displayName} login expired or was revoked`, error)
       }
       if (error instanceof LlmError && error.code === 'MISSING_CREDENTIAL') throw error
       if (!forceRefresh && session.expiresAt > Date.now()) {
         // Transient refresh failure with a still-valid token: use it.
         return session
       }
+      if (isUnauthorized(error)) {
+        throw new LoginRefusedError(`${this.options.displayName} refused to renew the login (${errorChain(error)})`, error)
+      }
       throw error instanceof LlmError
         ? error
-        : new LlmError(`${this.options.displayName} token refresh failed`, 'AUTH', { cause: error })
+        : new TokenRefreshError(this.options.displayName, error, Math.max((this.held?.until ?? 0) - Date.now(), 1))
     }
   }
 
-  private async doRefresh(session: S): Promise<S> {
+  /** The user asked to try again now: the next caller may send the refresh token, however recent the last failure. */
+  releaseHold(): void {
+    if (this.held !== undefined) this.held.until = 0
+  }
+
+  /** The login changed: whatever an earlier refresh left behind belongs to the old one. */
+  forget(): void {
+    this.held = undefined
+    if (this.inflight !== undefined) this.inflight.run.forgotten = true
+  }
+
+  private startRefresh(session: S): { run: RefreshRun<S>; result: Promise<S> } {
+    const run: RefreshRun<S> = { attempted: session }
+    return { run, result: this.doRefresh(run).finally(() => { this.inflight = undefined }) }
+  }
+
+  private isFresh(session: S): boolean {
+    return session.expiresAt - Date.now() > this.options.preemptMs
+  }
+
+  private async doRefresh(run: RefreshRun<S>): Promise<S> {
+    const session = run.attempted
     // A concurrent caller may have refreshed while this one waited: re-read
     // the store and skip the round trip when the stored session is fresh.
     const current = await this.options.load()
-    if (current !== undefined
-      && current.accessToken !== session.accessToken
-      && current.expiresAt - Date.now() > this.options.preemptMs) {
-      return current
+    if (current !== undefined && current.accessToken !== session.accessToken && this.isFresh(current)) return current
+    let attempted = current ?? session
+    run.attempted = attempted
+    const held = isSameLogin(attempted, this.held?.attempted) ? this.held : undefined
+    if (held !== undefined && held.until > Date.now()) throw held.error
+    if (held?.granted !== undefined) {
+      // That grant has spent the token: store its session instead of sending the token again.
+      attempted = await this.store(held.granted, run)
+      if (this.isFresh(attempted)) return attempted
+      // It was kept for too long, and is renewed with its own refresh token.
     }
-    const attempted = current ?? session
-    this.attempted = attempted
-    const next = await this.options.refresh(attempted)
-    await this.options.save(next, attempted)
-    return next
+    let granted: S
+    try {
+      granted = await this.options.refresh(attempted)
+    } catch (error) {
+      this.hold(run, { attempted, error, until: Date.now() + refreshHoldMs(error) })
+      throw error
+    }
+    return this.store(granted, run)
   }
+
+  private hold(run: RefreshRun<S>, held: HeldRefresh<S>): void {
+    if (!run.forgotten) this.held = held
+  }
+
+  /** Persist a session the provider granted; one that cannot be persisted now is kept for the next caller. */
+  private async store(granted: S, run: RefreshRun<S>): Promise<S> {
+    const { attempted } = run
+    try {
+      // Another process that sent the same single-use token was rejected, and may have
+      // removed the login that this grant renews. Only a logout is final.
+      await this.options.save(granted, attempted, () => !run.forgotten)
+    } catch (cause) {
+      if (cause instanceof LlmError) {
+        // The store says that the login changed meanwhile. A new one serves in
+        // its place, or the pool would block that for the error of the old one.
+        const current = await this.options.load()
+        if (current === undefined) throw cause
+        run.attempted = current
+        return current
+      }
+      const error = new TokenRefreshError(this.options.displayName, new Error('the renewed login could not be saved', { cause }))
+      // Nothing is sent to try again, so there is nothing to wait for.
+      this.hold(run, { attempted, error, until: 0, granted })
+      throw error
+    }
+    run.attempted = granted
+    this.held = undefined
+    this.options.onRenewed?.()
+    return granted
+  }
+}
+
+function isSameLogin(left: TimedSession | undefined, right: TimedSession | undefined): boolean {
+  return left?.accessToken === right?.accessToken && left?.refreshToken === right?.refreshToken
 }
 
 /** Fetch signature adapters accept for discovery calls (injectable for tests). */
@@ -592,6 +745,8 @@ export interface ProviderUsage {
   supported: boolean
   /** Usage windows in display order. */
   windows?: UsageWindow[]
+  /** True when the provider also reported a limit that could not be read, or an unknown one that is used up, so `windows` may be missing one. */
+  partial?: true
   /** Plan name the usage endpoint reported, when present. */
   plan?: string
   /** Remaining purchased Codex credits, when `wham/usage` discloses them. */
@@ -731,11 +886,17 @@ export async function discoverAcrossAccounts(
 /** Skip scheduled refreshes when the last successful catalog is this recent. */
 export const DISCOVERY_TTL_MS = 5 * 60_000
 
+/** A lookup that failed after this long, well below every caller's time limit, is not repeated for {@link SLOW_DISCOVERY_PAUSE_MS}. */
+const SLOW_DISCOVERY_MS = 2_500
+const SLOW_DISCOVERY_PAUSE_MS = 60_000
+
 /** A durable snapshot of one provider's discovered catalog. */
 export interface CatalogSnapshot {
   /** Epoch milliseconds of the successful fetch that produced it. */
   at: number
   models: DiscoveredModel[]
+  /** The account it was listed for, where the store entry itself does not say so. */
+  account?: string
 }
 
 /** The durable half of a {@link ModelCatalogCache} (the models.json store). */
@@ -758,7 +919,14 @@ export interface CatalogPersistence {
  * refreshes; `resolveModel` uses {@link resolve}, which serves the last-known
  * catalog and only awaits the fetch when nothing is known yet. An optional {@link CatalogPersistence} seeds the
  * last-known state across restarts and receives every successful fetch. A 401
- * that still fails after a forced token refresh must call {@link invalidate}.
+ * that still fails after a forced token refresh drops the catalog. A manual
+ * refresh calls {@link expire}, which forgets nothing.
+ *
+ * A refusal ({@link isCatalogRefusal}) is an answer as well and stays valid for
+ * the same TTL, or every request without a catalog would ask for it again. So
+ * does a lookup that failed only after some seconds, for a minute, or one
+ * request would sit through the time limit several times. A 401 does not: it
+ * clears the catalog, and may be over soon.
  */
 export class ModelCatalogCache {
   private entry: CatalogSnapshot | undefined
@@ -769,6 +937,12 @@ export class ModelCatalogCache {
   private seedDisabled = false
   /** Bumped by {@link invalidate} so a loser in-flight fetch cannot write back. */
   private generation = 0
+  /** Set by {@link expire} until a fetch succeeds. */
+  private expired = false
+  /** Why the latest fetch failed, and until when that stands without asking again. Unset once one succeeds. */
+  private lastFailure: { error: unknown; until: number } | undefined
+  /** When a token renewed for this catalog was refused all the same. */
+  private renewedInVainAt: number | undefined
 
   constructor(
     private readonly persistence?: CatalogPersistence,
@@ -781,8 +955,39 @@ export class ModelCatalogCache {
    * @returns the cached models, or `undefined` when absent or stale.
    */
   cached(): readonly DiscoveredModel[] | undefined {
-    if (this.entry === undefined || Date.now() - this.entry.at >= this.ttlMs) return undefined
+    if (this.entry === undefined || this.expired || Date.now() - this.entry.at >= this.ttlMs) return undefined
     return this.entry.models
+  }
+
+  /** Treat the known catalog as stale, however recent: the next refresh asks the provider, and it stays in use until that succeeds. */
+  expire(): void {
+    this.expired = true
+    this.lastFailure = undefined
+  }
+
+  /** Why no catalog is known. Undefined while one is known and before any lookup. */
+  failure(): unknown {
+    return this.entry === undefined ? this.lastFailure?.error : undefined
+  }
+
+  /** Why the latest lookup failed or has no answer yet, whether or not an earlier catalog is still in use. */
+  latestFailure(): unknown {
+    return this.lastFailure?.error ?? (this.inflight === undefined ? undefined : new Error('no answer yet'))
+  }
+
+  /** The login works again: a lookup that failed because it did not is no longer a reason for anything. */
+  noteLoginRenewed(): void {
+    if (isMissingOrInvalidCredential(this.lastFailure?.error)) this.lastFailure = undefined
+  }
+
+  /** Whether a 401 may force a token refresh: not again soon after one that did not help. */
+  mayRenewLogin(): boolean {
+    return this.renewedInVainAt === undefined || Date.now() - this.renewedInVainAt >= this.ttlMs
+  }
+
+  /** The renewed token was refused as well. */
+  noteRenewedInVain(): void {
+    this.renewedInVainAt = Date.now()
   }
 
   /**
@@ -817,17 +1022,31 @@ export class ModelCatalogCache {
   /** Run (or join) the single in-flight fetch, updating memory and disk on success. */
   private refresh(fetcher: () => Promise<DiscoveredModel[] | undefined>): Promise<DiscoveredModel[] | undefined> {
     if (this.inflight !== undefined) return this.inflight
+    if (this.lastFailure !== undefined && this.lastFailure.until > Date.now()) return Promise.reject(this.lastFailure.error)
     const gen = this.generation
+    const startedAt = Date.now()
     const pending = fetcher()
       .then((models) => {
         if (models === undefined || this.generation !== gen) return models
         const changed = this.entry === undefined || JSON.stringify(this.entry.models) !== JSON.stringify(models)
         const snapshot: CatalogSnapshot = { at: Date.now(), models }
         this.entry = snapshot
+        this.expired = false
+        this.lastFailure = undefined
+        this.renewedInVainAt = undefined
         // Write-through is fire-and-forget: a failed save only costs durability.
         void this.persistence?.save(snapshot).catch(() => undefined)
         if (changed) this.onChanged?.()
         return models
+      }, (error: unknown) => {
+        if (this.generation === gen) {
+          const now = Date.now()
+          // A 401 can be over soon. Asking again renews no token, so the next request may.
+          this.lastFailure = { error, until: isCatalogRefusal(error) && !isUnauthorized(error) ? now + this.ttlMs
+            : now - startedAt >= SLOW_DISCOVERY_MS ? now + SLOW_DISCOVERY_PAUSE_MS : 0 }
+          if (isUnauthorized(error)) this.drop()
+        }
+        throw error
       })
       .finally(() => {
         if (this.generation === gen) this.inflight = undefined
@@ -879,11 +1098,17 @@ export class ModelCatalogCache {
     }
   }
 
-  /** Drop the cached catalog (e.g. after a 401 proved the credential changed). */
+  /** Forget everything about the account's catalog: its login changed. */
   invalidate(): void {
     this.generation += 1
-    this.entry = undefined
+    this.lastFailure = undefined
+    this.renewedInVainAt = undefined
     this.inflight = undefined
+    this.drop()
+  }
+
+  private drop(): void {
+    this.entry = undefined
     this.seedDisabled = true
     void this.persistence?.clear().catch(() => undefined)
   }
@@ -905,41 +1130,135 @@ export function isDiscoveryAborted(error: unknown, signal?: AbortSignal): boolea
     && (error.name === 'AbortError' || error.name === 'TimeoutError')
 }
 
+/** The provider answered with a list that has no usable model, such as for an account without a plan. */
+export class EmptyCatalogError extends Error {}
+
 /**
- * Whether discovery failed because the access token was rejected. After
- * {@link discoverOrRetryAuth} this means the token was rejected AGAIN right
- * after a forced refresh: the login is dead server-side (revoked) even though
- * the refresh grant still answers, so the store keeps the session.
+ * Whether a failed lookup is the provider's definite answer about this
+ * account's list, so that asking again soon is pointless: no models, no access
+ * (403), no such list (404), or a refused login (401, which
+ * {@link discoverOrRetryAuth} lets through once a renewed token did not help).
  */
-export function isDiscoveryAuthFailure(error: unknown): boolean {
-  return (error instanceof OAuthEndpointError && error.status === 401)
-    || (error instanceof LlmError && error.code === 'AUTH')
+export function isCatalogRefusal(error: unknown): boolean {
+  if (error instanceof EmptyCatalogError) return true
+  if (!(error instanceof Error) || !('status' in error)) return false
+  // A 403 that says when to come back is a rate limit.
+  return error.status === 401 || error.status === 404
+    || error.status === 403 && !('retryAfterMs' in error && error.retryAfterMs !== undefined)
+}
+
+/** A failure that names an account the way Settings does, which can be an email address. */
+export class AccountError extends LlmError {
+  /** The message without that name. */
+  readonly unnamed: string
+
+  /** @param describe - builds the message around what the account is called in it. */
+  constructor(describe: (account: string) => string, provider: string, account: string, ...rest: LlmErrorDetails) {
+    super(describe(`${provider}/${account}`), ...rest)
+    this.unnamed = describe(`a ${provider} account`)
+  }
+}
+type LlmErrorDetails = ConstructorParameters<typeof LlmError> extends [string, ...infer Rest] ? Rest : never
+
+/**
+ * An error as a model may read it: DSH hands the text of a rejected
+ * `resolveModel` to the running model as a tool result, and so to its provider.
+ */
+export function withoutAccountNames(error: unknown): unknown {
+  if (!(error instanceof LlmError)) return error
+  const cause = withoutAccountNames(error.cause)
+  if (error instanceof AccountError) return llmErrorFromFailure({ ...error.failure, message: error.unnamed }, { cause })
+  return cause === error.cause ? error : llmErrorFromFailure(error.failure, { cause })
+}
+
+/** The provider refuses to list models for an account, so that a model missing from the built-in list is not available there. */
+export class CatalogRefusedError extends AccountError {
+  constructor(provider: string, account: string, cause: unknown) {
+    super(name => `The provider lists no models for ${name}: ${errorChain(cause)}`, provider, account, 'NO_ADAPTER', { cause })
+  }
 }
 
 /**
- * Run a catalog fetch, retrying once after a forced token refresh when the
- * first attempt is a 401/AUTH. Only {@link ModelCatalogCache.invalidate}s
- * when the retry is also an auth failure, so a refresh race cannot erase
+ * An account's model list could not be loaded and no earlier one is known, so
+ * nothing can be said about the requested model. `TRANSPORT` is what this is to
+ * the host (temporary, retried) and to the pool (try another member, no cooldown).
+ */
+export class CatalogUnavailableError extends AccountError {
+  /** @param account - the account as Settings shows it. */
+  constructor(provider: string, account: string, cause: unknown) {
+    const retryAfterMs = cause instanceof LlmError ? cause.failure.providerRetryAfterMs
+      : cause instanceof OAuthEndpointError ? cause.retryAfterMs : undefined
+    super(name => `The model list of ${name} could not be loaded: ${errorChain(cause)}`, provider, account, 'TRANSPORT', {
+      cause, ...retryAfterMs === undefined ? {} : { providerRetryAfterMs: retryAfterMs },
+    })
+  }
+}
+
+/**
+ * What a request reports when it needs an account's list and none is known.
+ * @param account - the account as Settings shows it.
+ * @returns undefined when the account is logged out, which is no failed lookup.
+ */
+export function catalogError(provider: string, account: string, cause: unknown): LlmError | undefined {
+  if (cause instanceof LlmError && cause.code === 'MISSING_CREDENTIAL') return undefined
+  if (cause instanceof LoginRefusedError) return cause
+  if (isUnauthorized(cause)) {
+    return new AccountError(name => `The provider rejects the login of ${name} (${errorChain(cause)}); log in again via Settings → Subscriptions`,
+      provider, account, 'INVALID_CREDENTIAL', { cause })
+  }
+  return isCatalogRefusal(cause) ? new CatalogRefusedError(provider, account, cause) : new CatalogUnavailableError(provider, account, cause)
+}
+
+/** Whether an account could not be tried for a passing reason, so that a retry may solve it. */
+export function isPassingFailure(error: unknown): boolean {
+  return error instanceof CatalogUnavailableError || error instanceof TokenRefreshError
+}
+
+/** Of several accounts' failures the one to report: a retry may solve the first kind, the user the second. */
+export function decisiveFailure(errors: readonly unknown[]): LlmError | undefined {
+  const rank = (error: unknown): number => isPassingFailure(error) ? 0
+    : isMissingOrInvalidCredential(error) ? 1 : error instanceof CatalogRefusedError ? 2 : -1
+  return errors.filter((error): error is LlmError => rank(error) >= 0).sort((left, right) => rank(left) - rank(right))[0]
+}
+
+/**
+ * What to list after a lookup failed for a temporary reason: the last list the
+ * account loaded, or undefined for the caller's built-in one.
+ */
+export function catalogAfterFailure(
+  catalog: ModelCatalogCache,
+  provider: string,
+  error: unknown,
+  onWarn?: (message: string) => void,
+): readonly DiscoveredModel[] | undefined {
+  const known = catalog.lastKnown()
+  onWarn?.(`${provider} model discovery failed; using the ${known === undefined ? 'built-in' : 'last discovered'} catalog (${errorChain(error)})`)
+  return known
+}
+
+/**
+ * Run a catalog fetch, and once more with a renewed token when it is answered
+ * with a 401. Nothing else says that the token is bad. No refresh is forced for
+ * a while after one that did not help. The {@link ModelCatalogCache} this runs
+ * in drops its list on the 401 that is left, so a refresh race cannot erase
  * last-known capability metadata.
  */
-export async function discoverOrRetryAuth<T>(
-  session: (forceRefresh?: boolean) => Promise<unknown>,
+export async function discoverOrRetryAuth<S, T>(
+  session: (forceRefresh?: boolean) => Promise<S>,
   catalog: ModelCatalogCache,
-  run: () => Promise<T>,
+  run: (session: S) => Promise<T>,
 ): Promise<T> {
   try {
-    return await run()
+    return await run(await session())
   } catch (error: unknown) {
-    if (isMissingOrInvalidCredential(error) || !isDiscoveryAuthFailure(error)) throw error
-    try {
-      await session(true)
-      return await run()
-    } catch (retryError: unknown) {
-      if (!isMissingOrInvalidCredential(retryError) && isDiscoveryAuthFailure(retryError)) {
-        catalog.invalidate()
-      }
-      throw retryError
-    }
+    if (!isUnauthorized(error) || !catalog.mayRenewLogin()) throw error
+  }
+  const renewed = await session(true)
+  try {
+    return await run(renewed)
+  } catch (error: unknown) {
+    if (isUnauthorized(error)) catalog.noteRenewedInVain()
+    throw error
   }
 }
 

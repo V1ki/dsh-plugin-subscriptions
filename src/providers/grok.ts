@@ -21,14 +21,16 @@ import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { resolveImages } from '../translate/resolved.js'
 import { streamResponses, toResponsesInput, toResponsesTools } from '../translate/responses.js'
 import type { ResponsesRequestInput } from '../translate/responses.js'
+import { AccountCatalogs } from './account-catalogs.js'
 import {
   httpLlmError,
   idleWatchdog,
   mapFetchFailure,
   mergeReasoning,
-  ModelCatalogCache,
   discoverAcrossAccounts,
+  catalogAfterFailure,
   discoverOrRetryAuth,
+  EmptyCatalogError,
   isDiscoveryAborted,
   isMissingOrInvalidCredential,
   oauthEndpointError,
@@ -109,7 +111,7 @@ let discoveryCache: GrokDiscovery | undefined
 export async function grokDiscovery(): Promise<GrokDiscovery> {
   if (discoveryCache !== undefined) return discoveryCache
   const response = await proxiedFetch(GROK_DISCOVERY_URL)
-  if (!response.ok) throw await oauthEndpointError(response, 'grok OIDC discovery')
+  if (!response.ok) throw await oauthEndpointError(response, 'grok OIDC discovery endpoint')
   const document = await response.json() as {
     authorization_endpoint?: string
     token_endpoint?: string
@@ -259,7 +261,7 @@ export async function exchangeGrokCode(
       403,
     )
   }
-  if (!response.ok) throw await oauthEndpointError(response, 'grok')
+  if (!response.ok) throw await oauthEndpointError(response, 'grok token endpoint')
   return grokSession(await response.json() as GrokTokenResponse, discovery.tokenEndpoint)
 }
 
@@ -278,7 +280,7 @@ export async function refreshGrok(session: GrokSession): Promise<GrokSession> {
       refresh_token: session.refreshToken,
     }).toString(),
   })
-  if (!response.ok) throw await oauthEndpointError(response, 'grok')
+  if (!response.ok) throw await oauthEndpointError(response, 'grok token endpoint')
   const next = grokSession(await response.json() as GrokTokenResponse, session.tokenEndpoint, session.refreshToken)
   return {
     ...next,
@@ -349,7 +351,7 @@ export async function fetchGrokUsage(
     },
     ...signal === undefined ? {} : { signal },
   })
-  if (!response.ok) throw await oauthEndpointError(response, 'grok billing')
+  if (!response.ok) throw await oauthEndpointError(response, 'grok billing endpoint')
   const payload = await response.json() as { config?: GrokBillingConfig | null; subscriptionTier?: string }
   const config = typeof payload.config === 'object' && payload.config !== null ? payload.config : {}
   const windows: UsageWindow[] = []
@@ -504,7 +506,7 @@ export async function fetchGrokCliCatalog(
     },
     ...signal === undefined ? {} : { signal },
   })
-  if (!response.ok) throw await oauthEndpointError(response, 'grok CLI catalog')
+  if (!response.ok) throw await oauthEndpointError(response, 'grok CLI models endpoint')
   const payload = await response.json() as { data?: GrokCliWireModel[] }
   if (!Array.isArray(payload.data)) throw new Error('grok CLI catalog returned no data array')
   const catalog = new Map<string, GrokCliModelMeta>()
@@ -596,7 +598,7 @@ export async function fetchGrokModels(
       return undefined
     }),
   ])
-  if (!response.ok) throw await oauthEndpointError(response, 'grok models')
+  if (!response.ok) throw await oauthEndpointError(response, 'grok models endpoint')
   const payload = await response.json() as { data?: { id?: string }[] }
   if (!Array.isArray(payload.data)) throw new Error('grok models endpoint returned no data array')
   const seen = new Set<string>()
@@ -615,7 +617,7 @@ export async function fetchGrokModels(
   // An empty catalog from a 200 response is treated as a discovery failure so
   // the adapter falls back to the static catalog instead of vanishing from
   // the picker.
-  if (discovered.length === 0) throw new Error('grok models endpoint returned an empty catalog')
+  if (discovered.length === 0) throw new EmptyCatalogError('grok models endpoint returned an empty catalog')
   return discovered
 }
 
@@ -705,69 +707,25 @@ function grokContextBounds(
 
 /** Grok wire adapter: one instance serves the `grok` provider route. */
 export class GrokAdapter extends LlmAdapter {
-  private readonly catalog: ModelCatalogCache
-  /** In-memory catalogs for non-default accounts (the persisted cache is the default's). */
-  private readonly accountCatalogs = new Map<string, ModelCatalogCache>()
-  private accountCatalogsInvalidated = false
-  private readonly invalidatedAccounts = new Set<string>()
-  /** Account whose snapshot currently lives in {@link catalog}; cleared on default change. */
-  private catalogOwner: string | undefined
+  readonly catalogs: AccountCatalogs
 
   constructor(private readonly options: GrokAdapterOptions) {
     super()
-    this.catalog = new ModelCatalogCache(options.catalogStore, undefined, options.onCatalogChanged)
+    this.catalogs = new AccountCatalogs(options)
   }
 
   /** Discovery fetcher: resolves the session through the refresh-aware path. */
-  private async fetchCatalog(account?: string, signal?: AbortSignal): Promise<DiscoveredModel[]> {
-    const lastKnown = account === undefined || account === await this.options.tokens.defaultAccount()
-      ? this.catalog.lastKnown()
-      : this.accountCatalogs.get(account)?.lastKnown()
-    return fetchGrokModels(
-      await this.options.tokens.session(account),
-      this.options.fetchFn,
-      this.options.onWarn,
-      lastKnown,
-      signal,
+  private async fetchCatalog(account: string, signal = AbortSignal.timeout(DISCOVERY_TIMEOUT_MS)): Promise<DiscoveredModel[]> {
+    const catalog = await this.catalogs.for(account)
+    return discoverOrRetryAuth(
+      force => this.options.tokens.session(account, force), catalog,
+      session => fetchGrokModels(session, this.options.fetchFn, this.options.onWarn, catalog.lastKnown(), signal),
     )
   }
 
   /** Drop cached catalogs after login/logout so the next list does not reuse a stale plan. */
-  clearAccountCatalog(account?: string): void {
-    if (account === undefined) { this.accountCatalogsInvalidated = true; this.invalidatedAccounts.clear() }
-    else this.invalidatedAccounts.add(account)
-    if (account === undefined) {
-      for (const cache of this.accountCatalogs.values()) cache.invalidate()
-      this.accountCatalogs.clear()
-    } else {
-      this.accountCatalogs.get(account)?.invalidate()
-      this.accountCatalogs.delete(account)
-    }
-    if (account === undefined || this.catalogOwner === account || this.catalogOwner === undefined) {
-      this.catalogOwner = undefined
-      this.catalog.invalidate()
-    }
-  }
-
-  /** Default and secondary accounts each seed their own persisted catalog. */
-  private async catalogFor(account?: string): Promise<ModelCatalogCache> {
-    const defaultKey = await this.options.tokens.defaultAccount()
-    const key = account ?? defaultKey
-    if (key === undefined || key === defaultKey) {
-      if (this.catalogOwner !== undefined && this.catalogOwner !== defaultKey) {
-        this.catalog.invalidate()
-      }
-      this.catalogOwner = defaultKey
-      return this.catalog
-    }
-    let cache = this.accountCatalogs.get(key)
-    if (cache === undefined) {
-      cache = new ModelCatalogCache(this.options.accountCatalogStore?.(key), undefined, this.options.onCatalogChanged)
-      const invalidated = this.invalidatedAccounts.delete(key)
-      if (this.accountCatalogsInvalidated || invalidated) cache.invalidate()
-      this.accountCatalogs.set(key, cache)
-    }
-    return cache
+  clearAccountCatalog(account: string): void {
+    this.catalogs.clear(account)
   }
 
   private listed(provider: string, discovered: readonly DiscoveredModel[]): LlmModelInfo[] {
@@ -792,7 +750,7 @@ export class GrokAdapter extends LlmAdapter {
     )
   }
 
-  private staticModels(provider: string): LlmModelInfo[] {
+  staticModels(provider: string): LlmModelInfo[] {
     return this.options.models.map(model => ({
       provider,
       id: model.id,
@@ -819,32 +777,26 @@ export class GrokAdapter extends LlmAdapter {
       return unionAccountCatalogs(
         accounts,
         (key, accountSignal) => this.listOwnModels(provider, key, accountSignal, preferCached),
-        { timeoutMs: DISCOVERY_TIMEOUT_MS, ...signal === undefined ? {} : { signal } },
+        { timeoutMs: DISCOVERY_TIMEOUT_MS, fallback: this.staticModels(provider), ...signal === undefined ? {} : { signal } },
       )
     }
     if (!await this.options.tokens.hasSession(account)) {
       return []
     }
     if (!this.options.discovery) return this.staticModels(provider)
-    const catalog = await this.catalogFor(account)
+    const catalog = await this.catalogs.for(account)
     try {
       // The fetcher runs only on a cache miss, and resolves the session
       // through the refresh-aware path so an expired access token renews here
       // instead of failing discovery into the static fallback.
-      return this.listed(provider, await catalog.get(() => discoverOrRetryAuth(
-        force => this.options.tokens.session(account, force),
-        catalog,
-        () => this.fetchCatalog(account, signal),
-      ), preferCached))
+      return this.listed(provider, await catalog.get(() => this.fetchCatalog(account, signal), preferCached))
     } catch (error: unknown) {
       if (isDiscoveryAborted(error, signal)) throw error
       // A permanent refresh failure deletes the stored session: the provider
       // is logged out, so hide it instead of showing a stale static catalog.
-      if (isMissingOrInvalidCredential(error)) return []
-      this.options.onWarn?.(
-        `grok model discovery failed; using the built-in catalog (${errorChain(error)})`,
-      )
-      return this.staticModels(provider)
+      if (isMissingOrInvalidCredential(error) && !await this.options.tokens.hasSession(account)) return []
+      const known = catalogAfterFailure(catalog, 'grok', error, this.options.onWarn)
+      return known === undefined ? this.staticModels(provider) : this.listed(provider, known)
     }
   }
 
@@ -862,7 +814,7 @@ export class GrokAdapter extends LlmAdapter {
       ? (await this.options.tokens.list()).map(entry => entry.key)
       : [account]
     return discoverAcrossAccounts(accounts, async account => {
-      const catalog = await this.catalogFor(account)
+      const catalog = await this.catalogs.for(account)
       const models = await catalog.resolve(() => this.fetchCatalog(account))
       return models?.find(entry => entry.id === model)
     })

@@ -17,6 +17,7 @@ import { arch, hostname, platform, release } from 'node:os'
 import { dirname } from 'node:path'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { proxiedFetch } from '../http.js'
+import { EmptyCatalogError, OAuthEndpointError, oauthEndpointError } from '../providers/common.js'
 import { decodeJwtPayload } from './jwt.js'
 import type { DeviceFlowSpec, DeviceTokenSet } from './device-flow.js'
 import type { KimiSession } from './store.js'
@@ -188,15 +189,11 @@ export async function refreshKimi(
       refresh_token: session.refreshToken,
     }).toString(),
   })
-  if (!response.ok) {
-    const error = await response.json().catch(() => undefined) as { error?: string } | undefined
-    const dead = response.status === 401 || response.status === 403 || error?.error === 'invalid_grant'
-    throw new KimiAuthError(`Kimi Code token refresh failed (HTTP ${String(response.status)})`, dead ? 401 : response.status)
-  }
+  if (!response.ok) throw await oauthEndpointError(response, 'Kimi Code token endpoint')
   const wire = await response.json() as KimiTokenWire
   if (typeof wire.access_token !== 'string' || wire.access_token.length === 0
     || typeof wire.refresh_token !== 'string' || wire.refresh_token.length === 0) {
-    throw new KimiAuthError('Kimi Code token refresh returned an incomplete token set')
+    throw new Error('Kimi Code token endpoint returned an incomplete token set')
   }
   return {
     accessToken: wire.access_token,
@@ -208,15 +205,7 @@ export async function refreshKimi(
 
 /** Whether a refresh failure means the login is permanently gone. */
 export function isKimiPermanentRefreshError(error: unknown): boolean {
-  return error instanceof KimiAuthError && (error.status === 401 || error.status === 403)
-}
-
-/** An OAuth endpoint rejection carrying the HTTP status. */
-export class KimiAuthError extends Error {
-  constructor(message: string, readonly status?: number) {
-    super(message)
-    this.name = 'KimiAuthError'
-  }
+  return error instanceof OAuthEndpointError && error.oauthCode === 'invalid_grant'
 }
 
 /** One discovered model, reduced to what the adapter needs. */
@@ -253,11 +242,9 @@ export async function fetchKimiModels(
     headers: { accept: 'application/json', authorization: `Bearer ${session.accessToken}`, ...await kimiHeaders() },
     ...signal === undefined ? {} : { signal },
   })
-  if (!response.ok) {
-    throw new KimiAuthError(`Kimi Code model discovery failed (HTTP ${String(response.status)})`, response.status)
-  }
-  const body = await response.json() as { data?: unknown }
-  const rows = Array.isArray(body.data) ? body.data : []
+  if (!response.ok) throw await oauthEndpointError(response, 'Kimi Code models endpoint')
+  const { data: rows } = await response.json() as { data?: unknown }
+  if (!Array.isArray(rows)) throw new Error('Kimi Code models endpoint returned no data array')
   const models: KimiModel[] = []
   for (const row of rows) {
     if (typeof row !== 'object' || row === null) continue
@@ -284,7 +271,7 @@ export async function fetchKimiModels(
         ? { defaultEffort } : {},
     })
   }
-  if (models.length === 0) throw new KimiAuthError('Kimi Code model discovery returned an empty catalog')
+  if (models.length === 0) throw new EmptyCatalogError('Kimi Code models endpoint returned an empty catalog')
   return models
 }
 

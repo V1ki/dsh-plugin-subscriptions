@@ -8,10 +8,11 @@ import { GoogleInteractionsStream, googleInteractionsRequest } from '../translat
 import { resolveImages } from '../translate/resolved.js'
 import { parseSse } from '../translate/sse.js'
 import type { AccountAwareAdapter, AccountTokenManager } from './accounts.js'
-import { effortDisplayName, idleWatchdog, mapFetchFailure, mergeReasoning, withAbortSignal } from './common.js'
+import { effortDisplayName, idleWatchdog, mapFetchFailure, MAX_REFRESH_HOLD_MS, mergeReasoning, withAbortSignal } from './common.js'
 import type { FetchFn, ModelEntry } from './common.js'
 import { classifyGoogleAiUltraError, GoogleAllowanceCooldowns, googleAiUltraLlmError } from './google-ai-ultra-errors.js'
 import type { GoogleErrorDecision } from './google-ai-ultra-errors.js'
+import { RESET_GRACE_MS } from './rate-limit.js'
 import { GOOGLE_AI_ULTRA_CONTEXT_WINDOW, SINGLE_REQUEST_OUTPUT_CAP, googleThinkingProfile } from './google-ai-ultra-models.js'
 
 export function googleInteractionsUrl(baseURL = 'https://generativelanguage.googleapis.com/v1beta'): string {
@@ -36,7 +37,8 @@ interface Options {
   resolveAttachments?: () => AttachmentStore | undefined
   defaultEffortOf?: (model: string) => string | undefined
   cooldowns?: GoogleAllowanceCooldowns
-  delay?: (ms: number, signal: AbortSignal) => Promise<void>
+  delay?: (ms: number, signal?: AbortSignal) => Promise<void>
+  onWarn?: (message: string) => void
 }
 
 class GoogleRequestError extends Error {
@@ -56,7 +58,8 @@ export class GoogleAiUltraAdapter extends LlmAdapter implements AccountAwareAdap
   override providerInfo(provider: string): LlmProviderInfo { return { id: provider, name: 'Google AI Ultra' } }
 
   override providerRetryPolicy() {
-    // All request retries are accounted for here, including the one-time 401 refresh.
+    // All request retries are accounted for here, including the one-time 401 refresh
+    // and {@link outlastRefreshFailure}.
     return { mode: 'normal' as const, maxRetries: 0, retryableCodes: [], initialDelayMs: 500, maxDelayMs: 10_000, jitterRatio: 0 }
   }
 
@@ -96,7 +99,39 @@ export class GoogleAiUltraAdapter extends LlmAdapter implements AccountAwareAdap
     if (account === undefined) {
       throw new LlmError('Sign in to Google AI Ultra in Settings → Subscriptions.', 'MISSING_CREDENTIAL')
     }
-    yield* this.streamAccount(options, account)
+    yield* this.outlastRefreshFailure(() => this.streamAccount(options, account), options.signal)
+  }
+
+  /**
+   * The host does not retry this route, so a sign-in that could not be renewed
+   * for now is retried here, once, when the refresh token may be sent again.
+   * The token manager sends it no earlier, whoever asks, so one request sends it
+   * twice at most. Only that failure is a `TRANSPORT` with a retry delay. The
+   * pool reports it when no other account can serve, which is why this wraps the
+   * whole route and not one account's stream.
+   */
+  async *outlastRefreshFailure(run: () => AsyncIterable<StreamChunk>, signal?: AbortSignal): AsyncIterable<StreamChunk> {
+    let started = false
+    try {
+      for await (const chunk of run()) {
+        started = true
+        yield chunk
+      }
+      return
+    } catch (error) {
+      const waitMs = error instanceof LlmError && error.code === 'TRANSPORT' ? error.failure.providerRetryAfterMs : undefined
+      if (started || waitMs === undefined || waitMs > MAX_REFRESH_HOLD_MS) throw error
+      const delayMs = waitMs + RESET_GRACE_MS
+      this.options.onWarn?.(`Google AI Ultra: the sign-in could not be renewed; the request is tried once more in ${Math.ceil(delayMs / 1000)} s`)
+      await this.delay(delayMs, signal).catch((cause: unknown) => {
+        throw new LlmError('Google AI Ultra request aborted by caller', 'ABORTED', { cause })
+      })
+    }
+    yield* run()
+  }
+
+  private delay(ms: number, signal?: AbortSignal): Promise<void> {
+    return this.options.delay?.(ms, signal) ?? sleep(ms, undefined, signal === undefined ? {} : { signal })
   }
 
   async *streamAccount(options: GenerateOptions, account: string): AsyncIterable<StreamChunk> {
@@ -169,7 +204,7 @@ export class GoogleAiUltraAdapter extends LlmAdapter implements AccountAwareAdap
             }
             if (ms !== undefined) {
               watchdog.pause()
-              await (this.options.delay ?? ((wait, abort) => sleep(wait, undefined, { signal: abort })))(ms, signal)
+              await this.delay(ms, signal)
               continue
             }
           }

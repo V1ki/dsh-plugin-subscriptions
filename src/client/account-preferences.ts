@@ -5,6 +5,15 @@ export interface AccountCatalogRow {
   label: string
   models: { id: string; name: string }[]
   unavailable?: boolean
+  /** Why the last Refresh got no new list. */
+  refreshError?: string
+  /** That the provider refused the login, which cleared the list known so far. */
+  listCleared?: true
+}
+
+/** The text for a failed Refresh: what the account is left with, and what the user can do. */
+export function refreshFailureText({ listCleared }: AccountCatalogRow): 'modelsRefreshRefused' | 'modelsRefreshFailed' {
+  return listCleared ? 'modelsRefreshRefused' : 'modelsRefreshFailed'
 }
 
 /** Missing allowlist follows discovery; explicit [] must remain empty. */

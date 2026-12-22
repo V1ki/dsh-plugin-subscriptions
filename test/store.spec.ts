@@ -155,6 +155,19 @@ test('Codex email fallback upgrades to user identity on re-login and refresh', a
   assert.equal((await loadStore(legacyPath)).codex?.default, accountKeyOf('codex', codexUser('alice-user')))
 })
 
+test('a renewed Codex session is saved although its claims give the account another key', async () => {
+  const path = storePath()
+  // An entry from before the claims were stored is keyed by the bare workspace.
+  await saveAccountSession('codex', CODEX.accountId, CODEX, path)
+  const renewed = { ...codexUser('alice-user'), accessToken: 'renewed' }
+  await saveAccountSession('codex', CODEX.accountId, renewed, path, CODEX)
+  assert.equal((await getAccountSession('codex', accountKeyOf('codex', renewed), path))?.accessToken, 'renewed')
+  // The same renewal once more: the session that it started from is no longer the stored one.
+  for (const [account, expected] of [[accountKeyOf('codex', renewed), CODEX], ['nobody', CODEX]] as const) {
+    await assert.rejects(saveAccountSession('codex', account, { ...renewed, accessToken: 'late' }, path, expected), /codex sign-in changed/)
+  }
+})
+
 test('rekeyed Codex manager survives last-account logout and canonical re-login', async () => {
   const path = storePath()
   const emailSession = { ...CODEX, emailAddress: 'alice@example.com', expiresAt: 0 }

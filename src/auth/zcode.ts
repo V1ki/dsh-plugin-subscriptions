@@ -17,6 +17,7 @@
  */
 import { randomBytes } from 'node:crypto'
 import { proxiedFetch } from '../http.js'
+import { OAuthEndpointError, parseRetryAfterMs } from '../providers/common.js'
 import { requireHttpsAuthorizeUrl } from './authorize-url.js'
 import type { GlmSession } from './store.js'
 
@@ -92,7 +93,8 @@ function failure(message: string): Error {
   return new Error(message)
 }
 
-function isAuthCode(code: string): boolean {
+/** The envelope codes with which the station rejects a credential. */
+function isAuthCode(code: string | undefined): boolean {
   return code === '1000' || code === '1001' || code === '401'
 }
 
@@ -104,7 +106,7 @@ function okEnvelope(raw: unknown, what: string): unknown {
   if (code !== undefined && code !== '0' && code !== '200') {
     const detail = envelope.msg ?? envelope.message
     if (isAuthCode(code)) {
-      throw new ZcodeError(`ZCode ${what} was not authorized`, 401)
+      throw new ZcodeError(`ZCode ${what} was not authorized`, 401, code)
     }
     throw failure(`ZCode ${what} failed${detail === undefined || detail.length === 0 ? '' : `: ${detail}`}`)
   }
@@ -168,15 +170,15 @@ async function requestJson(
     parsed = await response.json()
   } catch {
     init.signal.throwIfAborted()
-    if (!response.ok) throw new ZcodeError(`ZCode ${what} failed (HTTP ${String(response.status)})`, response.status)
+    if (!response.ok) throw new ZcodeError(`ZCode ${what} failed (HTTP ${String(response.status)})`, response.status, undefined, parseRetryAfterMs(response))
     throw failure(`ZCode ${what} returned a non-JSON response (HTTP ${String(response.status)})`)
   }
   if (!response.ok) {
     // A 400 with code 3004 means the flow expired or was never created.
-    const code = String(record(parsed)?.code)
-    if (response.status === 400 && code === '3004') throw new ZcodeError('the ZCode login flow expired; start again')
-    const status = response.status === 403 || !isAuthCode(code) ? response.status : 401
-    throw new ZcodeError(`ZCode ${what} failed (HTTP ${String(response.status)})`, status)
+    const raw = record(parsed)?.code
+    const code = raw === undefined ? undefined : String(raw)
+    if (response.status === 400 && code === '3004') throw new ZcodeError('the ZCode login flow expired; start again', response.status)
+    throw new ZcodeError(`ZCode ${what} failed (HTTP ${String(response.status)})`, isAuthCode(code) ? 401 : response.status, code, parseRetryAfterMs(response))
   }
   return parsed
 }
@@ -429,15 +431,12 @@ export async function refreshGlm(session: GlmSession, fetchFn: typeof fetch = pr
   return { ...session, accessToken: apiKey, expiresAt: Date.now() + KEY_LIFETIME_MS }
 }
 
-/** Permanent rejection (401/403) means the business token itself is gone. */
+/** Only the station's own code for a rejected credential means that the business token is gone. */
 export function isGlmPermanentRefreshError(error: unknown): boolean {
-  return error instanceof ZcodeError && (error.status === 401 || error.status === 403)
+  return error instanceof ZcodeError && isAuthCode(error.oauthCode)
 }
 
-/** An HTTP failure carrying the status the chain rejected with. */
-export class ZcodeError extends Error {
-  constructor(message: string, readonly status?: number) {
-    super(message)
-    this.name = 'ZcodeError'
-  }
+/** An HTTP failure carrying the status the chain rejected with, and the envelope's `code`. */
+export class ZcodeError extends OAuthEndpointError {
+  override readonly name = 'ZcodeError'
 }

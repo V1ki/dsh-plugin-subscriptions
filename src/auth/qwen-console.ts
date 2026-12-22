@@ -13,6 +13,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { platform, arch } from 'node:os'
 import { proxiedFetch } from '../http.js'
+import { parseRetryAfterMs } from '../providers/common.js'
 import { requireHttpsAuthorizeUrl } from './authorize-url.js'
 
 const DEVICE_HOST = 'https://t.qianwenai.com'
@@ -61,7 +62,7 @@ export interface QwenConsoleOptions {
 }
 
 export class QwenConsoleError extends Error {
-  constructor(message: string, readonly status?: number) {
+  constructor(message: string, readonly status?: number, readonly retryAfterMs?: number) {
     super(message)
     this.name = 'QwenConsoleError'
   }
@@ -124,7 +125,7 @@ function authStatus(value: unknown): 401 | 403 | undefined {
   const code = text(value)
   if (code === '403' || (code !== undefined && /forbidden/i.test(code))) return 403
   if (code === '401' || (code !== undefined
-    && /unauthori[sz]ed|login[_. -]?required|token[_. -]?(?:expired|invalid)|(?:expired|invalid)[_. -]?(?:access[_. -]?)?token/i.test(code))) return 401
+    && /unauthori[sz]ed|login[_. -]?required|need[_. -]?login|token[_. -]?(?:expired|invalid)|(?:expired|invalid)[_. -]?(?:access[_. -]?)?token/i.test(code))) return 401
   return undefined
 }
 
@@ -171,7 +172,7 @@ async function postJson(
   }
   if (!response.ok) {
     void response.body?.cancel().catch(() => undefined)
-    throw new QwenConsoleError(`Qwen ${what} failed (HTTP ${String(response.status)})`, response.status)
+    throw new QwenConsoleError(`Qwen ${what} failed (HTTP ${String(response.status)})`, response.status, parseRetryAfterMs(response))
   }
   return record(await response.json()) ?? {}
 }
@@ -312,7 +313,8 @@ export async function exchangeQwenCliToken(
     signal,
   }, 'console token exchange')
   if (text(body.code) !== '200') {
-    throw new Error('Qwen console token exchange was rejected; log in again')
+    const status = authStatus(body.code)
+    throw new QwenConsoleError(`Qwen console token exchange was rejected${status === 401 ? '; log in again' : ''}`, status)
   }
   const data = record(body.data)
   const cliAccessToken = text(data?.cliAccessToken)
@@ -365,6 +367,7 @@ export async function listQwenConsoleModels(
     if (text(body.code) !== '200') {
       throw new QwenConsoleError('Qwen console model list was rejected', authStatus(body.code))
     }
+    if (body.data === undefined) throw new QwenConsoleError('Qwen console model list has no data')
     const found = new Set<string>()
     collectModelIds(body.data, found)
     return [...found]
@@ -374,7 +377,7 @@ export async function listQwenConsoleModels(
       return await list(credentials.cliAccessToken)
     } catch (error) {
       signal.throwIfAborted()
-      if (!(error instanceof QwenConsoleError) || !error.unauthorized) throw error
+      if (!(error instanceof QwenConsoleError) || error.status !== 401) throw error
     }
   }
   const token = await exchangeQwenCliToken(credentials.accessToken, fetchFn, signal)

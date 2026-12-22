@@ -4,6 +4,16 @@
 
 Per-provider authentication, upstream endpoints, wire quirks, and advanced options for `dsh-plugin-subscriptions`. For YAML config keys and local storage paths, see [Configuration and storage](./configuration-and-storage.md); for multi-account failover and cooldowns, see [Pool and rate limits](./pool-and-rate-limits.md).
 
+## Model lists and failed lookups
+
+Routing only sends a model to an account whose own model list includes it. Every provider except Google AI Ultra, whose list is fixed, looks the list up per account and saves it in `models.json`. One account's list is never used for another.
+
+- **The last good list stays in use until a new one has loaded.** This includes a manual refresh and a token refresh that fails because of a network or server error. If the lookup fails, sessions keep running on the saved list. After a manual refresh, the model list editor names each account whose lookup failed, with the reason.
+- **Login changes clear the list of that account.** So does a login that the models endpoint refuses with HTTP `401` again after a token refresh. Such a refresh that did not help is not repeated for five minutes, but the next request asks for the list again. No other answer, such as a `403`, renews the token or clears a list. Other accounts keep theirs, and switching the default account clears nothing.
+- **A definite answer is final for that account.** After an empty list, `403`, `404` or a rejected Qwen console login, the list is not asked for again for five minutes unless you press **Refresh**. With no saved list, only the built-in models are available on that account, and a request for another model ends with the provider's answer. A `403` with `Retry-After` is a rate limit and counts as temporary.
+- **With no saved list, any other failed lookup is a temporary error**, also one without an answer within ten seconds. The model picker shows the built-in models meanwhile, and requests for them still work. A request for any other model, or with a reasoning effort that cannot be checked, fails with `TRANSPORT` and a message that names the account and the cause. DSH's retry policy applies, and each retry looks the list up again.
+- **In a pool, accounts that list the model are tried first.** If none of them can serve it and another account's list failed to load, the request ends with the same temporary error instead of reporting that all accounts are exhausted.
+
 ---
 
 ## ChatGPT (Codex)
@@ -128,7 +138,7 @@ Per-provider authentication, upstream endpoints, wire quirks, and advanced optio
 ### Auth: two-generation tokens and live `Editor-Version`
 
 - **Device flow + token exchange**: Uses GitHub's OAuth device flow (`https://github.com/login/device/code` and `/login/oauth/access_token`, VS Code Copilot Chat client ID `Iv1.b507a08c87ecfe98`, scope `read:user`) to obtain a long-lived GitHub OAuth token stored in `refreshToken`.
-- **Short-lived Copilot API token**: Before requests (5-minute preempt) or on HTTP 401, the adapter exchanges the GitHub token at `https://api.github.com/copilot_internal/v2/token` for a ~30-minute Copilot API token stored in `accessToken` (25-minute conservative fallback if `expires_at` is omitted). A 401/403 from the exchange is treated as permanent (revoked GitHub token or lost Copilot subscription).
+- **Short-lived Copilot API token**: Before requests (5-minute preempt) or on HTTP 401, the adapter exchanges the GitHub token at `https://api.github.com/copilot_internal/v2/token` for a ~30-minute Copilot API token stored in `accessToken` (25-minute conservative fallback if `expires_at` is omitted). The login is removed only when the exchange answers HTTP `401` with GitHub's message `Bad credentials`. Any other `401` keeps the login and asks you to log in again, and a `403` counts as temporary; see [When a token refresh fails](./pool-and-rate-limits.md#when-a-token-refresh-fails).
 - **Live VS Code `Editor-Version`**: Copilot rejects outdated `Editor-Version` headers with `401 IDE token expired`. `latestVsCodeVersion` fetches `https://update.code.visualstudio.com/api/releases/stable` (24-hour cache, pinned fallback `1.107.0`) and force-refreshes it on any 401 retry before re-exchanging the token. Vision requests include `copilot-vision-request: true`.
 
 ### Dual-wire protocol, auto-reroute, and manual `wire` pin

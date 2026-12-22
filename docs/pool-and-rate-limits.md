@@ -26,7 +26,7 @@ When a provider has two or more logged-in accounts and `pool.enabled` + `pool.au
 
 Every strategy first filters out members whose adapter is unavailable, that are cooling down in `PoolHealthRegistry`, or that are **exhausted** (`usedPercent >= 100` on an applicable window with no spendable Codex credits).
 
-When **all** currently usable members are exhausted and none has spendable credits, selection stops immediately with a `QUOTA` error (preventing silent spend).
+When **all** currently usable members are exhausted and none has spendable credits, no request is sent (preventing silent spend), and the session [waits for the next reset](#when-every-account-is-exhausted).
 
 ### Credit-Funded Tier (`creditFunded`)
 
@@ -56,22 +56,63 @@ Failover only occurs **before** the first content chunk is yielded (leading `usa
 
 | Failure Code | Action | Cooldown Duration | Scope |
 | --- | --- | --- | --- |
-| `QUOTA`, `RATE_LIMIT` | Switch & expire usage cache | Provider `retry-after` / reset hint, else `5m` (`DEFAULT_QUOTA_COOLDOWN_MS`). The pool skips an entire account for at most one hour. | **Member** for `claude` (model-scoped quotas, uncapped); **Account** for other providers. |
+| `QUOTA`, `RATE_LIMIT` | Switch & expire usage cache | Provider `retry-after` / reset hint, else `5m` (`DEFAULT_QUOTA_COOLDOWN_MS`). The pool skips an entire account for at most one hour. | **Member** for `claude` (model-scoped quotas, uncapped, [can end early](#when-a-cooldown-can-end-early)); **Account** for other providers. |
 | `GOOGLE_AI_ULTRA_ALLOWANCE_LIMIT` | Switch | Google's reported reset delay, when available | **Account** (all Gemini models on that account) |
 | `ACCOUNT_SUSPENDED` | Switch | `24h` (`AUTH_COOLDOWN_MS`) | Account |
 | `AUTH`, `INVALID_CREDENTIAL`, `MISSING_CREDENTIAL` | Switch | `24h` (`AUTH_COOLDOWN_MS`, cleared immediately on re-login) | Account |
 | `SERVER` | Switch | `60s` (`TRANSIENT_COOLDOWN_MS`); Codex honors SSE overload `retry-after` when disclosed | Member |
 | `TIMEOUT`, `HTTP_402`, `HTTP_404` | Switch | `60s` (`TRANSIENT_COOLDOWN_MS`) | Member |
-| `EMPTY_RESPONSE`, `TRANSPORT` | Switch | **None** (no cooldown recorded; other sessions can still use the member) | — |
+| Token refresh failed for now (`TRANSPORT`) | Switch | `60s`, or the token endpoint's `retry-after` up to `5m` ([details](#when-a-token-refresh-fails)) | Member |
+| `EMPTY_RESPONSE`, other `TRANSPORT` | Switch | **None** (no cooldown recorded; other sessions can still use the member) | — |
 | `CONTEXT_WINDOW_EXCEEDED`, `ABORTED`, `HTTP_400`, image output errors, other errors | Rethrow immediately | None | — |
+
+### When a token refresh fails
+
+A failed refresh does not always mean that the login is bad. `TokenManager` (`src/providers/common.ts`) tells the cases apart for every provider:
+
+| Answer to the refresh | Treated as |
+| --- | --- |
+| The provider's own code for a rejected or revoked token, or no stored login | Login failure: `INVALID_CREDENTIAL` or `MISSING_CREDENTIAL`, `24h`, log in again. A rejected login is removed. |
+| HTTP `401` without such a code | Login failure: `INVALID_CREDENTIAL`, `24h`, log in again. The stored login is kept. DSH would hide the message of `AUTH` behind "API key is invalid". |
+| Connection failure, timeout, `403`, `429`, `5xx` | Temporary: `TRANSPORT`, which DSH retries. A `403` is often a firewall page and does not show that the login is bad. |
+| Anything else, such as another `4xx` or an unreadable answer | Temporary. A wrong guess costs one refresh request a minute; the opposite guess would cost a working account for a day. |
+
+The code for a rejected token is the OAuth `error`, such as `invalid_grant`, whatever the HTTP status. GLM has its own envelope codes for it (`1000`, `1001`, `401`). GitHub sends no code, so for Copilot it is HTTP `401` with GitHub's message `Bad credentials`.
+
+- After a temporary failure the refresh token is not sent again until the wait is over, whichever session, usage check or model lookup asks, and also with `pool.cooldown: false`. They get the same error at once. An access token that is still valid stays in use.
+- Refresh tokens can be single-use, and a dropped connection does not show whether the provider already used this one. The plugin therefore never repeats a refresh within a request. The first request after the wait sends the token once more. If it had been used, the provider rejects it and the login failure above applies.
+- DSH does not retry Google AI Ultra requests. If its token cannot be refreshed for now and no other account can serve, the plugin itself waits until the token may be sent again and then makes the request once more. The wait is about a minute, or as long as Google asks for, but at most 5 minutes and 2 seconds. The session shows nothing meanwhile; the DSH log says how long it takes. A response that has begun is never requested again.
+- If the provider renewed the login but the result could not be saved, the next request tries to save it at once and does not send the used token. Logging in or out discards that result. A login or logout while a refresh is running wins over it in the same way.
+- **Refresh** in Settings (usage or models) ends the wait, and the cooldowns that failed token refreshes caused, for chat and for images. So does any token refresh that succeeds, for its account. Other cooldowns stay.
 
 ### When a cooldown can end early
 
 If a provider asks an entire account to wait longer than one hour, the pool skips that account for at most one hour. A new request can trigger a usage check during that time. The pool can lift the cooldown early only if a successful check started after the rejection, covers the requested model, and shows remaining included quota or spendable Codex credits. Missing, stale or failed lookups leave the cooldown in place.
 
-Usage checks never shorten waits of one hour or less, the default five-minute backoff, Claude per-model resets or Google AI Ultra monthly allowance limits. They also leave authentication and service failures untouched.
+For these providers, usage checks never shorten waits of one hour or less, the default five-minute backoff or Google AI Ultra monthly allowance limits. For every provider they leave authentication, service and timeout failures untouched.
 
-If every member is cooling down due to quota or rate limits and fresh usage confirms all have exhausted their quota without spendable Codex credits, the pool returns `QUOTA` without sending an inference request. For retryable failures, the pool reports the earliest actual provider reset across members. For example, a single account with a 41-hour reset still reports 41 hours to the retry plugin for its `rateLimit.maxWaitMs` check.
+Claude limits quota per model, so its cooldowns cover one model of one account and last as long as Claude asks. The pool can lift one early under stricter rules:
+
+- The check must have started after the rejection, include Claude's account-wide limits, and show quota left in every limit that could apply to the requested model. Quota for one model never releases another. If a limit could not be read, or an exhausted limit does not clearly belong to another Claude model (an unknown one, or one for a single surface), the cooldown stays.
+- Waits of five minutes or less are treated as burst limits and served in full.
+- If the account is rejected again within five minutes of the release, its cooldown returns and cannot be lifted early for the next five minutes.
+- The pool runs this check before it reports that every account is cooling down or exhausted, also when the request itself was just rejected by all of them. An account that turns out to have quota then gets that request once more. If this concerns several sessions, one goes first and the others follow within three seconds, unless the account rejects it again. A request also tries accounts that became free while others were rejecting it. Sessions share one lookup and reuse its result for five minutes. If another rejection calls for a newer lookup, lookups for the same account start at least 15 seconds apart (`RECHECK_SPACING_MS`). A request that no account can serve waits up to 15 seconds for its turn, and continues as soon as one can. The usage endpoint's own retry delay always applies.
+
+### When every account is exhausted
+
+The pool works out when each account could serve the requested model again: after all its exhausted windows have reset and its cooldowns are over. It returns `RATE_LIMIT` with the earliest of these times as the wait, plus the expected recovery in the message, and [`@deepseek-ai/dsh-llm-retry`](https://www.npmjs.com/package/@deepseek-ai/dsh-llm-retry) resumes the session by itself.
+
+- The wait ends 2 to 12 seconds after a reset known from usage, at a random point, so that waiting sessions do not all return at once. A wait named by the provider's 429 is extended by up to 10 seconds for the same reason and never shortened. The random part is at most a tenth of the wait. The retry then selects an account as usual. If quota is still gone, the session waits for the next reset.
+- If any account can serve the next request, the error names no wait, whatever failed last, and the session retries after the usual short backoff.
+- If an account failed only for now (its token could not be refreshed, its model list did not load, or its service failed), it may recover before another account's known reset. The session then looks for it in growing intervals: first after about a minute, then after a time in proportion to how long the request has been failing, and at the known reset at the latest. This keeps enough retries for the reset itself. The message names both the next attempt and the known reset. An account whose model list is not known because it was [refused](./providers.md#model-lists-and-failed-lookups) is named as well, but looked for only about twice before the reset, first when its list may be asked for again. Most retries are thus left in case quota returns late. On its own, a refusal is no reason to try again.
+- If usage does not show the reset yet, the session looks again about a minute after it first notices, and then at growing intervals, or at another account's known reset if that comes first. If the lookup fails after a known reset, the pool tries the account instead of waiting.
+- The session stops with the error if the reset is later than `rateLimit.maxWaitMs` (six hours by default), if `rateLimit.wait` is off and the wait exceeds 60 seconds, after 10 retries in one step, or if the retry plugin is not installed.
+- Subagents and headless runs wait in the same way. They can be silent for up to six hours without anything being wrong. Lower `rateLimit.maxWaitMs`, or turn `rateLimit.wait` off, if they should fail instead.
+- If no account's recovery time is known, the pool returns a final `QUOTA` error. It never guesses a time. When all that is known is the end of the pool's own backoff, the message announces the next attempt, not a recovery.
+- Accounts that cannot serve at all, such as one with a rejected login, do not count. A Google monthly allowance limit ends the session only if no other kind of recovery is known and no allowance resets within six hours.
+- A waiting session does not wake early if quota returns before the expected time, for example after using a reset card. Cancel it, refresh the account's usage in Settings and send the message again.
+
+For other retryable failures, the pool also reports the earliest actual provider reset across members. For example, a single account with a 41-hour reset still reports 41 hours to the retry plugin for its `rateLimit.maxWaitMs` check.
 
 ## Per-Provider 429 Reset Signals and Waiting
 
@@ -91,7 +132,7 @@ When a 429 discloses no recognized reset instant, a single diagnostic line namin
 
 - Every subscription route advertises the same retry policy to `@deepseek-ai/dsh-llm-retry`: `10` retries after the first attempt, exponential backoff starting at `1s` with `20%` jitter, and a `60s` local backoff cap (`DEFAULT_RETRY`).
 - Provider-disclosed resets add `2s` clock-skew grace (`RESET_GRACE_MS`, minimum `1s`) and are deliberately **uncapped** when attached as `providerRetryAfterMs`. If the wait exceeds `rateLimit.maxWaitMs` (default `6h`), `@deepseek-ai/dsh-llm-retry` fails the turn immediately with the reset time rather than burning retries against a closed window.
-- **Pool interaction**: a 429 on one account cools that member/account and fails over immediately with zero wait. Only when **every** pool member is cooling does the pool surface `RATE_LIMIT` with the earliest recovery time across its members.
+- **Pool interaction**: a 429 on one account cools that member/account and fails over immediately with zero wait. Only when **every** pool member is cooling or exhausted does the pool surface `RATE_LIMIT` with the earliest recovery time across its members.
 - **Backoff ceiling trade-off**: when `rateLimit.wait: true`, the route's retry `maxDelayMs` is widened to `max(60s, rateLimit.maxWaitMs)` so long window waits are accepted. Because that ceiling is shared with local exponential backoff, transient failures (`TRANSPORT`, `SERVER`, `TIMEOUT`) without a disclosed reset can back off up to `512s` on the 10th retry instead of capping at `60s`. Setting `rateLimit.wait: false` restores the `60s` ceiling (~5 minutes total across 10 retries).
 
 ## Codex Reset-Card Redemption Guardrails
