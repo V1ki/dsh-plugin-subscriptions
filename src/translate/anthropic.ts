@@ -159,6 +159,24 @@ function isThinkingBlock(block: Record<string, unknown>): boolean {
 }
 
 /**
+ * Whether text holds nothing but whitespace, or nothing at all.
+ *
+ * Blank system, user and assistant text is never sent: it says nothing, and
+ * the Messages API refuses the whole request over it (HTTP 400: "text content
+ * blocks must be non-empty", "text content blocks must contain non-whitespace
+ * text"). A tool result is data, not something said, and follows its own rule
+ * ({@link toolResultContent}).
+ */
+function isBlankText(text: string): boolean {
+  return text.trim().length === 0
+}
+
+/** Whether Anthropic accepts a `cache_control` on a wire block; it rejects thinking and empty text (HTTP 400). */
+function canCarryCacheMark(block: Record<string, unknown>): boolean {
+  return !isThinkingBlock(block) && !(block.type === 'text' && isBlankText(String(block.text)))
+}
+
+/**
  * Digest of the request-level part of every thinking block's prefix: the
  * `system` blocks, and the `tools` compared as a set (their order does not
  * matter to the check), without cache markers.
@@ -309,6 +327,9 @@ function replayHistory(messages: readonly TranslatableMessage[], replay: Thinkin
     let predecessor: string | null | undefined = binding.prev
     const slots = new Map<number, number>()
     for (const [position, block] of message.content.entries()) {
+      // Blank text is not sent, so thinking produced after it no longer has the
+      // prefix it was signed with.
+      if (block.type === 'text' && isBlankText(block.text)) break
       if (block.type !== 'reasoning') continue
       const entry = entries[position] as Record<string, unknown> | null | undefined
       let wire: Record<string, unknown> | undefined
@@ -386,12 +407,20 @@ export function isRefusedThinkingError(error: LlmError): boolean {
 /** The messages to send, plus the binding the response to them must record. */
 export interface AnthropicMessagesAssembly {
   messages: AnthropicMessage[]
+  /** Indexes of the stored messages with at least one block in {@link messages}; a leading system message is never one. */
+  sent: ReadonlySet<number>
   binding: ThinkingBinding
   /** How many thinking / redacted_thinking blocks are replayed. */
   replayedThinking: number
 }
 
-/** Preserve native image blocks, retaining the existing text-only wire shape. */
+/**
+ * Preserve native image blocks, retaining the existing text-only wire shape.
+ *
+ * Whitespace is part of what the tool returned and is sent verbatim; the API
+ * accepts it here, also as a text block of its own beside an image. Only
+ * zero-length text, which has nothing to preserve, gets no block.
+ */
 function toolResultContent(block: ResolvedToolResultBlock): string | Record<string, unknown>[] {
   if (!block.content.some(part => part.type === 'image' && 'dataBase64' in part)) {
     return block.content.map(part => (part.type === 'text' ? part.text : '')).join('')
@@ -575,6 +604,8 @@ export function assembleAnthropicMessages(
   const out: AnthropicMessage[] = []
   /** Placeholder object of each candidate, so the final position is known before choosing. */
   const placeholders = new Map<Record<string, unknown>, number>()
+  /** Stored message index of each block, so what was sent can be read off the final messages. */
+  const origins = new Map<Record<string, unknown>, number>()
   const start = conversationStart(messages)
   for (const [index, message] of messages.entries()) {
     // A leading system message is an opening instruction; toAnthropicSystem
@@ -592,6 +623,7 @@ export function assembleAnthropicMessages(
         content: toolResultContent({ type: 'tool-result', toolCallId: ToolCallId(id), content: message.content }),
         ...message.isError === true ? { is_error: true } : {},
       })
+      for (const block of blocks) origins.set(block, index)
       const last = out[out.length - 1]
       if (last?.role === 'user') last.content.push(...blocks)
       else out.push({ role: 'user', content: blocks })
@@ -610,6 +642,9 @@ export function assembleAnthropicMessages(
           break
         }
         case 'text':
+          // Other providers store a response that only calls tools with an
+          // empty text block beside the call.
+          if (isBlankText(block.text)) break
           blocks.push({
             type: 'text',
             text: message.role === 'system'
@@ -652,6 +687,7 @@ export function assembleAnthropicMessages(
       }
     }
     if (blocks.length === 0) continue
+    for (const block of blocks) origins.set(block, index)
     const response = history.responseOf.get(index)
     const last = out[out.length - 1]
     if (last !== undefined && last.role === role) {
@@ -715,12 +751,14 @@ export function assembleAnthropicMessages(
   }
   let prev: string | null = null
   let replayed = 0
+  const sent = new Set<number>()
   const finalMessages: AnthropicMessage[] = working.map(message => ({
     role: message.role,
     content: message.content.flatMap(block => {
       const candidate = placeholders.get(block)
+      if (candidate !== undefined && !chosen.has(candidate)) return []
+      sent.add(origins.get(block)!)
       if (candidate === undefined) return [block]
-      if (!chosen.has(candidate)) return []
       replayed += 1
       prev = history.candidates[candidate]!.digest
       return [history.candidates[candidate]!.block]
@@ -728,6 +766,7 @@ export function assembleAnthropicMessages(
   }))
   return {
     messages: finalMessages,
+    sent,
     binding: {
       prefix: prefixDigest(hash),
       prev: replay?.disabled === true ? null : prev,
@@ -757,10 +796,10 @@ export function toAnthropicMessages(messages: readonly TranslatableMessage[], re
  * Marks are counted across the flattened block sequence, not per message,
  * because the lookback window Anthropic walks counts blocks the same way.
  *
- * Anthropic rejects a `cache_control` on a `thinking` or `redacted_thinking`
- * block (HTTP 400), so a mark that would land on one moves to the nearest
- * earlier block that can carry it; the prefix it caches still includes the
- * thinking block, which the next mark's lookback spans either way.
+ * Anthropic rejects a `cache_control` on a `thinking`, `redacted_thinking` or
+ * empty text block (HTTP 400), so a mark that would land on one moves to the
+ * nearest earlier block that can carry it; the prefix it caches still includes
+ * the skipped block, which the next mark's lookback spans either way.
  * @param messages - assembled Anthropic messages, marked in place.
  * @param ttl - cache lifetime for every mark; defaults to five minutes.
  */
@@ -769,7 +808,7 @@ export function markMessageCache(messages: readonly AnthropicMessage[], ttl?: Pr
   let floor = blocks.length
   for (let mark = 0; mark < MESSAGE_CACHE_BREAKPOINTS; mark++) {
     let at = Math.min(blocks.length - 1 - mark * CACHE_BLOCK_STRIDE, floor - 1)
-    while (at >= 0 && isThinkingBlock(blocks[at])) at -= 1
+    while (at >= 0 && !canCarryCacheMark(blocks[at])) at -= 1
     if (at < 0) return
     blocks[at].cache_control = cacheControl(ttl)
     floor = at
@@ -779,6 +818,12 @@ export function markMessageCache(messages: readonly AnthropicMessage[], ttl?: Pr
 /**
  * Build the Anthropic `system` array: the mandatory Claude Code identity
  * block, then the explicit system prompt, then any system-role messages.
+ *
+ * Blank text is left out. DSH records a withdrawn prompt section as a text
+ * block with empty text and leaves dropping it to the adapter; Anthropic
+ * rejects the `cache_control` the last block carries when its text is empty
+ * (HTTP 400). Other text is sent verbatim. The identity block is never blank,
+ * so there is always a block to mark.
  * @param system - explicit system prompt, when set.
  * @param messages - conversation messages; the system-role text preceding the
  * conversation is appended, and a later one is left to {@link toAnthropicMessages}.
@@ -790,14 +835,14 @@ export function toAnthropicSystem(
   messages?: readonly TranslatableMessage[],
   ttl?: PromptCacheTtl,
 ): Record<string, unknown>[] {
-  const blocks: Record<string, unknown>[] = [{ type: 'text', text: CLAUDE_CODE_IDENTITY }]
-  if (system !== undefined && system.length > 0) blocks.push({ type: 'text', text: system })
+  const texts = [CLAUDE_CODE_IDENTITY, system ?? '']
   const history = messages ?? []
   for (const message of history.slice(0, conversationStart(history))) {
     for (const block of message.content) {
-      if (block.type === 'text') blocks.push({ type: 'text', text: block.text })
+      if (block.type === 'text') texts.push(block.text)
     }
   }
+  const blocks: Record<string, unknown>[] = texts.filter(text => !isBlankText(text)).map(text => ({ type: 'text', text }))
   // `tools` renders ahead of `system`, so this one marker caches both. It is
   // deliberately separate from the message marks: a tool_choice or thinking
   // change invalidates the messages tier only, and this entry survives it.

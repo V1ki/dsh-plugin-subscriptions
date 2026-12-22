@@ -7,7 +7,8 @@ import { tmpdir } from 'node:os'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
+import { MessageId } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, Message } from '@deepseek-ai/dsh-llm'
 import type { AccountAwareAdapter } from '../src/providers/accounts.js'
 import { accountModelId } from '../src/providers/account-preferences.js'
 import { saveAccountSession } from '../src/auth/store.js'
@@ -19,6 +20,8 @@ const SUCCESS = [
   { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } },
   { type: 'message_stop' },
 ].map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('')
+
+const HISTORY: Message[] = [{ id: MessageId('u0'), role: 'user', content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } }]
 
 test('Claude Speed choices list fast models, persist per model and reach the request', async (t) => {
   const home = await mkdtemp(join(tmpdir(), 'claude-speed-rpc-'))
@@ -59,7 +62,7 @@ test('Claude Speed choices list fast models, persist per model and reach the req
     const stream = async (model: string, sessionId = 'main'): Promise<unknown> => {
       const before = requests.length
       for await (const chunk of adapters.get('claude')!.stream({
-        provider: 'claude', model, messages: [], sessionId: sessionId as NonNullable<GenerateOptions['sessionId']>,
+        provider: 'claude', model, messages: HISTORY, sessionId: sessionId as NonNullable<GenerateOptions['sessionId']>,
       })) void chunk
       assert.equal(requests.length, before + 1)
       return requests.at(-1)!.speed

@@ -30,7 +30,7 @@ import {
   toAnthropicTools,
   toAnthropicToolsDeferred,
 } from '../translate/anthropic.js'
-import type { PromptCacheTtl, ThinkingBinding } from '../translate/anthropic.js'
+import type { AnthropicMessagesAssembly, PromptCacheTtl, ThinkingBinding } from '../translate/anthropic.js'
 import {
   httpLlmError,
   idleWatchdog,
@@ -663,16 +663,68 @@ const CLAUDE_MODALITIES: readonly ('text' | 'image')[] = ['text', 'image']
 export const CLAUDE_THINKING_BINDING_BETA = 'thinking-binding-controls-2026-08-01'
 
 /**
- * Whether a model checks a replayed thinking block's prefix: Claude 5.1 and
- * later. Ids spell the version as `-<major>-<minor>` (`claude-opus-5-5`,
- * `claude-fable-5-1`); a bare major (`claude-opus-5`) or a date suffix is x.0.
+ * Whether a model id names the given Claude version or a later one. Ids spell
+ * the version as `-<major>-<minor>` (`claude-opus-5-5`, `claude-fable-5-1`); a
+ * bare major (`claude-opus-5`) or a date suffix is x.0. False for an id that
+ * does not spell it this way.
  */
-export function checksThinkingPrefix(model: string): boolean {
+function isClaudeVersionFrom(model: string, fromMajor: number, fromMinor: number): boolean {
   const match = /^claude-[a-z]+-(\d+)(?:-(\d{1,2}))?(?:-|$)/.exec(model)
   if (match === null) return false
   const major = Number(match[1])
   const minor = match[2] === undefined ? 0 : Number(match[2])
-  return major > 5 || (major === 5 && minor >= 1)
+  return major > fromMajor || (major === fromMajor && minor >= fromMinor)
+}
+
+/** Whether a model checks a replayed thinking block's prefix: Claude 5.1 and later. */
+export function checksThinkingPrefix(model: string): boolean {
+  return isClaudeVersionFrom(model, 5, 1)
+}
+
+/**
+ * Whether a model is known to refuse a conversation that ends with an
+ * assistant message (a prefill): Claude 4.6 and later.
+ * https://platform.claude.com/docs/en/api/errors#prefill-not-supported
+ */
+function refusesPrefill(model: string): boolean {
+  return isClaudeVersionFrom(model, 4, 6)
+}
+
+/**
+ * Refuse a request the Messages API cannot answer as the conversation meant it.
+ *
+ * A turn with nothing the API accepts is left out of the request. Where that
+ * removes the user's side at either end, the rest is another conversation: it
+ * starts with the assistant, or asks the model to continue its own last
+ * answer. No content is invented to fill the gap. A history that itself starts
+ * with an assistant message is sent as it is, and so is one that itself ends
+ * with one unless the model or the API's whitespace rule is documented to
+ * refuse it.
+ * @param model - the concrete model.
+ * @param history - the conversation as stored.
+ * @param assembled - the request messages assembled from it.
+ * @throws LlmError `INVALID_REQUEST`, which is not retried.
+ */
+function assertSendable(model: string, history: readonly TranslatableMessage[], { messages, sent }: AnthropicMessagesAssembly): void {
+  const refuse = (reason: string): never => { throw new LlmError(`claude request not sent: ${reason}`, 'INVALID_REQUEST') }
+  const last = messages.at(-1)
+  if (last === undefined) return refuse('no message has any content')
+  // An assistant message counts as a turn only if some of it is sent. One left
+  // out whole (blank text, thinking that is not replayed, an unresolved image)
+  // must not pass for the message that starts or ends the request. A user-side
+  // turn always counts: leaving it out is what this check looks for.
+  const turns = history.filter((message, index) => message.role !== 'assistant' || sent.has(index))
+  if (messages[0].role === 'assistant' && turns.find(message => message.role !== 'system')?.role !== 'assistant') {
+    refuse('the first turn has no content, so the conversation would start with an assistant message')
+  }
+  if (last.role !== 'assistant') return
+  if (turns.at(-1)?.role !== 'assistant') {
+    refuse('the last turn has no content, so the conversation would end with an assistant message')
+  }
+  if (refusesPrefill(model)) refuse(`${model} does not accept a conversation that ends with an assistant message`)
+  // https://platform.claude.com/docs/en/build-with-claude/working-with-messages#putting-words-in-claudes-mouth
+  const text = last.content.at(-1)?.text
+  if (typeof text === 'string' && /\s$/.test(text)) refuse('the assistant message that ends the conversation ends with whitespace')
 }
 
 /**
@@ -759,6 +811,7 @@ export function claudeRequest(
     base: requestBaseDigest(system, tools),
     ...replayThinking ? {} : { disabled: true },
   })
+  assertSendable(options.model, messages, assembled)
   markMessageCache(assembled.messages, ttl)
   const bound = withThinkingBinding(options.model, thinking)
   return {
