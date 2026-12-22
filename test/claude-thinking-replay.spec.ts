@@ -263,7 +263,7 @@ test('replacing an earlier user message drops every thinking block after it', ()
 test('the reviewer reproduction: an edited first message no longer carries the old signature', () => {
   const first = build([user('original prompt')])
   const assistant = respond(first.binding, responseEvents({ thinking: ['summary'], text: 'answer' }).events)
-  const history = [user('original prompt'), assistant]
+  const history = [user('original prompt'), assistant, user('next')]
   const body = claudeRequestBody(options(history), history as TranslatableMessage[], 32_000, ADAPTIVE)
   assert.equal(sentThinking(body).length, 1, 'unchanged history replays')
   const changed = structuredClone(history)
@@ -400,6 +400,7 @@ test('after a refused replay, the response records the reset and older thinking 
   quiet.history.push(respond(quietFallback.binding, responseEvents({ text: 'plain' }).events))
   const quietSource = quiet.history.at(-1)!.source
   assert.ok(quietSource.kind === 'model' && quietSource.replayState !== undefined, 'the reset is recorded')
+  quiet.history.push(user('next'))
   assert.deepEqual(sentThinking(build(quiet.history).body), [])
 })
 
