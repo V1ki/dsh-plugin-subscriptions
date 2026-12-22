@@ -620,6 +620,9 @@ export function assembleAnthropicMessages(
           break
         }
         case 'text':
+          // A response that only calls tools can be stored with an empty text
+          // block. Anthropic refuses the whole request over it (HTTP 400).
+          if (block.text.length === 0) break
           blocks.push({
             type: 'text',
             text: message.role === 'system'
