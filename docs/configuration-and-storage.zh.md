@@ -128,7 +128,7 @@ Google AI Ultra 默认使用内置桌面应用 OAuth 客户端。插件按以下
 | `pool-cooldown.json` | `0600` | 在订阅设置中保存的冷却开关，优先于 `pool.cooldown`。 | 删除并重启后恢复使用配置值。 |
 | `model-defaults.json` | `0600` | 在 **编辑模型列表** 中为各 provider 模型保存的默认推理强度覆盖。 | 可安全删除；模型恢复为跟随服务商默认推理强度。 |
 | `model-speeds.json` | `0600` | 按底层模型记住的 Codex 或 Claude 输入框上次速度选择（`standard` / `fast`）。 | 可安全删除；输入框速度重置为 `standard`。 |
-| `models.json` | 默认 | 已发现模型目录（含默认与非默认账号）及其能力元数据（`reasoning`、`contextWindow` 等）的本地缓存。 | **纯缓存文件。** 可安全删除，下次目录发现时自动重建。 |
+| `models.json` | 默认 | 已发现模型目录（含默认与非默认账号）及其能力元数据（`reasoning`、`contextWindow` 等）的本地缓存。 | **纯缓存文件。** 可安全删除，下次目录发现时自动重建。在此之前，如果查询失败，请求内置列表以外的模型会返回[临时错误](./providers.zh.md#模型列表与查询失败)。 |
 | `usage/` | 文件 `0600` | 按 provider 存放的聚合 token 计数、额度周期元数据（`meta.json`、`open.json`、`closed-YYYY.jsonl`、`pre-tracking.json`）及临时 `.lock` 锁文件。绝不存储提示词、凭据或逐请求日志，详见[用量统计、额度周期与缓存语义](./usage-tracking.zh.md)。 | 可安全删除（或在用量看板中点击 **清空历史**）；仅清除本地用量统计。 |
 | `images/` | 默认 | `image_generate` 生成与编辑后保存的图片文件。 | 可按需清理；历史对话中引用已删除文件的图片将无法再加载。 |
 | `videos/` | 默认 | `video_generate` 生成并保存的 MP4 视频文件。 | 可按需清理；历史对话中引用已删除文件的视频将无法再播放。 |

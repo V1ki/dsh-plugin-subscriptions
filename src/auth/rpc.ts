@@ -13,6 +13,7 @@ import type { RpcResult } from '../compat.js'
 import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { PROVIDER_IDS, type ProviderId } from './store.js'
+import type { CatalogRefreshFailure } from '../providers/accounts.js'
 import type { ProviderUsage } from '../providers/common.js'
 import type { ResetConsumeOutcome } from '../providers/reset-redemption.js'
 import type { GoogleAiUltraCredentials } from '../providers/google-ai-ultra-oauth.js'
@@ -183,7 +184,7 @@ export interface ModelDefaultsCatalog {
 }
 
 /** Per-account catalog returned by providerSettings, including providers without usage APIs. */
-export interface ProviderAccountCatalog {
+export interface ProviderAccountCatalog extends Partial<CatalogRefreshFailure> {
   key: string
   /** Original identity; the editable alias lives in settings.accounts[key].alias. */
   label: string

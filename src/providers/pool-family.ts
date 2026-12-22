@@ -6,8 +6,9 @@
  * aggregation.
  */
 
-import type { LlmModelInfo } from '@deepseek-ai/dsh-llm'
+import type { LlmError, LlmModelInfo } from '@deepseek-ai/dsh-llm'
 import type { ProviderId } from '../auth/store.js'
+import { decisiveFailure } from './common.js'
 
 /** One pool member: an exact provider/account/model route. */
 export interface PoolMemberRef {
@@ -32,12 +33,16 @@ export interface PoolDefinition {
    * pools leave this unset so they reuse the provider's existing catalog row.
    */
   extra?: boolean
+  /** Set when another account may serve this model too, but its model list is not known. */
+  unlisted?: LlmError
 }
 
 /** One account's catalog as seen through that account's credentials. */
 export interface AccountCatalog {
   account: string
   models: readonly LlmModelInfo[]
+  /** Why this list may omit a model the account does serve, when its lookup failed or was refused. */
+  omission?: (model: string) => LlmError | undefined
 }
 
 /** One provider's contribution to account-pool aggregation. */
@@ -78,8 +83,13 @@ export function buildAccountPools(
       }
     }
     for (const [id, { members, info }] of byModel) {
+      const omissions = source.catalogs
+        .filter(({ account }) => !members.some(member => member.account === account))
+        .map(({ omission }) => omission?.(id))
+      const unlisted = decisiveFailure(omissions)
       pools.set(poolKey(provider, id), {
         members,
+        ...unlisted === undefined ? {} : { unlisted },
         ...info.name === undefined || info.name === id ? {} : { name: info.name },
         ...info.description === undefined ? {} : { description: info.description },
       })

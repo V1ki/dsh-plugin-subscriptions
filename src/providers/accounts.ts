@@ -9,9 +9,10 @@
  * accounts failovers; one listed by a single account is pinned to it.
  */
 
-import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
+import { errorChain, LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmModelInfo, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
-import { TokenManager, withTimeout } from './common.js'
+import { catalogError, CatalogUnavailableError, isUnauthorized, LoginRefusedError, TokenManager, withTimeout } from './common.js'
+import type { AccountCatalogs } from './account-catalogs.js'
 import type { TokenManagerOptions } from './common.js'
 import {
   deleteAccountSession,
@@ -47,6 +48,8 @@ export interface AccountAwareAdapter extends LlmAdapter {
    * Routing falls back to it when a live `listOwnModels` times out.
    */
   lastKnownOwnModels?(provider: string, account: string): Promise<readonly LlmModelInfo[] | undefined>
+  /** The built-in or configured list, for accounts whose own one is not known. */
+  staticModels?(provider: string): readonly LlmModelInfo[]
   /**
    * Capability resolution of the provider's OWN models, bypassing the pool
    * delegation. The pool resolves its members through this — an account pool
@@ -55,14 +58,104 @@ export interface AccountAwareAdapter extends LlmAdapter {
    * lets adapters with account-specific limits resolve that member conservatively.
    */
   resolveOwnModel(provider: string, model: string, account?: string): Promise<LlmResolvedModelInfo>
-  /** Drop cached catalogs: one account, or every account when omitted (login/logout). */
-  clearAccountCatalog(account?: string): void
+  /** Drop one account's cached catalog (login/logout). */
+  clearAccountCatalog(account: string): void
+  /**
+   * Set by an adapter whose route the host does not retry: runs a request of the
+   * route, and once more if a login could not be renewed before any output.
+   */
+  outlastRefreshFailure?(run: () => AsyncIterable<StreamChunk>, signal?: AbortSignal): AsyncIterable<StreamChunk>
+  /** The accounts' catalog caches; absent when the provider's catalog is fixed. */
+  readonly catalogs?: AccountCatalogs
+}
+
+/** The models one account can be routed to, and what keeps the list from being complete. */
+export interface RoutableModels {
+  models: readonly LlmModelInfo[]
+  /**
+   * What a request for a model that is not in `models` reports: a
+   * {@link CatalogUnavailableError} while the list is unknown and the model
+   * merely unverified, or what makes it unavailable, such as a refused login.
+   * Absent when the list is complete.
+   */
+  failure?: LlmError
+}
+
+/** Why an account's model list is not known, or why its login serves no model at all. */
+export async function catalogFailure(
+  adapter: AccountAwareAdapter,
+  provider: ProviderId,
+  account: string,
+  label = account,
+): Promise<LlmError | undefined> {
+  const catalog = await adapter.catalogs?.for(account)
+  const latest = catalog?.latestFailure()
+  const cause = latest instanceof LoginRefusedError ? latest : catalog?.failure()
+  return cause === undefined ? undefined : catalogError(provider, label, cause)
+}
+
+/**
+ * List one account's models for routing, preferring the saved list over a lookup.
+ * @param label - the account as Settings shows it, for error messages.
+ */
+export async function routableModels(
+  adapter: AccountAwareAdapter,
+  provider: ProviderId,
+  account: string,
+  timeoutMs: number,
+  label = account,
+): Promise<RoutableModels> {
+  let cause: unknown
+  try {
+    const models = await withTimeout(signal => adapter.listOwnModels(provider, account, signal, true), timeoutMs)
+    if (models !== undefined) {
+      const failure = await catalogFailure(adapter, provider, account, label)
+      return { models, ...failure === undefined ? {} : { failure } }
+    }
+    cause = new Error(`no answer within ${timeoutMs / 1000}s`)
+  } catch (error: unknown) {
+    cause = error
+  }
+  // The catalog this account listed last time beats "no models", which would fail the turn.
+  const known = await adapter.lastKnownOwnModels?.(provider, account)
+  if (known !== undefined) return { models: known }
+  const failure = catalogError(provider, label, cause)
+  if (!(failure instanceof CatalogUnavailableError)) return { models: [], ...failure === undefined ? {} : { failure } }
+  return { models: adapter.staticModels?.(provider) ?? [], failure }
+}
+
+/** Why a manual refresh did not get an account's list. */
+export interface CatalogRefreshFailure {
+  refreshError: string
+  /** The provider refused the login, which also cleared the list known so far. */
+  listCleared?: true
+}
+
+/**
+ * A manual refresh: ask for every account's list again, keeping each saved one until its replacement has loaded.
+ * @returns why a list could not be refreshed, by account, and whether that cleared the saved one.
+ */
+export async function refreshAccountCatalogs(
+  adapter: AccountAwareAdapter,
+  provider: ProviderId,
+  accounts: readonly string[],
+): Promise<Map<string, CatalogRefreshFailure>> {
+  for (const account of accounts) (await adapter.catalogs?.for(account))?.expire()
+  await adapter.listOwnModels(provider)
+  const failures = new Map<string, CatalogRefreshFailure>()
+  for (const account of accounts) {
+    const failure = (await adapter.catalogs?.for(account))?.latestFailure()
+    if (failure !== undefined) failures.set(account, { refreshError: errorChain(failure), ...isUnauthorized(failure) ? { listCleared: true } : {} })
+  }
+  return failures
 }
 
 /** Options for {@link unionAccountCatalogs}. */
 export interface UnionAccountCatalogsOptions {
-  /** Per-account bound; a hang sits that account out instead of blocking the picker. */
+  /** Per-account bound, so that a hang does not block the picker. */
   timeoutMs?: number
+  /** What to list for an account that gave no answer; nothing when omitted. */
+  fallback?: readonly LlmModelInfo[]
   /** Caller cancellation; aborting drops the whole union. */
   signal?: AbortSignal
 }
@@ -97,11 +190,11 @@ export async function unionAccountCatalogs(
         ),
         timeoutMs,
       )
-      return models ?? []
+      return models ?? options?.fallback ?? []
     } catch (error: unknown) {
       // One expired or failing account must not hide models the others list.
       if (caller?.aborted === true) throw error
-      return []
+      return options?.fallback ?? []
     }
   }))
   const seen = new Set<string>()
@@ -121,7 +214,7 @@ export async function unionAccountCatalogs(
 export interface AccountStoreIo<S> {
   list(): Promise<AccountEntry<S>[]>
   get(account?: string): Promise<S | undefined>
-  save(account: string, session: S, attempted?: S): Promise<void>
+  save(account: string, session: S, attempted?: S, mayRestore?: () => boolean): Promise<void>
   remove(account: string, attempted?: S): Promise<void>
   /** Resolve a legacy alias to the canonical account key. */
   resolve?(account: string): Promise<string>
@@ -132,9 +225,11 @@ export interface AccountTokenManagerOptions<S extends TimedSession> {
   /** Human-readable provider name for error messages. */
   displayName: string
   /** Provider hooks shared by every account (load/save/remove are bound per account). */
-  makeOptions: (account: string) => Omit<TokenManagerOptions<S>, 'load' | 'save' | 'remove' | 'onRemoved' | 'displayName'>
+  makeOptions: (account: string) => Omit<TokenManagerOptions<S>, 'load' | 'save' | 'remove' | 'onRemoved' | 'onRenewed' | 'displayName'>
   /** Called after a permanent refresh failure deleted one account's session. */
   onAccountRemoved?: (account: string) => void
+  /** Called when one account's login was renewed. */
+  onAccountRenewed?: (account: string) => void
   /** Store backend; defaults to the durable auth store. */
   io?: AccountStoreIo<S>
 }
@@ -148,10 +243,13 @@ export class AccountTokenManager<S extends TimedSession> {
     this.io = options.io ?? {
       list: () => listAccounts(provider) as Promise<AccountEntry<S>[]>,
       get: account => getAccountSession(provider, account) as Promise<S | undefined>,
-      save: (account, session, attempted) =>
-        saveAccountSession(provider, account, session as never, undefined, provider === 'google-ai-ultra' ? attempted : undefined),
+      // A login or logout during the refresh wins over what came of it.
+      // Google's refresh tokens are not single-use, so a login missing there was logged out.
+      save: (account, session, attempted, mayRestore) => saveAccountSession(
+        provider, account, session as never, undefined, attempted, provider === 'google-ai-ultra' ? undefined : mayRestore,
+      ),
       remove: (account, attempted) => deleteAccountSession(provider, account, undefined,
-        provider === 'google-ai-ultra' && attempted
+        attempted
           ? current => current.accessToken === attempted.accessToken && current.refreshToken === attempted.refreshToken
           : undefined),
       resolve: account => resolveAccountKey(provider, account),
@@ -183,6 +281,11 @@ export class AccountTokenManager<S extends TimedSession> {
     return this.tokensFor(key).session(forceRefresh)
   }
 
+  /** The account logged in or out: drop what an earlier refresh left in memory, such as a session that could not be saved. */
+  forget(account: string): void {
+    this.managers.get(account)?.forget()
+  }
+
   /** Resolve a legacy alias before it reaches any per-account manager or cache. */
   resolveAccount(account: string): Promise<string> {
     return this.io.resolve?.(account) ?? Promise.resolve(account)
@@ -208,8 +311,8 @@ export class AccountTokenManager<S extends TimedSession> {
         displayName: this.options.displayName,
         ...this.options.makeOptions(account),
         load: () => io.get(boundAccount),
-        save: async (session, attempted) => {
-          await io.save(boundAccount, session, attempted)
+        save: async (session, attempted, mayRestore) => {
+          await io.save(boundAccount, session, attempted, mayRestore)
           const canonical = await this.resolveAccount(boundAccount)
           if (canonical !== boundAccount) {
             // Move the binding as well as the cache entry: logout can delete
@@ -222,6 +325,7 @@ export class AccountTokenManager<S extends TimedSession> {
         },
         remove: attempted => io.remove(boundAccount, attempted),
         onRemoved: () => { this.options.onAccountRemoved?.(boundAccount) },
+        onRenewed: () => { this.options.onAccountRenewed?.(boundAccount) },
       })
       this.managers.set(account, manager)
     }

@@ -15,7 +15,7 @@
  */
 
 import { createHash } from 'node:crypto'
-import { EMPTY_RESPONSE_CODE, errorChain, LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { EMPTY_RESPONSE_CODE, LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type {
   GenerateOptions,
   LlmModelInfo,
@@ -46,14 +46,16 @@ import {
 } from '../translate/copilot-gemini-schema.js'
 import { streamResponses, toResponsesInput, toResponsesTools } from '../translate/responses.js'
 import type { ReasoningReplayItem, ResponsesRequestInput, ResponsesStreamEvent } from '../translate/responses.js'
+import { AccountCatalogs } from './account-catalogs.js'
 import {
   httpLlmError,
   idleWatchdog,
   mapFetchFailure,
   mergeReasoning,
-  ModelCatalogCache,
   discoverAcrossAccounts,
+  catalogAfterFailure,
   discoverOrRetryAuth,
+  EmptyCatalogError,
   isDiscoveryAborted,
   isMissingOrInvalidCredential,
   oauthEndpointError,
@@ -188,8 +190,7 @@ interface CopilotTokenPair {
 
 /**
  * Exchange a long-lived GitHub OAuth token for a short-lived Copilot API
- * token. A 401/403 means the GitHub token is revoked or the account lost its
- * Copilot subscription — permanent, re-login required.
+ * token.
  * @param githubToken - the GitHub OAuth token from the device flow.
  * @param fetchFn - fetch implementation (injectable for tests).
  * @returns the Copilot API token and its expiry.
@@ -205,7 +206,7 @@ export async function exchangeCopilotToken(
       ...copilotHeaders(false, await latestVsCodeVersion(fetchFn)),
     },
   })
-  if (!response.ok) throw await oauthEndpointError(response, 'copilot')
+  if (!response.ok) throw await oauthEndpointError(response, 'copilot token endpoint')
   const wire = await response.json() as CopilotTokenWire
   if (typeof wire.token !== 'string' || wire.token.length === 0) {
     throw new Error('copilot token endpoint returned no token')
@@ -276,11 +277,14 @@ export async function refreshCopilot(session: CopilotSession, fetchFn: FetchFn =
 
 /**
  * Whether a copilot refresh failure means the login is permanently gone.
+ * GitHub names no OAuth code for a revoked token; this message is its
+ * documented answer to one. A 403 can be a rate limit, a lost subscription or a
+ * proxy, none of which a new login would solve.
  * @param error - the thrown refresh error.
- * @returns true when re-login is the only fix (GitHub token revoked or the subscription lost).
+ * @returns true when re-login is the only fix (GitHub token revoked).
  */
 export function isCopilotPermanentRefreshError(error: unknown): boolean {
-  return error instanceof OAuthEndpointError && (error.status === 401 || error.status === 403)
+  return error instanceof OAuthEndpointError && error.status === 401 && /\bbad credentials\b/i.test(error.message)
 }
 
 /** The /models catalog entry subset this plugin reads. */
@@ -358,7 +362,7 @@ export async function fetchCopilotModels(
     },
     ...signal === undefined ? {} : { signal },
   })
-  if (!response.ok) throw await oauthEndpointError(response, 'copilot models')
+  if (!response.ok) throw await oauthEndpointError(response, 'copilot models endpoint')
   const payload = await response.json() as { data?: CopilotWireModel[] }
   if (!Array.isArray(payload.data)) throw new Error('copilot models endpoint returned no data array')
   const seen = new Set<string>()
@@ -398,7 +402,7 @@ export async function fetchCopilotModels(
   // An empty catalog from a 200 response is treated as a discovery failure so
   // the adapter falls back to the static catalog instead of vanishing from
   // the picker.
-  if (discovered.length === 0) throw new Error('copilot models endpoint returned an empty catalog')
+  if (discovered.length === 0) throw new EmptyCatalogError('copilot models endpoint returned an empty catalog')
   return discovered
 }
 
@@ -997,13 +1001,7 @@ interface ReasoningReplayEntry {
 
 /** Copilot wire adapter: one instance serves the `copilot` provider route. */
 export class CopilotAdapter extends LlmAdapter {
-  private readonly catalog: ModelCatalogCache
-  /** In-memory catalogs for non-default accounts (the persisted cache is the default's). */
-  private readonly accountCatalogs = new Map<string, ModelCatalogCache>()
-  private accountCatalogsInvalidated = false
-  private readonly invalidatedAccounts = new Set<string>()
-  /** Account whose snapshot currently lives in {@link catalog}; cleared on default change. */
-  private catalogOwner: string | undefined
+  readonly catalogs: AccountCatalogs
   /**
    * [2026-08-23]-[a reasoning model continuing a tool chain must get its
    * reasoning back or it restarts from scratch every tool round trip; the
@@ -1023,50 +1021,20 @@ export class CopilotAdapter extends LlmAdapter {
 
   constructor(private readonly options: CopilotAdapterOptions) {
     super()
-    this.catalog = new ModelCatalogCache(options.catalogStore, undefined, options.onCatalogChanged)
+    this.catalogs = new AccountCatalogs(options)
   }
 
   /** Discovery fetcher: resolves the session through the refresh-aware path. */
-  private async fetchCatalog(account?: string, signal?: AbortSignal): Promise<DiscoveredModel[]> {
-    return fetchCopilotModels(await this.options.tokens.session(account), this.options.fetchFn, signal)
+  private async fetchCatalog(account: string, signal = AbortSignal.timeout(DISCOVERY_TIMEOUT_MS)): Promise<DiscoveredModel[]> {
+    return discoverOrRetryAuth(
+      force => this.options.tokens.session(account, force), await this.catalogs.for(account),
+      session => fetchCopilotModels(session, this.options.fetchFn, signal),
+    )
   }
 
   /** Drop cached catalogs after login/logout so the next list does not reuse a stale plan. */
-  clearAccountCatalog(account?: string): void {
-    if (account === undefined) { this.accountCatalogsInvalidated = true; this.invalidatedAccounts.clear() }
-    else this.invalidatedAccounts.add(account)
-    if (account === undefined) {
-      for (const cache of this.accountCatalogs.values()) cache.invalidate()
-      this.accountCatalogs.clear()
-    } else {
-      this.accountCatalogs.get(account)?.invalidate()
-      this.accountCatalogs.delete(account)
-    }
-    if (account === undefined || this.catalogOwner === account || this.catalogOwner === undefined) {
-      this.catalogOwner = undefined
-      this.catalog.invalidate()
-    }
-  }
-
-  /** Default and secondary accounts each seed their own persisted catalog. */
-  private async catalogFor(account?: string): Promise<ModelCatalogCache> {
-    const defaultKey = await this.options.tokens.defaultAccount()
-    const key = account ?? defaultKey
-    if (key === undefined || key === defaultKey) {
-      if (this.catalogOwner !== undefined && this.catalogOwner !== defaultKey) {
-        this.catalog.invalidate()
-      }
-      this.catalogOwner = defaultKey
-      return this.catalog
-    }
-    let cache = this.accountCatalogs.get(key)
-    if (cache === undefined) {
-      cache = new ModelCatalogCache(this.options.accountCatalogStore?.(key), undefined, this.options.onCatalogChanged)
-      const invalidated = this.invalidatedAccounts.delete(key)
-      if (this.accountCatalogsInvalidated || invalidated) cache.invalidate()
-      this.accountCatalogs.set(key, cache)
-    }
-    return cache
+  clearAccountCatalog(account: string): void {
+    this.catalogs.clear(account)
   }
 
   override providerInfo(provider: string): LlmProviderInfo {
@@ -1081,7 +1049,18 @@ export class CopilotAdapter extends LlmAdapter {
     )
   }
 
-  private staticModels(provider: string): LlmModelInfo[] {
+  /** Picker rows for discovered entries. */
+  private listed(provider: string, models: readonly DiscoveredModel[]): LlmModelInfo[] {
+    return models.map(model => ({
+      provider,
+      id: model.id,
+      name: model.name,
+      ...model.description === undefined ? {} : { description: model.description },
+      ...model.inputModalities === undefined ? {} : { inputModalities: model.inputModalities },
+    }))
+  }
+
+  staticModels(provider: string): LlmModelInfo[] {
     return this.options.models.map(model => ({
       provider,
       id: model.id,
@@ -1108,39 +1087,27 @@ export class CopilotAdapter extends LlmAdapter {
       return unionAccountCatalogs(
         accounts,
         (key, accountSignal) => this.listOwnModels(provider, key, accountSignal, preferCached),
-        { timeoutMs: DISCOVERY_TIMEOUT_MS, ...signal === undefined ? {} : { signal } },
+        { timeoutMs: DISCOVERY_TIMEOUT_MS, fallback: this.staticModels(provider), ...signal === undefined ? {} : { signal } },
       )
     }
     if (!await this.options.tokens.hasSession(account)) {
       return []
     }
     if (!this.options.discovery) return this.staticModels(provider)
-    const catalog = await this.catalogFor(account)
+    const catalog = await this.catalogs.for(account)
     try {
       // The fetcher runs only on a cache miss, and resolves the session
       // through the refresh-aware path so an expired access token renews here
       // instead of failing discovery into the static fallback.
-      const discovered = await catalog.get(() => discoverOrRetryAuth(
-        force => this.options.tokens.session(account, force),
-        catalog,
-        () => this.fetchCatalog(account, signal),
-      ), preferCached)
-      return discovered.map(model => ({
-        provider,
-        id: model.id,
-        name: model.name,
-        ...model.description === undefined ? {} : { description: model.description },
-        ...model.inputModalities === undefined ? {} : { inputModalities: model.inputModalities },
-      }))
+      const discovered = await catalog.get(() => this.fetchCatalog(account, signal), preferCached)
+      return this.listed(provider, discovered)
     } catch (error: unknown) {
       if (isDiscoveryAborted(error, signal)) throw error
       // A permanent refresh failure deletes the stored session: the provider
       // is logged out, so hide it instead of showing a stale static catalog.
-      if (isMissingOrInvalidCredential(error)) return []
-      this.options.onWarn?.(
-        `copilot model discovery failed; using the built-in catalog (${errorChain(error)})`,
-      )
-      return this.staticModels(provider)
+      if (isMissingOrInvalidCredential(error) && !await this.options.tokens.hasSession(account)) return []
+      const known = catalogAfterFailure(catalog, 'copilot', error, this.options.onWarn)
+      return known === undefined ? this.staticModels(provider) : this.listed(provider, known)
     }
   }
 
@@ -1150,11 +1117,13 @@ export class CopilotAdapter extends LlmAdapter {
    * a long conversation — a mid-turn refetch must neither block nor fail the
    * call before provider I/O.
    */
-  private async discovered(model: string): Promise<DiscoveredModel | undefined> {
+  private async discovered(model: string, account?: string): Promise<DiscoveredModel | undefined> {
     if (!this.options.discovery) return undefined
-    const accounts = (await this.options.tokens.list()).map(entry => entry.key)
+    const accounts = account === undefined
+      ? (await this.options.tokens.list()).map(entry => entry.key)
+      : [account]
     return discoverAcrossAccounts(accounts, async account => {
-      const catalog = await this.catalogFor(account)
+      const catalog = await this.catalogs.for(account)
       const models = await catalog.resolve(() => this.fetchCatalog(account))
       return models?.find(entry => entry.id === model)
     })
@@ -1286,8 +1255,8 @@ export class CopilotAdapter extends LlmAdapter {
   }
 
   /** Capability resolution of the provider's own models (the pool resolves members here). */
-  async resolveOwnModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
-    const discovered = await this.discovered(model)
+  async resolveOwnModel(provider: string, model: string, account?: string): Promise<LlmResolvedModelInfo> {
+    const discovered = await this.discovered(model, account)
     const configured = this.options.models.find(entry => entry.id === model)
     // Efforts come from the discovered catalog's reasoning_effort array; a
     // model that did not advertise one exposes none, so the harness rejects
@@ -1331,7 +1300,7 @@ export class CopilotAdapter extends LlmAdapter {
       // tools with a reasoning effort (gpt-5.4 400s on the chat wire then).
       // A configured `wire` outranks the catalog (see configuredWireEntry).
       const configuredWire = this.configuredWireEntry(options.model)
-      const discovered = configuredWire === undefined ? await this.discovered(options.model) : undefined
+      const discovered = configuredWire === undefined ? await this.discovered(options.model, account) : undefined
       const wire = copilotRequestWire(configuredWire ?? discovered, options)
       const maxOutputTokens = discovered?.maxOutputTokens
       let session = await this.options.tokens.session(account)

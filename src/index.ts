@@ -102,8 +102,8 @@ import type {
 import { DISCOVERY_TIMEOUT_MS, validateModels, withTimeout } from './providers/common.js'
 import { startCatalogRefresh } from './providers/catalog-refresh.js'
 import type { ModelEntry, ProviderUsage } from './providers/common.js'
-import { AccountTokenManager } from './providers/accounts.js'
-import type { AccountAwareAdapter } from './providers/accounts.js'
+import { AccountTokenManager, refreshAccountCatalogs, routableModels } from './providers/accounts.js'
+import type { AccountAwareAdapter, CatalogRefreshFailure } from './providers/accounts.js'
 import { DEFAULT_RATE_LIMIT_MAX_WAIT_MS, resolveRateLimitWait } from './providers/rate-limit.js'
 import type { RateLimitConfig } from './providers/rate-limit.js'
 import { DEFAULT_PROMPT_CACHE_TTL } from './translate/anthropic.js'
@@ -121,7 +121,7 @@ import { ImageAccountPool } from './providers/image-pool.js'
 import { registerWithAlias } from './tools/registration.js'
 import { buildAccountPools, poolKey } from './providers/pool-family.js'
 import type { PoolDefinition, PoolMemberRef } from './providers/pool-family.js'
-import { PoolHealthRegistry } from './providers/pool-health.js'
+import { accountKey, PoolHealthRegistry } from './providers/pool-health.js'
 import { PoolUsageTracker } from './providers/pool-usage.js'
 import { BADGE_FORCE_MIN_INTERVAL_MS } from './usage/refresh-policy.js'
 import { observeUsageFetchers, type SnapshotObserver, type UsageFetchers } from './usage/snapshot-hook.js'
@@ -588,7 +588,8 @@ export class SubscriptionsAuthController implements AuthController {
     /** Device-flow attempts (copilot); polled in the background like the loopback flows. */
     private readonly deviceFlows: DeviceFlowManager,
     /** Announces an auth-state change so catalog readers re-query (fires `llm/adapters-updated`). */
-    private readonly onAuthChanged: (provider: ProviderId, account?: string) => void,
+    /** `loginChanged` is false when only the default account changed: every login, and so its model list, still holds. */
+    private readonly onAuthChanged: (provider: ProviderId, account: string, loginChanged?: boolean) => void,
     /** Lazy attachment-store lookup for the `image` endpoint. */
     private readonly resolveAttachments: () => AttachmentStore | undefined,
     /** Usage lookups for providers that expose a usage endpoint. */
@@ -1119,7 +1120,7 @@ export class SubscriptionsAuthController implements AuthController {
 
   async setDefault(provider: ProviderId, account: string): Promise<void> {
     await setDefaultAccount(provider, account)
-    this.onAuthChanged(provider, account)
+    this.onAuthChanged(provider, account, false)
   }
 }
 
@@ -1237,13 +1238,34 @@ export function apply(ctx: Context, config: Config): void {
     poolAdapter?.invalidate()
     for (const [route, handle] of handles) handle.replace([route])
   }
-  const authChanged = (provider: ProviderId, account?: string): void => {
+  /** End the blocks that failed token refreshes left on the account, for chat and for images. */
+  const clearRefreshBlocks = (provider: ProviderId, account: string): void => {
+    poolHealth?.clearRefreshBlocks(provider, account)
+    if (provider === 'codex' || provider === 'grok') imagePool.clearRefreshBlocks(provider, account)
+  }
+  /** The user asks to try again now. A lookup that needs no renewal, or a fixed model list, would not end the blocks. */
+  const endRefreshWaits = (provider: ProviderId, account: string): void => {
+    accountTokens.get(provider)?.tokensFor(account).releaseHold()
+    clearRefreshBlocks(provider, account)
+  }
+  /** The manual refresh: sessions keep using the saved lists until the new ones have loaded. */
+  const refreshCatalogs = async (provider: ProviderId): Promise<Map<string, CatalogRefreshFailure>> => {
+    const adapter = adapters.get(provider)
+    if (adapter === undefined) return new Map()
+    const accounts = (await accountTokens.get(provider)?.list() ?? []).map(({ key }) => key)
+    for (const account of accounts) endRefreshWaits(provider, account)
+    return refreshAccountCatalogs(adapter, provider, accounts)
+  }
+  const authChanged = (provider: ProviderId, account: string, loginChanged = true): void => {
     if (provider === 'codex' || provider === 'grok') imagePool.clear(provider, account)
     // Login, logout, and credential death all pass through here; a copilot
     // auth transition also drops the adapter's captured reasoning replay
     // state (isolation is already account-scoped — this is memory hygiene).
     if (provider === 'copilot') copilotAdapter?.clearReplayState()
-    adapters.get(provider)?.clearAccountCatalog(account)
+    if (loginChanged) {
+      adapters.get(provider)?.clearAccountCatalog(account)
+      accountTokens.get(provider)?.forget(account)
+    }
     poolHealth?.clear(provider, account)
     poolUsage?.invalidate(provider, account)
     poolAdapter?.invalidate()
@@ -1251,6 +1273,15 @@ export function apply(ctx: Context, config: Config): void {
     // picker re-queries (the changed provider's own catalog may shift too).
     for (const [route, handle] of handles) handle.replace([route])
   }
+  /** What a token refresh found out about an account's login. */
+  const loginEvents = (provider: ProviderId) => ({
+    onAccountRemoved: (account: string): void => { authChanged(provider, account) },
+    // The account can serve again wherever a failed refresh had blocked it.
+    onAccountRenewed: (account: string): void => {
+      clearRefreshBlocks(provider, account)
+      void adapters.get(provider)?.catalogs?.for(account).then(catalog => { catalog.noteLoginRenewed() }).catch(() => undefined)
+    },
+  })
   // Per-model default effort overrides: start the load so the adapters'
   // synchronous `defaultEffortOf` callbacks see the persisted state as soon
   // as the model picker resolves; a load failure leaves the overrides empty.
@@ -1339,10 +1370,18 @@ export function apply(ctx: Context, config: Config): void {
     }
   }
 
+  /** Each account's name in Settings, by `accountKey`, as of the last time the accounts were listed. */
+  const accountLabels = new Map<string, string>()
+  const labelledAccounts = async (provider: ProviderId): Promise<{ key: string; label: string }[]> =>
+    (await accountTokens.get(provider)?.list() ?? []).map(({ key, session }) => {
+      const label = accountOf(provider, session) ?? key
+      accountLabels.set(accountKey(provider, key), label)
+      return { key, label }
+    })
   const register = (provider: ProviderId, adapter: AccountAwareAdapter): AdapterRegistrationHandle => {
     const route = new AccountPreferencesAdapter({
       provider, adapter, settings: preferences, pool: () => poolAdapter, onRequestEnd,
-      accounts: async () => (await accountTokens.get(provider)?.list() ?? []).map(({ key, session }) => ({ key, label: accountOf(provider, session) ?? key })),
+      accounts: () => labelledAccounts(provider),
     })
     memberAdapters.set(provider, route.poolMember())
     return ctx.llm.registerAdapter([provider], route)
@@ -1358,7 +1397,7 @@ export function apply(ctx: Context, config: Config): void {
             refresh: refreshCodex,
             isPermanent: isCodexPermanentRefreshError,
           }),
-          onAccountRemoved: account => { authChanged('codex', account) },
+          ...loginEvents('codex'),
         })
         codexTokens = tokens
         accountTokens.set('codex', tokens as AccountTokenManager<StoredSession>)
@@ -1418,7 +1457,7 @@ export function apply(ctx: Context, config: Config): void {
               session.keychainBound === true ? refreshClaudeSynced(session, refreshClaude) : refreshClaude(session),
             isPermanent: isClaudePermanentRefreshError,
           }),
-          onAccountRemoved: account => { authChanged('claude', account) },
+          ...loginEvents('claude'),
         })
         claudeTokens = tokens
         accountTokens.set('claude', tokens as AccountTokenManager<StoredSession>)
@@ -1459,7 +1498,7 @@ export function apply(ctx: Context, config: Config): void {
             refresh: refreshGrok,
             isPermanent: isGrokPermanentRefreshError,
           }),
-          onAccountRemoved: account => { authChanged('grok', account) },
+          ...loginEvents('grok'),
         })
         grokTokens = tokens
         accountTokens.set('grok', tokens as AccountTokenManager<StoredSession>)
@@ -1498,7 +1537,7 @@ export function apply(ctx: Context, config: Config): void {
             refresh: refreshCopilot,
             isPermanent: isCopilotPermanentRefreshError,
           }),
-          onAccountRemoved: account => { authChanged('copilot', account) },
+          ...loginEvents('copilot'),
         })
         accountTokens.set('copilot', tokens as AccountTokenManager<StoredSession>)
         copilotAdapter = new CopilotAdapter({
@@ -1531,6 +1570,7 @@ export function apply(ctx: Context, config: Config): void {
             refresh: session => refreshGoogleAiUltra(session, googleCredentials),
             isPermanent: isGoogleAiUltraPermanentRefreshError,
           }),
+          ...loginEvents(provider),
           onAccountRemoved: account => {
             googleCooldowns.clear(account)
             authChanged(provider, account)
@@ -1538,7 +1578,7 @@ export function apply(ctx: Context, config: Config): void {
         })
         accountTokens.set(provider, tokens as AccountTokenManager<StoredSession>)
         const adapter = new GoogleAiUltraAdapter({
-          models: catalog[provider], streamIdleTimeoutMs, tokens, resolveAttachments, cooldowns: googleCooldowns,
+          models: catalog[provider], streamIdleTimeoutMs, tokens, resolveAttachments, cooldowns: googleCooldowns, onWarn,
           ...(config.googleAiUltra?.baseURL === undefined ? {} : { baseURL: config.googleAiUltra.baseURL }),
           defaultEffortOf: model => defaultEffortOf(provider, model),
         })
@@ -1555,7 +1595,7 @@ export function apply(ctx: Context, config: Config): void {
             refresh: refreshKimi,
             isPermanent: isKimiPermanentRefreshError,
           }),
-          onAccountRemoved: account => { authChanged('kimi', account) },
+          ...loginEvents('kimi'),
         })
         accountTokens.set('kimi', tokens as unknown as AccountTokenManager<StoredSession>)
         const adapter = new ChatSubscriptionAdapter({
@@ -1600,7 +1640,7 @@ export function apply(ctx: Context, config: Config): void {
             refresh: refreshGlm,
             isPermanent: isGlmPermanentRefreshError,
           }),
-          onAccountRemoved: account => { authChanged('glm', account) },
+          ...loginEvents('glm'),
         })
         accountTokens.set('glm', tokens as unknown as AccountTokenManager<StoredSession>)
         const adapter = new ChatSubscriptionAdapter({
@@ -1661,7 +1701,7 @@ export function apply(ctx: Context, config: Config): void {
             refresh: refreshQwen,
             isPermanent: isQwenPermanentRefreshError,
           }),
-          onAccountRemoved: account => { authChanged('qwen', account) },
+          ...loginEvents('qwen'),
         })
         accountTokens.set('qwen', tokens as unknown as AccountTokenManager<StoredSession>)
         const adapter = new ChatSubscriptionAdapter({
@@ -1756,18 +1796,21 @@ export function apply(ctx: Context, config: Config): void {
         const sources: Parameters<typeof buildAccountPools>[0] = {}
         await Promise.all([...adapters].map(async ([provider, adapter]) => {
           try {
-            const accounts = (await accountTokens.get(provider)?.list() ?? []).map(entry => entry.key)
+            const accounts = await labelledAccounts(provider)
             if (accounts.length === 0) return
-            const catalogs = (await Promise.all(accounts.map(async account => {
-              const models = await withTimeout(
-                signal => adapter.listOwnModels(provider, account, signal, true),
-                POOL_USAGE_TIMEOUT_MS,
-              )
+            const catalogs = (await Promise.all(accounts.map(async ({ key: account, label }) => {
+              const { models, failure } = await routableModels(adapter, provider, account, POOL_USAGE_TIMEOUT_MS, label)
+              // A login can also be refused while its list is known, and then the list is complete.
+              const unknown = (await adapter.catalogs?.for(account))?.lastKnown() === undefined
               const settings = preferences.get(provider).accounts
               const policy = settings && Object.hasOwn(settings, account) ? settings[account] : undefined
-              return models === undefined ? undefined : { account, models: models.filter(model => accountAllowsPool(policy, model.id)) }
-            }))).filter(entry => entry !== undefined)
-            if (catalogs.length > 0) sources[provider] = { catalogs }
+              return {
+                account,
+                models: models.filter(model => accountAllowsPool(policy, model.id)),
+                omission: (model: string) => unknown && accountAllowsPool(policy, model) ? failure : undefined,
+              }
+            })))
+            sources[provider] = { catalogs }
           } catch {
             // Discovery failures are already reported by the owning adapter.
           }
@@ -1792,6 +1835,7 @@ export function apply(ctx: Context, config: Config): void {
       strategy: poolConfig?.strategy ?? 'quota_aware',
       switchMargin: poolConfig?.switchMargin ?? 2,
       defaultAccount: provider => accountTokens.get(provider)?.defaultAccount() ?? Promise.resolve(undefined),
+      accountLabel: (provider, account) => accountLabels.get(accountKey(provider, account)),
       resolveAccount: (provider, account) => accountTokens.get(provider)?.resolveAccount(account) ?? Promise.resolve(account),
       families,
       tiers: poolConfig?.tiers ?? {},
@@ -1859,8 +1903,7 @@ export function apply(ctx: Context, config: Config): void {
         claudeVersion.invalidate()
         // This is not an auth transition: retain health, usage and Copilot
         // reasoning replay, but bypass every account's discovery cache.
-        for (const adapter of adapters.values()) adapter.clearAccountCatalog()
-        poolAdapter?.invalidate()
+        await Promise.all([...adapters.keys()].map(refreshCatalogs))
         for (const [route, handle] of handles) handle.replace([route])
       }
       const visible = new Set((await ctx.llm.listProviders()).map(provider => provider.id))
@@ -1957,7 +2000,10 @@ export function apply(ctx: Context, config: Config): void {
       ...providers.includes('claude') ? { claude: presentedVersion(claudeVersion) } : {},
     },
     resetRedemption,
-    (provider, account) => poolHealth?.clear(provider, account),
+    (provider, account) => {
+      poolHealth?.clear(provider, account)
+      endRefreshWaits(provider, account)
+    },
     googleCooldowns,
     () => config.glm?.station === 'zai' ? 'zai' : 'bigmodel',
   ), speed, {
@@ -1979,18 +2025,18 @@ export function apply(ctx: Context, config: Config): void {
       await loadModelDefaults()
       const adapter = adapters.get(provider)
       if (!adapter) throw new BadRequest(`provider ${provider} is not configured`)
+      let refreshFailures = new Map<string, CatalogRefreshFailure>()
       if (force) {
         if (provider === 'codex') codexVersion.invalidate()
         if (provider === 'claude') claudeVersion.invalidate()
-        adapter.clearAccountCatalog()
-        poolAdapter?.invalidate()
+        refreshFailures = await refreshCatalogs(provider)
       }
       const models = await fullCatalogs.get(provider)!(provider)
       // Enumerate each account once, with the same bounds used by pool discovery.
       const accounts = await accountTokens.get(provider)?.list() ?? []
       const accountCatalogs = await Promise.all(accounts.map(async account => ({
         account: account.key,
-        models: await withTimeout(signal => adapter.listOwnModels(provider, account.key, signal, !force), DISCOVERY_TIMEOUT_MS).catch(() => undefined),
+        models: await withTimeout(signal => adapter.listOwnModels(provider, account.key, signal, true), DISCOVERY_TIMEOUT_MS).catch(() => undefined),
       })))
       const tierIds = new Set((await poolAdapter?.modelsForProvider(provider).catch(() => []) ?? []).map(model => model.id))
       const fastModels = new Set(provider === 'codex' ? await codexAdapter?.fastCapableModels() ?? [] : [])
@@ -2061,7 +2107,10 @@ export function apply(ctx: Context, config: Config): void {
         ...(provider === 'claude' ? { promptCacheTtlDefault: claudePromptCacheTtl } : {}),
         accounts: accounts.map(({ key, session }) => {
           const catalog = accountCatalogs.find(entry => entry.account === key)?.models
-          return { key, label: accountOf(provider, session) ?? key, models: (catalog ?? []).map(({ id, name }) => ({ id, name })), ...(catalog === undefined ? { unavailable: true } : {}) }
+          return {
+            key, label: accountOf(provider, session) ?? key, models: (catalog ?? []).map(({ id, name }) => ({ id, name })),
+            ...(catalog === undefined ? { unavailable: true } : {}), ...refreshFailures.get(key),
+          }
         }),
       }
     },

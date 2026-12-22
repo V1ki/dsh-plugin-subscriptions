@@ -607,7 +607,9 @@ export async function getAccountSession<K extends ProviderId>(
  * @param account - the account key (see {@link accountKeyOf}).
  * @param session - the fresh session from a login or refresh.
  * @param path - store file path; defaults to {@link authFilePath}.
- * @throws when the session is missing accessToken/refreshToken/expiresAt.
+ * @param expected - the session that a refresh renewed; nothing is written once another one, or none, is stored.
+ * @param mayRestore - asked when none is stored: whether to write all the same.
+ * @throws when the session is missing accessToken/refreshToken/expiresAt, or is no longer the expected one.
  */
 export async function saveAccountSession<K extends ProviderId>(
   provider: K,
@@ -615,25 +617,27 @@ export async function saveAccountSession<K extends ProviderId>(
   session: SessionOf<K>,
   path = authFilePath(),
   expected?: { accessToken: string; refreshToken: string },
+  mayRestore?: () => boolean,
 ): Promise<void> {
   assertSessionShape(provider, account, session)
   return serialize(path, async () => {
     const store = await loadStore(path)
     const entry = store[provider] as ProviderAccounts<SessionOf<K>> | undefined
-    if (entry !== undefined) {
-      account = resolveAccount(entry, account)
-      if (provider === 'codex') {
-        account = reconcileCodexIdentity(
-          entry as unknown as ProviderAccounts<CodexSession>,
-          session as unknown as CodexSession,
-        ) ?? accountKeyOf('codex', session as unknown as CodexSession)
+    if (entry !== undefined) account = resolveAccount(entry, account)
+    if (expected !== undefined) {
+      // Compared before the claims of a renewed codex session can move it to another key.
+      const current = entry?.accounts[account] as StoredSession | undefined
+      const unchanged = current === undefined ? mayRestore?.() === true
+        : current.accessToken === expected.accessToken && current.refreshToken === expected.refreshToken
+      if (!unchanged) {
+        throw new LlmError(`The ${provider} sign-in changed during token refresh. Retry with the current account.`, 'MISSING_CREDENTIAL')
       }
     }
-    if (expected !== undefined) {
-      const current = entry?.accounts[account] as StoredSession | undefined
-      if (current?.accessToken !== expected.accessToken || current.refreshToken !== expected.refreshToken) {
-        throw new LlmError('Google AI Ultra sign-in changed during token refresh. Retry with the current account.', 'MISSING_CREDENTIAL')
-      }
+    if (entry !== undefined && provider === 'codex') {
+      account = reconcileCodexIdentity(
+        entry as unknown as ProviderAccounts<CodexSession>,
+        session as unknown as CodexSession,
+      ) ?? accountKeyOf('codex', session as unknown as CodexSession)
     }
     ;(store as Record<string, unknown>)[provider] = {
       ...entry,

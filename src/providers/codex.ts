@@ -26,6 +26,7 @@ import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { resolveImages } from '../translate/resolved.js'
 import { streamResponses, toResponsesInput, toResponsesTools } from '../translate/responses.js'
 import type { ResponsesRequestInput } from '../translate/responses.js'
+import { AccountCatalogs } from './account-catalogs.js'
 import {
   deterministicSessionId,
   effortDisplayName,
@@ -33,11 +34,12 @@ import {
   idleWatchdog,
   mapFetchFailure,
   mergeReasoning,
-  ModelCatalogCache,
   discoverAcrossAccounts,
+  catalogAfterFailure,
   discoverOrRetryAuth,
+  EmptyCatalogError,
   isDiscoveryAborted,
-  isDiscoveryAuthFailure,
+  isUnauthorized,
   isMissingOrInvalidCredential,
   oauthEndpointError,
   OAuthEndpointError,
@@ -255,7 +257,7 @@ export async function exchangeCodexCode(code: string, verifier: string, redirect
       code_verifier: verifier,
     }).toString(),
   })
-  if (!response.ok) throw await oauthEndpointError(response, 'codex')
+  if (!response.ok) throw await oauthEndpointError(response, 'codex token endpoint')
   return codexSession(await response.json() as CodexTokenResponse)
 }
 
@@ -274,7 +276,7 @@ export async function refreshCodex(session: CodexSession): Promise<CodexSession>
       refresh_token: session.refreshToken,
     }),
   })
-  if (!response.ok) throw await oauthEndpointError(response, 'codex')
+  if (!response.ok) throw await oauthEndpointError(response, 'codex token endpoint')
   return codexSession(await response.json() as CodexTokenResponse, session)
 }
 
@@ -324,7 +326,7 @@ export async function fetchCodexResetCredits(
     },
     ...signal === undefined ? {} : { signal },
   })
-  if (!response.ok) throw await oauthEndpointError(response, 'codex reset credits')
+  if (!response.ok) throw await oauthEndpointError(response, 'codex reset credits endpoint')
   const payload = await response.json() as { credits?: unknown }
   if (!Array.isArray(payload?.credits)) throw new Error('codex reset credits: unexpected response (missing credits array)')
   return payload.credits.flatMap((value): NonNullable<ProviderUsage['resetCredits']> => {
@@ -357,7 +359,7 @@ export async function consumeCodexResetCredit(
     body: JSON.stringify({ redeem_request_id: requestId, credit_id: creditId }),
     ...signal === undefined ? {} : { signal },
   })
-  if (!response.ok) throw await oauthEndpointError(response, 'codex consume reset')
+  if (!response.ok) throw await oauthEndpointError(response, 'codex consume reset endpoint')
   const payload = await response.json() as { code?: unknown }
   if (payload?.code === 'reset') return 'reset'
   if (payload?.code === 'nothing_to_reset') return 'nothing_to_reset'
@@ -480,7 +482,7 @@ export async function fetchCodexUsage(
     },
     ...signal === undefined ? {} : { signal },
   })
-  if (!response.ok) throw await oauthEndpointError(response, 'codex usage')
+  if (!response.ok) throw await oauthEndpointError(response, 'codex usage endpoint')
   const payload = await response.json() as {
     plan_type?: string
     rate_limit?: { primary_window?: unknown; secondary_window?: unknown }
@@ -571,7 +573,7 @@ export async function fetchCodexModels(
     },
     ...signal === undefined ? {} : { signal },
   })
-  if (!response.ok) throw await oauthEndpointError(response, 'codex models')
+  if (!response.ok) throw await oauthEndpointError(response, 'codex models endpoint')
   const payload = await response.json() as { models?: CodexWireModel[] }
   if (!Array.isArray(payload.models)) throw new Error('codex models endpoint returned no models array')
   const discovered: DiscoveredModel[] = []
@@ -621,7 +623,7 @@ export async function fetchCodexModels(
   // client_version too old): surface it as a discovery failure so the adapter
   // falls back to the static catalog instead of vanishing from the picker.
   if (discovered.length === 0) {
-    throw new Error(`codex models endpoint returned an empty catalog (client_version ${version})`)
+    throw new EmptyCatalogError(`codex models endpoint returned an empty catalog (client_version ${version})`)
   }
   return discovered
 }
@@ -823,65 +825,27 @@ export function projectCodexMessages(messages: readonly Message[]): Message[] {
 
 /** Codex wire adapter: one instance serves the `codex` provider route. */
 export class CodexAdapter extends LlmAdapter {
-  private readonly catalog: ModelCatalogCache
-  /** In-memory catalogs for non-default accounts (the persisted cache is the default's). */
-  private readonly accountCatalogs = new Map<string, ModelCatalogCache>()
-  private accountCatalogsInvalidated = false
-  private readonly invalidatedAccounts = new Set<string>()
-  /** Account whose snapshot currently lives in {@link catalog}; cleared on default change. */
-  private catalogOwner: string | undefined
+  readonly catalogs: AccountCatalogs
 
   constructor(private readonly options: CodexAdapterOptions) {
     super()
     codexClientVersion(options.clientVersion)
-    this.catalog = new ModelCatalogCache(options.catalogStore, undefined, options.onCatalogChanged)
+    this.catalogs = new AccountCatalogs(options)
   }
 
   /** Discovery fetcher: resolves the session through the refresh-aware path. */
-  private async fetchCatalog(account?: string, signal?: AbortSignal): Promise<DiscoveredModel[]> {
+  private async fetchCatalog(account: string, signal = AbortSignal.timeout(DISCOVERY_TIMEOUT_MS)): Promise<DiscoveredModel[]> {
     const version = this.options.clientVersion ?? await this.options.resolveClientVersion?.()
-    signal?.throwIfAborted()
-    return fetchCodexModels(await this.options.tokens.session(account), this.options.fetchFn, signal, version)
+    signal.throwIfAborted()
+    return discoverOrRetryAuth(
+      force => this.options.tokens.session(account, force), await this.catalogs.for(account),
+      session => fetchCodexModels(session, this.options.fetchFn, signal, version),
+    )
   }
 
   /** Drop cached catalogs after login/logout so the next list does not reuse a stale plan. */
-  clearAccountCatalog(account?: string): void {
-    if (account === undefined) { this.accountCatalogsInvalidated = true; this.invalidatedAccounts.clear() }
-    else this.invalidatedAccounts.add(account)
-    // invalidate() also drops the persisted snapshot, so a logged-out account
-    // cannot resurface its models from disk.
-    if (account === undefined) {
-      for (const cache of this.accountCatalogs.values()) cache.invalidate()
-      this.accountCatalogs.clear()
-    } else {
-      this.accountCatalogs.get(account)?.invalidate()
-      this.accountCatalogs.delete(account)
-    }
-    if (account === undefined || this.catalogOwner === account || this.catalogOwner === undefined) {
-      this.catalogOwner = undefined
-      this.catalog.invalidate()
-    }
-  }
-
-  /** Default and secondary accounts each seed their own persisted catalog. */
-  private async catalogFor(account?: string): Promise<ModelCatalogCache> {
-    const defaultKey = await this.options.tokens.defaultAccount()
-    const key = account ?? defaultKey
-    if (key === undefined || key === defaultKey) {
-      if (this.catalogOwner !== undefined && this.catalogOwner !== defaultKey) {
-        this.catalog.invalidate()
-      }
-      this.catalogOwner = defaultKey
-      return this.catalog
-    }
-    let cache = this.accountCatalogs.get(key)
-    if (cache === undefined) {
-      cache = new ModelCatalogCache(this.options.accountCatalogStore?.(key), undefined, this.options.onCatalogChanged)
-      const invalidated = this.invalidatedAccounts.delete(key)
-      if (this.accountCatalogsInvalidated || invalidated) cache.invalidate()
-      this.accountCatalogs.set(key, cache)
-    }
-    return cache
+  clearAccountCatalog(account: string): void {
+    this.catalogs.clear(account)
   }
 
   /** Picker rows for discovered entries (the wire id doubles as the route id). */
@@ -903,7 +867,7 @@ export class CodexAdapter extends LlmAdapter {
    */
   async lastKnownOwnModels(provider: string, account: string): Promise<readonly LlmModelInfo[] | undefined> {
     if (!this.options.discovery || !await this.options.tokens.hasSession(account)) return undefined
-    const known = (await this.catalogFor(account)).lastKnown()
+    const known = (await this.catalogs.for(account)).lastKnown()
     return known === undefined ? undefined : this.listed(provider, known)
   }
 
@@ -919,7 +883,7 @@ export class CodexAdapter extends LlmAdapter {
     )
   }
 
-  private staticModels(provider: string): LlmModelInfo[] {
+  staticModels(provider: string): LlmModelInfo[] {
     return this.options.models.map(model => ({
       provider,
       id: model.id,
@@ -946,35 +910,31 @@ export class CodexAdapter extends LlmAdapter {
       return unionAccountCatalogs(
         accounts,
         (key, accountSignal) => this.listOwnModels(provider, key, accountSignal, preferCached),
-        { timeoutMs: this.options.discoveryTimeoutMs ?? DISCOVERY_TIMEOUT_MS, ...signal === undefined ? {} : { signal } },
+        { timeoutMs: this.options.discoveryTimeoutMs ?? DISCOVERY_TIMEOUT_MS, fallback: this.staticModels(provider), ...signal === undefined ? {} : { signal } },
       )
     }
     if (!await this.options.tokens.hasSession(account)) {
       return []
     }
     if (!this.options.discovery) return this.staticModels(provider)
-    const catalog = await this.catalogFor(account)
+    const catalog = await this.catalogs.for(account)
     try {
       // The fetcher runs only on a cache miss, and resolves the session
       // through the refresh-aware path so an expired access token renews here
       // instead of failing discovery into the static fallback.
-      const discovered = await catalog.get(() => discoverOrRetryAuth(
-        force => this.options.tokens.session(account, force),
-        catalog,
-        () => this.fetchCatalog(account, signal),
-      ), preferCached)
+      const discovered = await catalog.get(() => this.fetchCatalog(account, signal), preferCached)
       return this.listed(provider, discovered)
     } catch (error: unknown) {
       // A cancelled discovery must not fall back to the static catalog — the
       // caller (pool assembly) treats abort as "this account sits out".
       if (isDiscoveryAborted(error, signal)) throw error
-      // A permanent refresh failure deletes the stored session: the provider
-      // is logged out, so hide it instead of showing a stale static catalog.
+      // The login is gone or was refused, so hide its models instead of
+      // showing a stale static catalog. A request reports why.
       if (isMissingOrInvalidCredential(error)) return []
       // The backend rejected the token again right after a forced refresh:
       // the login is revoked server-side. Listing the built-in catalog here
       // would route requests to a dead account and show phantom models.
-      if (isDiscoveryAuthFailure(error)) {
+      if (isUnauthorized(error)) {
         const who = (await this.options.tokens.peek(account))?.emailAddress ?? account ?? 'default account'
         this.options.onWarn?.(
           `codex rejected the login of ${who}; hiding its models until it logs in again (${errorChain(error)})`,
@@ -984,17 +944,8 @@ export class CodexAdapter extends LlmAdapter {
       // A transient failure (network, 5xx, timeout) must not demote a
       // working account to the built-in catalog, which lags the backend by
       // generations: the last successful discovery is the truthful answer.
-      const known = catalog.lastKnown()
-      if (known !== undefined) {
-        this.options.onWarn?.(
-          `codex model discovery failed; using the last discovered catalog (${errorChain(error)})`,
-        )
-        return this.listed(provider, known)
-      }
-      this.options.onWarn?.(
-        `codex model discovery failed; using the built-in catalog (${errorChain(error)})`,
-      )
-      return this.staticModels(provider)
+      const known = catalogAfterFailure(catalog, 'codex', error, this.options.onWarn)
+      return known === undefined ? this.staticModels(provider) : this.listed(provider, known)
     }
   }
 
@@ -1011,7 +962,7 @@ export class CodexAdapter extends LlmAdapter {
       ? (await this.options.tokens.list()).map(entry => entry.key)
       : [account]
     return discoverAcrossAccounts(accounts, async account => {
-      const catalog = await this.catalogFor(account)
+      const catalog = await this.catalogs.for(account)
       const models = await catalog.resolve(() => this.fetchCatalog(account))
       return models?.find(entry => entry.id === model)
     })
@@ -1034,7 +985,7 @@ export class CodexAdapter extends LlmAdapter {
     const ids: string[] = []
     for (const account of accounts) {
       try {
-        const catalog = await this.catalogFor(account)
+        const catalog = await this.catalogs.for(account)
         const models = await catalog.resolve(() => this.fetchCatalog(account))
         for (const model of models ?? []) {
           if (model.fastTier !== true || seen.has(model.id)) continue

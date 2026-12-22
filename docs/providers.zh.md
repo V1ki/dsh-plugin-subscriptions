@@ -4,6 +4,16 @@
 
 本文档汇总 `dsh-plugin-subscriptions` 各订阅服务商的认证流程、上游端点、协议细节与高级选项。YAML 配置项与本地存储路径请见[配置与本地存储](./configuration-and-storage.zh.md)；多账号故障切换与冷却策略请见[账号池与限流机制](./pool-and-rate-limits.zh.md)。
 
+## 模型列表与查询失败
+
+只有账号自己的模型列表包含某个模型时，请求才会发往该账号。除列表固定的 Google AI Ultra 外，各服务商都会按账号查询列表，并保存到 `models.json`。一个账号的列表不会用于其他账号。
+
+- **新列表加载成功前，继续使用上一次成功的列表。** 手动刷新，或令牌刷新因网络、服务端错误而失败时也是如此。查询失败时，会话继续使用已保存的列表。手动刷新后，模型列表编辑器会列出查询失败的账号及原因。
+- **登录状态变化会清除该账号的列表。** 令牌刷新后，模型端点仍以 HTTP `401` 拒绝该登录时也会清除。这种没有效果的刷新在五分钟内不会重复，但下一次请求会再次查询列表。`403` 等其他响应不会触发令牌刷新，也不会清除列表。其他账号的列表会保留，切换默认账号不会清除任何列表。
+- **明确的答复对该账号即为最终结果。** 返回空列表、`403`、`404`，或 Qwen 控制台登录被拒绝后，五分钟内不会再次查询列表，除非点击**刷新**。没有已保存的列表时，该账号只能使用内置模型，请求其他模型会直接返回服务商的答复。带有 `Retry-After` 的 `403` 是限流，属于临时错误。
+- **没有已保存的列表时，其他查询失败属于临时错误**，十秒内没有响应也算失败。此时模型选择器显示内置模型，对这些模型的请求仍可正常发送。请求其他模型，或使用无法核实的推理强度时，会返回 `TRANSPORT` 错误，并说明账号和原因。DSH 会按重试策略处理，每次重试都会重新查询列表。
+- **在账号池中，优先尝试列表包含该模型的账号。** 如果这些账号都无法处理请求，而另一个账号的列表加载失败，请求会返回同样的临时错误，不会报告所有账号都已耗尽额度。
+
 ---
 
 ## ChatGPT (Codex)
@@ -128,7 +138,7 @@
 ### 认证：两代令牌与实时 `Editor-Version`
 
 - **设备流 + 令牌交换**：通过 GitHub OAuth 设备流（`https://github.com/login/device/code` 与 `/login/oauth/access_token`，VS Code Copilot Chat 客户端 ID `Iv1.b507a08c87ecfe98`，scope `read:user`）获取长期有效的 GitHub OAuth 令牌并存于 `refreshToken`。
-- **短期 Copilot API 令牌**：每次刷新（过期前 5 分钟提前刷新或 401 重试）都会用 GitHub 令牌向 `https://api.github.com/copilot_internal/v2/token` 换取约 30 分钟有效的 Copilot API 令牌存入 `accessToken`（缺失 `expires_at` 时保守回退为 25 分钟）。换取接口返回 401/403 视为永久失效（令牌已撤销或订阅已过期）。
+- **短期 Copilot API 令牌**：每次刷新（过期前 5 分钟提前刷新或 401 重试）都会用 GitHub 令牌向 `https://api.github.com/copilot_internal/v2/token` 换取约 30 分钟有效的 Copilot API 令牌存入 `accessToken`（缺失 `expires_at` 时保守回退为 25 分钟）。只有换取接口返回 HTTP `401` 且 GitHub 的消息为 `Bad credentials` 时，才会移除登录信息。其他 `401` 会保留登录信息并提示重新登录，`403` 按暂时故障处理，详见[令牌刷新失败](./pool-and-rate-limits.zh.md#令牌刷新失败时)。
 - **实时 VS Code `Editor-Version`**：Copilot 会对过旧的 `Editor-Version` 返回 `401 IDE token expired`。`latestVsCodeVersion` 会从 `https://update.code.visualstudio.com/api/releases/stable` 拉取最新稳定版本号（缓存 24 小时，离线回退 `1.107.0`），并在 401 重试时强制刷新后再重新换取令牌。含图片输入时附加 `copilot-vision-request: true`。
 
 ### 双协议路由、自动改道与手动 `wire` 锁定

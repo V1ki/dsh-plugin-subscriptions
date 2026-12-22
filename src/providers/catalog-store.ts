@@ -136,7 +136,7 @@ function sanitizeModel(value: unknown): DiscoveredModel | undefined {
  */
 export function sanitizeSnapshot(value: unknown): CatalogSnapshot | undefined {
   if (typeof value !== 'object' || value === null) return undefined
-  const raw = value as { at?: unknown; models?: unknown }
+  const raw = value as { at?: unknown; models?: unknown; account?: unknown }
   if (typeof raw.at !== 'number' || !Number.isFinite(raw.at)) return undefined
   if (!Array.isArray(raw.models) || raw.models.length === 0) return undefined
   const seen = new Set<string>()
@@ -147,7 +147,7 @@ export function sanitizeSnapshot(value: unknown): CatalogSnapshot | undefined {
     seen.add(model.id)
     models.push(model)
   }
-  return { at: raw.at, models }
+  return { at: raw.at, models, ...typeof raw.account === 'string' ? { account: raw.account } : {} }
 }
 
 /** Read the whole file; missing or unparsable reads as an empty cache. */

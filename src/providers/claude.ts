@@ -5,7 +5,7 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { EMPTY_RESPONSE_CODE, errorChain, LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { EMPTY_RESPONSE_CODE, LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type {
   GenerateOptions,
   LlmModelInfo,
@@ -31,14 +31,16 @@ import {
   toAnthropicToolsDeferred,
 } from '../translate/anthropic.js'
 import type { AnthropicMessagesAssembly, PromptCacheTtl, ThinkingBinding } from '../translate/anthropic.js'
+import { AccountCatalogs } from './account-catalogs.js'
 import {
   httpLlmError,
   idleWatchdog,
   mapFetchFailure,
   mergeReasoning,
-  ModelCatalogCache,
   discoverAcrossAccounts,
+  catalogAfterFailure,
   discoverOrRetryAuth,
+  EmptyCatalogError,
   isDiscoveryAborted,
   isMissingOrInvalidCredential,
   oauthEndpointError,
@@ -48,6 +50,7 @@ import { AccountTokenManager, DISCOVERY_TIMEOUT_MS, unionAccountCatalogs } from 
 import type { CatalogPersistence, DiscoveredModel, FetchFn, ModelEntry, ProviderUsage, UsageWindow } from './common.js'
 import { proxiedFetch } from '../http.js'
 import { compareVersions } from './npm-cli-version.js'
+import { QUOTA_EXHAUSTED_PERCENT } from './pool-usage.js'
 import type { CliVersion } from './npm-cli-version.js'
 import {
   DEFAULT_RATE_LIMIT_WAIT,
@@ -325,7 +328,7 @@ export async function exchangeClaudeCode(
       state,
     }),
   })
-  if (!response.ok) throw await oauthEndpointError(response, 'claude')
+  if (!response.ok) throw await oauthEndpointError(response, 'claude token endpoint')
   return claudeSession(await response.json() as ClaudeTokenResponse, undefined, true)
 }
 
@@ -345,7 +348,7 @@ export async function refreshClaude(session: ClaudeSession): Promise<ClaudeSessi
       scope: session.scopes,
     }),
   })
-  if (!response.ok) throw await oauthEndpointError(response, 'claude')
+  if (!response.ok) throw await oauthEndpointError(response, 'claude token endpoint')
   const next = await claudeSession(await response.json() as ClaudeTokenResponse, session.refreshToken, false)
   return {
     ...next,
@@ -393,12 +396,30 @@ interface ClaudeLimitEntry {
   kind?: string
   percent?: number
   resets_at?: string
-  scope?: { model?: { display_name?: string } }
+  scope?: Record<string, { display_name?: string; id?: string } | string | null> | null
+}
+
+/** Windows read from one usage response shape, and whether any reported limit had to be left out. */
+type ClaudeWindows = Pick<ProviderUsage, 'partial'> & { windows: UsageWindow[] }
+
+/**
+ * The name of everything an entry is limited to, undefined for the whole
+ * account. Only a model stands under its plain name: any other part, such as a
+ * `surface`, keeps its key, so that the name matches no model and says that the
+ * limit may concern one.
+ */
+function claudeLimitScope(scope: ClaudeLimitEntry['scope']): string | undefined {
+  const parts = Object.entries(scope ?? {}).flatMap(([key, part]) => {
+    if (part === null || part === undefined) return []
+    const name = typeof part === 'string' ? part : part.display_name || part.id
+    return name ? key === 'model' ? name : `${key}: ${name}` : `${key}: ?`
+  })
+  return parts.length === 0 ? undefined : parts.join(', ')
 }
 
 /** Map the modern `limits` array; empty when absent or carrying nothing usable. */
-function claudeLimitsWindows(value: unknown): UsageWindow[] {
-  if (!Array.isArray(value)) return []
+function claudeLimitsWindows(value: unknown): ClaudeWindows {
+  if (!Array.isArray(value)) return { windows: [] }
   const windows: UsageWindow[] = []
   for (const raw of value) {
     if (typeof raw !== 'object' || raw === null) continue
@@ -407,17 +428,42 @@ function claudeLimitsWindows(value: unknown): UsageWindow[] {
     const kind: UsageWindow['kind'] = entry.kind === 'session'
       ? 'session'
       : entry.kind === 'weekly_all' || entry.kind === 'weekly_scoped' ? 'weekly' : 'other'
-    const scope = entry.scope?.model?.display_name
+    const scope = claudeLimitScope(entry.scope)
     const resetsAt = claudeResetsAt(entry.resets_at)
     windows.push({
       kind,
-      ...typeof scope === 'string' && scope.length > 0 ? { scope } : {},
+      ...scope === undefined ? {} : { scope },
       usedPercent: entry.percent,
       ...kind === 'weekly' ? { durationMs: 7 * 24 * 3600_000 } : {},
       ...resetsAt === undefined ? {} : { resetsAt },
     })
   }
-  return windows
+  return { windows, ...windows.length < value.length ? { partial: true } : {} }
+}
+
+/** Whether a bucket this code does not know is a limit that may be used up. */
+function isUnclearBucket(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) return false
+  const { utilization = null } = value as { utilization?: unknown }
+  return utilization !== null && !(typeof utilization === 'number' && utilization < QUOTA_EXHAUSTED_PERCENT)
+}
+
+/** Map the flat `five_hour`/`seven_day*` buckets. A null or absent bucket is a limit the account does not have. */
+function claudeLegacyWindows({
+  five_hour, seven_day, seven_day_opus, seven_day_sonnet,
+  extra_usage: _paidOverage, // no limit on the included quota
+  ...unknown
+}: Record<string, unknown>): ClaudeWindows {
+  const all: Parameters<typeof claudeLegacyWindow>[] = [
+    [five_hour, 'session'],
+    [seven_day, 'weekly'],
+    [seven_day_opus, 'weekly', 'Opus'],
+    [seven_day_sonnet, 'weekly', 'Sonnet'],
+  ]
+  const buckets = all.filter(([value]) => value !== undefined && value !== null)
+  const windows = buckets.map(bucket => claudeLegacyWindow(...bucket)).filter(window => window !== undefined)
+  const unclear = windows.length < buckets.length || Object.values(unknown).some(isUnclearBucket)
+  return { windows, ...unclear ? { partial: true } : {} }
 }
 
 /**
@@ -449,21 +495,10 @@ export async function fetchClaudeUsage(
     },
     ...signal === undefined ? {} : { signal },
   })
-  if (!response.ok) throw await oauthEndpointError(response, 'claude usage')
+  if (!response.ok) throw await oauthEndpointError(response, 'claude usage endpoint')
   const payload = await response.json() as Record<string, unknown>
   const modern = claudeLimitsWindows(payload.limits)
-  if (modern.length > 0) return { supported: true, windows: modern }
-  const windows: UsageWindow[] = []
-  const legacy = [
-    claudeLegacyWindow(payload.five_hour, 'session'),
-    claudeLegacyWindow(payload.seven_day, 'weekly'),
-    claudeLegacyWindow(payload.seven_day_opus, 'weekly', 'Opus'),
-    claudeLegacyWindow(payload.seven_day_sonnet, 'weekly', 'Sonnet'),
-  ]
-  for (const window of legacy) {
-    if (window !== undefined) windows.push(window)
-  }
-  return { supported: true, windows }
+  return { supported: true, ...modern, ...modern.windows.length > 0 ? {} : claudeLegacyWindows(payload) }
 }
 
 interface ClaudeModelCapabilities {
@@ -540,10 +575,10 @@ export async function fetchClaudeModels(
     },
     ...signal === undefined ? {} : { signal },
   })
-  if (!response.ok) throw await httpLlmError(response, 'claude models API')
+  if (!response.ok) throw await oauthEndpointError(response, 'claude models endpoint')
   const payload = await response.json() as { data?: ClaudeWireModel[] }
   if (!Array.isArray(payload.data)) {
-    throw new Error('claude models API returned an invalid catalog')
+    throw new Error('claude models endpoint returned an invalid catalog')
   }
   const models: DiscoveredModel[] = payload.data
     .filter((m): m is ClaudeWireModel & { id: string } => typeof m.id === 'string')
@@ -564,7 +599,7 @@ export async function fetchClaudeModels(
       }
     })
   if (models.length === 0) {
-    throw new Error('claude models API returned an empty catalog')
+    throw new EmptyCatalogError('claude models endpoint returned an empty catalog')
   }
   return models
 }
@@ -833,45 +868,25 @@ export function claudeRequest(
 
 /** Claude wire adapter: one instance serves the `claude` provider route. */
 export class ClaudeAdapter extends LlmAdapter {
-  private readonly catalog: ModelCatalogCache
-  /** In-memory catalogs for non-default accounts (the persisted cache is the default's). */
-  private readonly accountCatalogs = new Map<string, ModelCatalogCache>()
-  private accountCatalogsInvalidated = false
-  private readonly invalidatedAccounts = new Set<string>()
-  /** Account whose snapshot currently lives in {@link catalog}; cleared on default change. */
-  private catalogOwner: string | undefined
+  readonly catalogs: AccountCatalogs
   /** Per-(account, model) fast-mode refusal cooldowns (`${account}\0${model}` -> epoch ms). */
   private readonly fastCooldowns = new Map<string, number>()
 
   constructor(private readonly options: ClaudeAdapterOptions) {
     super()
-    this.catalog = new ModelCatalogCache(options.catalogStore, undefined, options.onCatalogChanged)
+    this.catalogs = new AccountCatalogs(options)
   }
 
-  private async fetchCatalog(account?: string, signal?: AbortSignal): Promise<DiscoveredModel[]> {
-    return fetchClaudeModels(
-      await this.options.tokens.session(account),
-      this.options.fetchFn,
-      signal,
-      this.options.resolveCliVersion,
+  private async fetchCatalog(account: string, signal = AbortSignal.timeout(DISCOVERY_TIMEOUT_MS)): Promise<DiscoveredModel[]> {
+    return discoverOrRetryAuth(
+      force => this.options.tokens.session(account, force), await this.catalogs.for(account),
+      session => fetchClaudeModels(session, this.options.fetchFn, signal, this.options.resolveCliVersion),
     )
   }
 
   /** Drop cached catalogs after login/logout so the next list does not reuse a stale plan. */
-  clearAccountCatalog(account?: string): void {
-    if (account === undefined) { this.accountCatalogsInvalidated = true; this.invalidatedAccounts.clear() }
-    else this.invalidatedAccounts.add(account)
-    if (account === undefined) {
-      for (const cache of this.accountCatalogs.values()) cache.invalidate()
-      this.accountCatalogs.clear()
-    } else {
-      this.accountCatalogs.get(account)?.invalidate()
-      this.accountCatalogs.delete(account)
-    }
-    if (account === undefined || this.catalogOwner === account || this.catalogOwner === undefined) {
-      this.catalogOwner = undefined
-      this.catalog.invalidate()
-    }
+  clearAccountCatalog(account: string): void {
+    this.catalogs.clear(account)
     this.clearFastCooldown(account)
   }
 
@@ -912,38 +927,29 @@ export class ClaudeAdapter extends LlmAdapter {
     this.fastCooldowns.set(`${accountKey}\0${model}`, Date.now() + durationMs)
   }
 
-  /** Default and secondary accounts each seed their own persisted catalog. */
-  private async catalogFor(account?: string): Promise<ModelCatalogCache> {
-    const defaultKey = await this.options.tokens.defaultAccount()
-    const key = account ?? defaultKey
-    if (key === undefined || key === defaultKey) {
-      if (this.catalogOwner !== undefined && this.catalogOwner !== defaultKey) {
-        this.catalog.invalidate()
-      }
-      this.catalogOwner = defaultKey
-      return this.catalog
-    }
-    let cache = this.accountCatalogs.get(key)
-    if (cache === undefined) {
-      cache = new ModelCatalogCache(this.options.accountCatalogStore?.(key), undefined, this.options.onCatalogChanged)
-      const invalidated = this.invalidatedAccounts.delete(key)
-      if (this.accountCatalogsInvalidated || invalidated) cache.invalidate()
-      this.accountCatalogs.set(key, cache)
-    }
-    return cache
-  }
-
-  private async discovered(model: string): Promise<DiscoveredModel | undefined> {
+  private async discovered(model: string, account?: string): Promise<DiscoveredModel | undefined> {
     if (!this.options.discovery) return undefined
-    const accounts = (await this.options.tokens.list()).map(entry => entry.key)
+    const accounts = account === undefined
+      ? (await this.options.tokens.list()).map(entry => entry.key)
+      : [account]
     return discoverAcrossAccounts(accounts, async account => {
-      const catalog = await this.catalogFor(account)
+      const catalog = await this.catalogs.for(account)
       const models = await catalog.resolve(() => this.fetchCatalog(account))
       return models?.find(entry => entry.id === model)
     })
   }
 
-  private staticModels(provider: string): LlmModelInfo[] {
+  /** Picker rows for discovered entries. */
+  private listed(provider: string, models: readonly DiscoveredModel[]): LlmModelInfo[] {
+    return models.map(model => ({
+      provider,
+      id: model.id,
+      name: model.name,
+      inputModalities: CLAUDE_MODALITIES,
+    }))
+  }
+
+  staticModels(provider: string): LlmModelInfo[] {
     return this.options.models.map(model => ({
       provider,
       id: model.id,
@@ -982,33 +988,22 @@ export class ClaudeAdapter extends LlmAdapter {
       return unionAccountCatalogs(
         accounts,
         (key, accountSignal) => this.listOwnModels(provider, key, accountSignal, preferCached),
-        { timeoutMs: DISCOVERY_TIMEOUT_MS, ...signal === undefined ? {} : { signal } },
+        { timeoutMs: DISCOVERY_TIMEOUT_MS, fallback: this.staticModels(provider), ...signal === undefined ? {} : { signal } },
       )
     }
     if (!await this.options.tokens.hasSession(account)) {
       return []
     }
     if (!this.options.discovery) return this.staticModels(provider)
-    const catalog = await this.catalogFor(account)
+    const catalog = await this.catalogs.for(account)
     try {
-      const models = await catalog.get(() => discoverOrRetryAuth(
-        force => this.options.tokens.session(account, force),
-        catalog,
-        () => this.fetchCatalog(account, signal),
-      ), preferCached)
-      return models.map(model => ({
-        provider,
-        id: model.id,
-        name: model.name,
-        inputModalities: CLAUDE_MODALITIES,
-      }))
+      const models = await catalog.get(() => this.fetchCatalog(account, signal), preferCached)
+      return this.listed(provider, models)
     } catch (error: unknown) {
       if (isDiscoveryAborted(error, signal)) throw error
-      if (isMissingOrInvalidCredential(error)) return []
-      this.options.onWarn?.(
-        `claude model discovery failed; using the built-in catalog (${errorChain(error)})`,
-      )
-      return this.staticModels(provider)
+      if (isMissingOrInvalidCredential(error) && !await this.options.tokens.hasSession(account)) return []
+      const known = catalogAfterFailure(catalog, 'claude', error, this.options.onWarn)
+      return known === undefined ? this.staticModels(provider) : this.listed(provider, known)
     }
   }
 
@@ -1028,12 +1023,8 @@ export class ClaudeAdapter extends LlmAdapter {
     }
     const perAccount = await Promise.all(accounts.map(async key => {
       try {
-        const catalog = await this.catalogFor(key)
-        return await catalog.resolve(() => discoverOrRetryAuth(
-          force => this.options.tokens.session(key, force),
-          catalog,
-          () => this.fetchCatalog(key),
-        )) ?? []
+        const catalog = await this.catalogs.for(key)
+        return await catalog.resolve(() => this.fetchCatalog(key)) ?? []
       } catch {
         return []
       }
@@ -1059,8 +1050,8 @@ export class ClaudeAdapter extends LlmAdapter {
   }
 
   /** Capability resolution of the provider's own models (the pool resolves members here). */
-  async resolveOwnModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
-    const disc = await this.discovered(model)
+  async resolveOwnModel(provider: string, model: string, account?: string): Promise<LlmResolvedModelInfo> {
+    const disc = await this.discovered(model, account)
     const configured = this.options.models.find(entry => entry.id === model)
     const reasoning = mergeReasoning(this.options.defaultEffortOf?.(model), disc?.reasoning)
     return {
@@ -1097,10 +1088,10 @@ export class ClaudeAdapter extends LlmAdapter {
       const accountKey = account ?? await this.options.tokens.defaultAccount() ?? 'default'
       let replayThinking = true
       let allowFast = !this.fastCoolingDown(accountKey, options.model)
-      let sent = await this.request(options, session, watchdog.signal, replayThinking, allowFast)
+      let sent = await this.request(options, session, watchdog.signal, account, replayThinking, allowFast)
       if (sent.response.status === 401) {
         session = await this.options.tokens.session(account, true)
-        sent = await this.request(options, session, watchdog.signal, replayThinking, allowFast)
+        sent = await this.request(options, session, watchdog.signal, account, replayThinking, allowFast)
       }
       let failure = sent.response.ok ? undefined : await this.failure(sent.response)
       while (failure !== undefined) {
@@ -1111,7 +1102,7 @@ export class ClaudeAdapter extends LlmAdapter {
           this.noteFastRefusal(accountKey, options.model, failure)
           this.options.onWarn?.(`claude: fast mode was refused; retrying at standard speed (${failure.message.slice(0, 200)})`)
           allowFast = false
-          sent = await this.request(options, session, watchdog.signal, replayThinking, allowFast)
+          sent = await this.request(options, session, watchdog.signal, account, replayThinking, allowFast)
           failure = sent.response.ok ? undefined : await this.failure(sent.response)
           continue
         }
@@ -1122,7 +1113,7 @@ export class ClaudeAdapter extends LlmAdapter {
           // records the refusal, so no thinking from before it is sent again.
           this.options.onWarn?.(`claude: replayed thinking was refused; retrying without it (${failure.message.slice(0, 200)})`)
           replayThinking = false
-          sent = await this.request(options, session, watchdog.signal, replayThinking, allowFast)
+          sent = await this.request(options, session, watchdog.signal, account, replayThinking, allowFast)
           failure = sent.response.ok ? undefined : await this.failure(sent.response)
           continue
         }
@@ -1168,6 +1159,7 @@ export class ClaudeAdapter extends LlmAdapter {
     options: GenerateOptions,
     session: ClaudeSession,
     signal: AbortSignal,
+    account: string | undefined,
     replayThinking = true,
     allowFast = true,
   ): Promise<{ response: Response; binding: ThinkingBinding; replayedThinking: number; fast: boolean }> {
@@ -1186,7 +1178,7 @@ export class ClaudeAdapter extends LlmAdapter {
         )
       }
     }
-    const disc = await this.discovered(options.model)
+    const disc = await this.discovered(options.model, account)
     const maxTokens = options.maxTokens
       ?? claudeMaxTokens(this.options.models.find(entry => entry.id === options.model), disc)
     const thinking = this.thinkingParam(disc?.thinkingType, maxTokens)

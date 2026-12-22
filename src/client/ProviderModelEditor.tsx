@@ -4,7 +4,7 @@ import type { ConnectionHandle } from '@deepseek-ai/dsh-api-remotes/client'
 import type { ProviderPreferences, SubagentSpeedTier, SubscriptionTool } from '../provider-settings.js'
 import type { SubscriptionProvider } from './SubscriptionsSection.js'
 import { callSubscriptionsAuth } from './subscriptions-rpc.js'
-import type { AccountCatalogRow } from './account-preferences.js'
+import { refreshFailureText, type AccountCatalogRow } from './account-preferences.js'
 import { contextWindowChoice, formatWindowLabel, modelEditorState, pruneDefaultContextOverrides, savedModelIds } from './model-filter.js'
 import type { SubscriptionsKey } from './locales.js'
 import { SettingHelp } from './SettingHelp.js'
@@ -110,7 +110,10 @@ export const ProviderModelEditor = forwardRef<ProviderModelEditorHandle, Props>(
     setError('')
     try {
       const data = await callSubscriptionsAuth<Catalog>(rpc, 'providerSettings', { provider, force })
-      if (generation.current === request) reset(data)
+      if (generation.current !== request) return
+      reset(data)
+      setError(data.accounts.flatMap(account => account.refreshError === undefined ? []
+        : t(refreshFailureText(account), { account: account.label, message: account.refreshError })).join('\n'))
     } catch (error) {
       if (generation.current === request) setError(String(error instanceof Error ? error.message : error))
     } finally {
@@ -213,7 +216,7 @@ export const ProviderModelEditor = forwardRef<ProviderModelEditorHandle, Props>(
       {busy && <span role="status">{t('modelDefaultsLoading')}</span>}
     </div>
     <div style={{ display: 'grid', gap: 12, marginTop: 12 }}>
-      {error && <p role="alert">{error}</p>}
+      {error && <p role="alert" style={{ whiteSpace: 'pre-line' }}>{error}</p>}
       {catalog && <fieldset disabled={busy || disabled} style={{ border: 0, padding: 0, margin: 0, minWidth: 0, display: 'grid', gap: 12 }}>
         <label><input type="checkbox" checked={draft.visibleModels === undefined} onChange={event => {
           const next = { ...draft }

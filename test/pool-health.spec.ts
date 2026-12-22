@@ -305,11 +305,11 @@ test('PoolHealthRegistry: reconcilableQuotaRecord and releaseQuotaRecord enforce
   assert.equal(registry.reconcilableQuotaRecord('codex', 'burst', 'm', 1000), undefined)
   assert.equal(registry.reconcilableQuotaRecord('codex', 'cap', 'm', 1000), undefined)
 
-  // Claude per-model resets and non-quota account verdicts are NOT reconcilable.
+  // A long Claude per-model reset IS reconcilable; non-quota account verdicts are NOT.
   registry.markUnavailable(memberKey('claude', 'c1', 'claude-opus-5'), 4 * 3_600_000, 'RATE_LIMIT', 1000)
   registry.markUnavailable(accountKey('google-ai-ultra', 'g1'), 7 * 86_400_000, GOOGLE_ALLOWANCE_LIMIT_CODE, 1000)
   registry.markUnavailable(accountKey('codex', 'auth'), AUTH_COOLDOWN_MS, 'AUTH', 1000)
-  assert.equal(registry.reconcilableQuotaRecord('claude', 'c1', 'claude-opus-5', 1000), undefined)
+  assert.equal(registry.reconcilableQuotaRecord('claude', 'c1', 'claude-opus-5', 1000)?.key, memberKey('claude', 'c1', 'claude-opus-5'))
   assert.equal(registry.reconcilableQuotaRecord('google-ai-ultra', 'g1', 'gemini', 1000), undefined)
   assert.equal(registry.reconcilableQuotaRecord('codex', 'auth', 'm', 1000), undefined)
 
@@ -347,6 +347,89 @@ test('PoolHealthRegistry: overlapping short and long hints respect the short bac
     assert.equal(registry.reconcilableQuotaRecord('codex', 'a1', 'm', 89_999), undefined)
     assert.ok(registry.reconcilableQuotaRecord('codex', 'a1', 'm', 90_000))
     assert.equal(registry.earliestRecovery(new Set([key]), 90_000), 41 * 3_600_000)
+  }
+})
+
+const SECOND = 1_000
+const HOUR = 3_600_000
+interface Block { key: string; ms: number; reason: string; retryAfterMs?: number }
+/** What a failed token refresh leaves behind: one model for a while, or the account until a new login. */
+const refreshBlocks = (provider: 'claude' | 'codex'): Block[] => [
+  { key: memberKey(provider, 'a1', 'm'), ms: 60 * SECOND, reason: 'TRANSPORT' },
+  { key: memberKey(provider, 'a1', 'm'), ms: 300 * SECOND, reason: 'TRANSPORT' },
+  { key: accountKey(provider, 'a1'), ms: AUTH_COOLDOWN_MS, reason: 'INVALID_CREDENTIAL' },
+]
+/** Blocks with another cause. Claude meters each model, the others the account; a wait of up to five minutes is always served. */
+const OTHER_BLOCKS: { provider: 'claude' | 'codex'; block: Block }[] = [
+  ...[30 * SECOND, 90 * SECOND, 4 * HOUR].map(ms => ({ provider: 'claude' as const, block: { key: memberKey('claude', 'a1', 'm'), ms, reason: 'RATE_LIMIT' } })),
+  { provider: 'codex', block: { key: accountKey('codex', 'a1'), ms: 90 * SECOND, reason: 'RATE_LIMIT' } },
+  { provider: 'codex', block: { key: accountKey('codex', 'a1'), ms: MAX_QUOTA_COOLDOWN_MS, reason: 'QUOTA', retryAfterMs: 41 * HOUR } },
+  { provider: 'codex', block: { key: accountKey('codex', 'a1'), ms: AUTH_COOLDOWN_MS, reason: 'AUTH' } },
+  { provider: 'codex', block: { key: memberKey('codex', 'a1', 'm'), ms: TRANSIENT_COOLDOWN_MS, reason: 'SERVER' } },
+  { provider: 'codex', block: { key: memberKey('codex', 'a1', 'm'), ms: TRANSIENT_COOLDOWN_MS, reason: 'TIMEOUT' } },
+]
+/** The second block is recorded this long after the first. */
+const GAP_MS = 10 * SECOND
+/** Before and after the end of every block above, whether it was recorded first or second. */
+const INSTANTS = [0, 30, 60, 90, 300, 3_600, 4 * 3_600, 24 * 3_600].flatMap(end => [end * SECOND + GAP_MS / 2, end * SECOND + GAP_MS]).slice(1)
+
+/** Everything a pool reads about account a1, over time. */
+const observe = (registry: PoolHealthRegistry, provider: 'claude' | 'codex') => INSTANTS.map(now => ({ now, ...Object.fromEntries(['m', 'n'].map(model => [model, {
+  blocks: registry.blockingRecords(provider, 'a1', model, now), mayAskUsage: registry.reconcilableQuotaRecord(provider, 'a1', model, now) !== undefined,
+}])) }))
+
+for (const { provider, block } of OTHER_BLOCKS) {
+  test(`PoolHealthRegistry: a renewed login leaves ${provider}'s ${block.reason} of ${block.ms / SECOND} s as if no refresh had failed`, () => {
+    for (const refresh of refreshBlocks(provider)) for (const refreshFirst of [true, false]) {
+      const context = `${refresh.reason} of ${refresh.ms / SECOND} s, recorded ${refreshFirst ? 'before' : 'after'} it`
+      /** A registry with the given blocks, each recorded at its own time. */
+      const recorded = (blocks: Block[]) => {
+        const registry = new PoolHealthRegistry()
+        for (const [index, item] of (refreshFirst ? [refresh, block] : [block, refresh]).entries()) {
+          if (!blocks.includes(item)) continue
+          registry.markUnavailable(item.key, item.ms, item.reason, index * GAP_MS, {
+            ...item === refresh ? { refresh: true } : {}, ...item.retryAfterMs === undefined ? {} : { retryAfterMs: item.retryAfterMs },
+          })
+        }
+        return registry
+      }
+      const blocked = (registry: PoolHealthRegistry) => INSTANTS.filter(now => !registry.isMemberAvailable(provider, 'a1', 'm', now))
+      const [both, ...alone] = [[block, refresh], [block], [refresh]].map(blocks => blocked(recorded(blocks)))
+      assert.deepEqual(both, INSTANTS.filter(now => alone.some(instants => instants.includes(now))), `both blocks hold: ${context}`)
+      const registry = recorded([block, refresh])
+      registry.clearRefreshBlocks(provider, 'a1')
+      assert.deepEqual(observe(registry, provider), observe(recorded([block]), provider), context)
+    }
+  })
+}
+
+test('PoolHealthRegistry: a renewed login lifts the refresh blocks of its account in every model, and of no other account', () => {
+  const registry = new PoolHealthRegistry()
+  const others = [['claude', 'a2'], ['claude', 'a10'], ['codex', 'a1']] as const
+  for (const [provider, account] of [['claude', 'a1'], ...others] as const) {
+    for (const model of ['m', 'n']) registry.markUnavailable(memberKey(provider, account, model), 60_000, 'TRANSPORT', 0, { refresh: true })
+  }
+  registry.markUnavailable(accountKey('claude', 'a1'), AUTH_COOLDOWN_MS, 'INVALID_CREDENTIAL', 0, { refresh: true })
+  for (let renewal = 0; renewal < 2; renewal++) registry.clearRefreshBlocks('claude', 'a1')
+  for (const model of ['m', 'n']) {
+    assert.equal(registry.isMemberAvailable('claude', 'a1', model, 0), true)
+    for (const [provider, account] of others) assert.equal(registry.isMemberAvailable(provider, account, model, 0), false, `${provider}/${account}`)
+  }
+})
+
+test('PoolHealthRegistry: a login change and the Settings switch drop refresh blocks together with the rest', () => {
+  for (const drop of [
+    (registry: PoolHealthRegistry) => { registry.clear('claude', 'a1') },
+    (registry: PoolHealthRegistry) => { for (const enabled of [false, true]) registry.setEnabled(enabled) },
+  ]) {
+    const registry = new PoolHealthRegistry()
+    const key = memberKey('claude', 'a1', 'm')
+    registry.markUnavailable(key, 4 * HOUR, 'RATE_LIMIT', 0)
+    registry.markUnavailable(key, 60_000, 'TRANSPORT', 0, { refresh: true })
+    drop(registry)
+    assert.deepEqual(registry.blockingRecords('claude', 'a1', 'm', 0), [])
+    registry.clearRefreshBlocks('claude', 'a1')
+    assert.deepEqual(registry.blockingRecords('claude', 'a1', 'm', 0), [], 'nothing comes back')
   }
 })
 

@@ -33,7 +33,7 @@ export type RateLimitResetReader = (response: Response, body: string, now: numbe
  * between the harness and the provider, so a retry does not land a moment
  * before the window actually reopens and burn an attempt on a second 429.
  */
-const RESET_GRACE_MS = 2_000
+export const RESET_GRACE_MS = 2_000
 
 /** Shortest wait ever scheduled, including for a reset instant already in the past. */
 const MIN_WAIT_MS = 1_000

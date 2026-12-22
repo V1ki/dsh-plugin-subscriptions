@@ -410,18 +410,38 @@ test('qwen console: a stale catalog token is exchanged once and the replacement 
   }
 })
 
+test('qwen console: only a rejected token exchange counts as HTTP 401', async () => {
+  for (const [reply, rejected] of [
+    [{ status: 401 }, true], [{ body: { code: 'ConsoleNeedLogin' } }, true], [{ body: { code: '401' } }, true],
+    [{ status: 403 }, false], [{ status: 503 }, false], [{ body: { code: 'Throttling' } }, false], [{ body: {} }, false],
+  ] as const) {
+    const { fetchFn, calls } = routedFetch([
+      { match: (_, init) => JSON.parse(String(init?.body)).action === 'GenerateCLIAccessToken', respond: () => reply },
+      { match: () => true, respond: () => ({ status: 401 }) },
+    ])
+    const error: unknown = await listQwenConsoleModels(qwenSession.console!, fetchFn).catch((reason: unknown) => reason)
+    assert.ok(error instanceof Error)
+    assert.equal((error as QwenConsoleError).status === 401, rejected, JSON.stringify(reply))
+    if (rejected) assert.ok(error instanceof QwenConsoleError)
+    assert.equal(calls.length, 2, 'the list once and the exchange once')
+  }
+})
+
 test('qwen console: catalog server and transport failures do not exchange the CLI token', async t => {
-  for (const status of [502, 503]) {
+  // A 403 is about access, which a new token for the same login does not change.
+  for (const status of [403, 502, 503]) {
     const fetchFn = t.mock.fn(async () => new Response(null, { status }))
     await assert.rejects(listQwenConsoleModels(qwenSession.console!, fetchFn),
       error => error instanceof QwenConsoleError && error.status === status)
     assert.equal(fetchFn.mock.callCount(), 1)
   }
 
-  const businessFailure = t.mock.fn(async () => json({ code: 'ServiceUnavailable' }))
-  await assert.rejects(listQwenConsoleModels(qwenSession.console!, businessFailure),
-    error => error instanceof QwenConsoleError && !error.unauthorized)
-  assert.equal(businessFailure.mock.callCount(), 1)
+  for (const code of ['ServiceUnavailable', 'Throttling', 'Forbidden']) {
+    const businessFailure = t.mock.fn(async () => json({ code }))
+    await assert.rejects(listQwenConsoleModels(qwenSession.console!, businessFailure),
+      error => error instanceof QwenConsoleError && error.status !== 401, code)
+    assert.equal(businessFailure.mock.callCount(), 1, code)
+  }
 
   const offline = new TypeError('fetch failed')
   const fetchFn = t.mock.fn(async () => { throw offline })

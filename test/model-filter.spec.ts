@@ -4,6 +4,7 @@ import {
   contextWindowChoice, contextWindowTiers, formatWindowLabel,
   modelEditorNotice, modelEditorState, modelListState, pruneDefaultContextOverrides, savedModelIds,
 } from '../src/client/model-filter.js'
+import { refreshFailureText } from '../src/client/account-preferences.js'
 import { en, zh } from '../src/client/locales.js'
 
 test('a provider without rows reports provider-empty, not an empty filter result', () => {
@@ -160,4 +161,15 @@ test('an explicit override equal to the advertised default is not persisted', ()
   assert.equal(Object.hasOwn(protoKept, '__proto__'), true)
   assert.equal(protoKept['__proto__'], 500_000)
   assert.equal(protoKept['toString'], 256_000)
+})
+
+test('a refresh that cleared the list says so and suggests a login, in both languages', () => {
+  const row = { key: 'a', label: 'A', models: [], refreshError: 'HTTP 401' }
+  assert.equal(refreshFailureText(row), 'modelsRefreshFailed')
+  assert.equal(refreshFailureText({ ...row, listCleared: true }), 'modelsRefreshRefused')
+  assert.match(en.modelsRefreshFailed, /stay in use/)
+  assert.doesNotMatch(en.modelsRefreshRefused, /stay in use/)
+  assert.match(en.modelsRefreshRefused, /cleared.*log in/i)
+  assert.match(zh.modelsRefreshRefused, /清除.*重新登录/)
+  for (const text of [en.modelsRefreshRefused, zh.modelsRefreshRefused]) for (const slot of ['{account}', '{message}']) assert.ok(text.includes(slot), slot)
 })

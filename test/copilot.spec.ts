@@ -105,14 +105,16 @@ test('exchangeCopilotToken falls back to ~25 minutes when expires_at is absent',
   assert.ok(pair.expiresAt >= before + 24 * 60_000 && pair.expiresAt <= Date.now() + 25 * 60_000)
 })
 
-test('exchangeCopilotToken: a 401 is a permanent login loss', async () => {
-  const { fetchFn } = fakeFetch({
-    [COPILOT_TOKEN_URL]: { payload: { error: 'unauthorized' }, status: 401 },
-  })
-  await assert.rejects(
-    exchangeCopilotToken('gh-token', fetchFn),
-    (error: unknown) => error instanceof OAuthEndpointError && isCopilotPermanentRefreshError(error),
-  )
+test('exchangeCopilotToken: only "Bad credentials" is a permanent login loss', async () => {
+  for (const [status, payload, permanent] of [
+    [401, { message: 'Bad credentials' }, true], [401, { error: 'unauthorized' }, false], [403, {}, false],
+  ] as const) {
+    const { fetchFn } = fakeFetch({ [COPILOT_TOKEN_URL]: { payload, status } })
+    await assert.rejects(
+      exchangeCopilotToken('gh-token', fetchFn),
+      (error: unknown) => error instanceof OAuthEndpointError && error.status === status && isCopilotPermanentRefreshError(error) === permanent,
+    )
+  }
 })
 
 test('completeCopilotLogin stores the GitHub token as the refresh token and reads the account', async () => {

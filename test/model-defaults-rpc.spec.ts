@@ -18,6 +18,7 @@ import type { RpcResult } from '../src/compat.js'
 import { createFakeConnection } from './fake-connection.js'
 import { CodexAdapter } from '../src/providers/codex.js'
 const clearCodexCatalog = CodexAdapter.prototype.clearAccountCatalog
+const listCodexModels = CodexAdapter.prototype.listOwnModels
 
 const HOME = mkdtempSync(join(tmpdir(), 'model-defaults-rpc-test-'))
 
@@ -28,6 +29,7 @@ interface FakeLlm {
   registered: string[]
   replaced: string[]
   catalogClears: number
+  catalogLookups: number
 }
 
 /**
@@ -44,8 +46,9 @@ async function mount(options: { tier?: string } = {}): Promise<{ handler: Connec
   assert.ok(modelDefaultsFilePath().startsWith(HOME), 'the store resolves inside this spec\'s temp home')
   await resetModelDefaultsForTests()
   rmSync(modelDefaultsFilePath(), { force: true })
-  const fake: FakeLlm = { registered: [], replaced: [], catalogClears: 0 }
-  CodexAdapter.prototype.clearAccountCatalog = function (account?: string) { fake.catalogClears++; clearCodexCatalog.call(this, account) }
+  const fake: FakeLlm = { registered: [], replaced: [], catalogClears: 0, catalogLookups: 0 }
+  CodexAdapter.prototype.clearAccountCatalog = function (account: string) { fake.catalogClears++; clearCodexCatalog.call(this, account) }
+  CodexAdapter.prototype.listOwnModels = function (...args) { fake.catalogLookups++; return listCodexModels.apply(this, args) }
   const ctx = new Context()
   const listed = [{ id: 'gpt-5.6-sol', name: 'GPT-5.6-Sol' }]
   // A configured tier appears in the picker catalog the same way the pool
@@ -118,9 +121,11 @@ test('modelDefaults refresh validates force and re-announces the picker only on 
   assert.equal(fake.catalogClears, 0)
   assert.equal((await call(handler, 'modelDefaults', { force: 'true' })).ok, false)
   assert.deepEqual(fake.replaced, [])
+  const lookups = fake.catalogLookups
   assert.equal((await call(handler, 'modelDefaults', { force: true })).ok, true)
   assert.deepEqual(fake.replaced, ['codex'])
-  assert.equal(fake.catalogClears, 1)
+  assert.equal(fake.catalogClears, 0, 'the saved lists stay until new ones have loaded')
+  assert.ok(fake.catalogLookups > lookups, 'the provider is asked again')
 })
 
 test('setModelDefault persists and the next modelDefaults reports it', async () => {

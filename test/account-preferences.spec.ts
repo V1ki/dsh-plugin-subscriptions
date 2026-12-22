@@ -274,6 +274,6 @@ test('a timed-out discovery falls back to the account\'s last known catalog', as
     await consume(route, 'm:/模型')
     assert.ok(raw.calls.includes('stream:a:m:/模型'))
     raw.known = undefined
-    await assert.rejects(consume(route, 'm:/模型'), /No eligible/)
+    await assert.rejects(consume(route, 'm:/模型'), (error: unknown) => error instanceof LlmError && error.code === 'TRANSPORT')
   } finally { await rm(dir, { recursive: true, force: true }) }
 })

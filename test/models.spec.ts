@@ -327,7 +327,7 @@ test('codex catalog refresh invalidates all accounts and preserves configured ve
   fresh = true
   assert.deepEqual((await adapter.listModels('codex')).map(model => model.id), ['gpt-5.6-sol'])
   assert.equal(calls.length, 2)
-  adapter.clearAccountCatalog()
+  for (const account of ['first', 'second']) adapter.clearAccountCatalog(account)
   assert.deepEqual((await adapter.listModels('codex')).map(model => model.id), ['gpt-6-astra'])
   assert.equal(calls.length, 4, 'both accounts are fetched again within the TTL')
 })
@@ -2093,7 +2093,7 @@ test('codex persists a non-default account catalog and reads it back when discov
   const discovered = await live.listOwnModels('codex', 'other')
   assert.ok(discovered.length > 0)
   assert.deepEqual(stores.get('other')?.saved()?.models.map(model => model.id), discovered.map(model => model.id))
-  assert.equal(stores.has('acct'), false, 'the default account keeps using the provider entry')
+  assert.equal(stores.get('acct')?.saved(), undefined, 'the default account keeps using the provider entry')
 
   // A restart with the network down: the persisted snapshot is stale, the
   // refetch fails, and the account still lists what it listed before.

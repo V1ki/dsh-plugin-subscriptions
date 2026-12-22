@@ -1,7 +1,7 @@
 /** Account scheduling shared by image generation and editing, independent of chat catalogs/quota. */
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { AccountTokenManager } from './accounts.js'
-import { ACCOUNT_SUSPENDED_CODE, httpLlmError } from './common.js'
+import { ACCOUNT_SUSPENDED_CODE, httpLlmError, isRefreshFailure, TokenRefreshError } from './common.js'
 import type { RateLimitResetReader } from './rate-limit.js'
 import { AUTH_COOLDOWN_MS, DEFAULT_QUOTA_COOLDOWN_MS, TRANSIENT_COOLDOWN_MS, PoolHealthRegistry, memberKey } from './pool-health.js'
 
@@ -36,6 +36,11 @@ export class ImageAccountPool {
   clear(provider: ImageProvider, account?: string): void {
     this.health.clear(provider, account)
     this.sticky = new WeakMap()
+  }
+
+  /** The account's login was renewed; see {@link PoolHealthRegistry.clearRefreshBlocks}. */
+  clearRefreshBlocks(provider: ImageProvider, account: string): void {
+    this.health.clearRefreshBlocks(provider, account)
   }
 
   async request<S extends ImageSession>(request: ImageAccountRequest<S>): Promise<Response> {
@@ -83,14 +88,17 @@ export class ImageAccountPool {
         if (![401, 402, 403, 404, 429].includes(response.status)) throw failure
       } catch (error) {
         signal.throwIfAborted()
-        if (!(error instanceof LlmError) || ![ACCOUNT_SUSPENDED_CODE, 'AUTH', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL', 'RATE_LIMIT', 'HTTP_402', 'HTTP_404'].includes(error.code)) throw error
+        // A failed refresh is safe to switch on too: nothing was sent yet, or it
+        // was refused with a 401. It carries its own short wait.
+        if (!(error instanceof LlmError) || !(error instanceof TokenRefreshError) && ![ACCOUNT_SUSPENDED_CODE, 'AUTH', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL', 'RATE_LIMIT', 'HTTP_402', 'HTTP_404'].includes(error.code)) throw error
         failure = error
       }
       if (!pooling) throw failure
-      const delay = failure.failure.providerRetryAfterMs ?? (failure.code === 'RATE_LIMIT'
+      // A renewed login that could not be saved needs no wait: any request may try to save it.
+      const delay = failure.failure.providerRetryAfterMs ?? (failure instanceof TokenRefreshError ? 0 : failure.code === 'RATE_LIMIT'
         ? DEFAULT_QUOTA_COOLDOWN_MS
         : [ACCOUNT_SUSPENDED_CODE, 'AUTH', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL'].includes(failure.code) ? AUTH_COOLDOWN_MS : TRANSIENT_COOLDOWN_MS)
-      this.health.markUnavailable(key, delay, failure.code)
+      this.health.markUnavailable(key, delay, failure.code, undefined, { refresh: isRefreshFailure(failure) })
       this.options.onWarn?.(`image pool ${provider}: account ${members.indexOf(account) + 1}/${members.length} rejected (${failure.code}); checking remaining accounts`)
       lastError = failure
     }

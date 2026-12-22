@@ -188,6 +188,8 @@ test('chat subscription: skipped discovery does not warn or cache the built-in f
   assert.match(warnings[0]!, /No models reported for this account/)
 
   discovered = [{ id: 'live-preview', name: 'Live Preview' }]
+  // The empty answer stands until someone asks for a refresh.
+  ;(await adapter.catalogs.for('dev')).expire()
   assert.deepEqual((await adapter.listModels('qwen')).map(model => model.id), ['live-preview'])
   assert.equal((await adapter.resolveOwnModel('qwen', 'live-preview')).name, 'Live Preview')
 })
@@ -205,7 +207,7 @@ test('chat subscription: forced refresh bypasses a fresh persisted secondary cat
     accountCatalogStore: () => store,
   })
 
-  adapter.clearAccountCatalog()
+  adapter.clearAccountCatalog('secondary')
   assert.deepEqual((await adapter.listOwnModels('kimi', 'secondary')).map(model => model.id), ['new-secondary'])
   assert.equal(discover.mock.callCount(), 1)
   await save.mock.calls[0]?.result

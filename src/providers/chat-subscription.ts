@@ -26,7 +26,8 @@ import { resolveImages } from '../translate/resolved.js'
 import type { TranslatableMessage } from '../translate/resolved.js'
 import { AccountTokenManager, DISCOVERY_TIMEOUT_MS, unionAccountCatalogs } from './accounts.js'
 import type { AccountAwareAdapter } from './accounts.js'
-import { discoverAcrossAccounts, idleWatchdog, httpLlmError, mapFetchFailure, mergeReasoning, ModelCatalogCache } from './common.js'
+import { AccountCatalogs } from './account-catalogs.js'
+import { discoverAcrossAccounts, discoverOrRetryAuth, EmptyCatalogError, idleWatchdog, httpLlmError, mapFetchFailure, mergeReasoning, ModelCatalogCache } from './common.js'
 import type { CatalogPersistence, DiscoveredModel, ModelEntry } from './common.js'
 import type { ProviderId } from '../auth/store.js'
 import {
@@ -169,11 +170,7 @@ function reasoningMetadata(efforts: ChatSubscriptionReasoning['efforts'], defaul
 }
 
 export class ChatSubscriptionAdapter extends LlmAdapter implements AccountAwareAdapter {
-  private readonly catalog: ModelCatalogCache
-  private catalogOwner: string | undefined
-  private readonly accountCatalogs = new Map<string, ModelCatalogCache>()
-  private accountCatalogsInvalidated = false
-  private readonly invalidatedAccounts = new Set<string>()
+  readonly catalogs: AccountCatalogs
   private readonly discover: ChatSubscriptionDefinition['discover']
   private readonly fetchFn: typeof fetch
 
@@ -181,7 +178,7 @@ export class ChatSubscriptionAdapter extends LlmAdapter implements AccountAwareA
     super()
     this.fetchFn = options.fetchFn ?? proxiedFetch
     this.discover = options.discovery === false ? undefined : options.definition.discover
-    this.catalog = new ModelCatalogCache(options.catalogStore, undefined, options.onCatalogChanged)
+    this.catalogs = new AccountCatalogs(options)
   }
 
   override providerInfo(provider: string): LlmProviderInfo {
@@ -203,7 +200,7 @@ export class ChatSubscriptionAdapter extends LlmAdapter implements AccountAwareA
   }
 
   /** Static catalog entries, mapped to model info. */
-  private staticModels(provider: string): LlmModelInfo[] {
+  staticModels(provider: string): LlmModelInfo[] {
     return this.options.models.map(model => ({
       provider,
       id: model.id,
@@ -212,40 +209,22 @@ export class ChatSubscriptionAdapter extends LlmAdapter implements AccountAwareA
     }))
   }
 
-  private async catalogFor(account: string): Promise<ModelCatalogCache> {
-    const defaultAccount = await this.options.tokens.defaultAccount()
-    if (account === defaultAccount) {
-      const invalidated = this.invalidatedAccounts.delete(account)
-      if ((this.catalogOwner !== undefined && this.catalogOwner !== account) || invalidated) {
-        this.catalog.invalidate()
-      }
-      this.catalogOwner = account
-      return this.catalog
-    }
-    let cache = this.accountCatalogs.get(account)
-    if (cache === undefined) {
-      cache = new ModelCatalogCache(this.options.accountCatalogStore?.(account), undefined, this.options.onCatalogChanged)
-      const invalidated = this.invalidatedAccounts.delete(account)
-      if (this.accountCatalogsInvalidated || invalidated) cache.invalidate()
-      this.accountCatalogs.set(account, cache)
-    }
-    return cache
-  }
-
   private canDiscover(session: ChatSubscriptionSession): boolean {
     return this.discover !== undefined && (this.options.definition.canDiscover?.(session) ?? true)
   }
 
   private async discoverableCatalog(account: string): Promise<ModelCatalogCache | undefined> {
     const session = await this.options.tokens.peek(account)
-    return session !== undefined && this.canDiscover(session) ? this.catalogFor(account) : undefined
+    return session !== undefined && this.canDiscover(session) ? this.catalogs.for(account) : undefined
   }
 
   private async fetchCatalog(account: string, signal = AbortSignal.timeout(DISCOVERY_TIMEOUT_MS)): Promise<DiscoveredModel[] | undefined> {
-    const session = await this.options.tokens.session(account)
-    const entries = await this.discover!(session, this.fetchFn, signal, account)
+    const entries = await discoverOrRetryAuth(
+      force => this.options.tokens.session(account, force), await this.catalogs.for(account),
+      session => this.discover!(session, this.fetchFn, signal, account),
+    )
     if (entries === undefined) return undefined
-    if (entries.length === 0) throw new Error('No models reported for this account')
+    if (entries.length === 0) throw new EmptyCatalogError('No models reported for this account')
     return entries.map(({ maxTokens, efforts, defaultEffort, ...entry }) => {
       const reasoning = efforts === undefined ? undefined : reasoningMetadata(efforts, defaultEffort)
       return {
@@ -266,7 +245,7 @@ export class ChatSubscriptionAdapter extends LlmAdapter implements AccountAwareA
     const session = await this.options.tokens.peek(account)
     if (session === undefined) return []
     if (!this.canDiscover(session)) return this.staticModels(provider)
-    const catalog = await this.catalogFor(account)
+    const catalog = await this.catalogs.for(account)
     try {
       const models = await catalog.get(() => this.fetchCatalog(account, signal), preferCached)
       return models?.map(entry => toModelInfo(provider, entry)) ?? this.staticModels(provider)
@@ -301,7 +280,7 @@ export class ChatSubscriptionAdapter extends LlmAdapter implements AccountAwareA
     return unionAccountCatalogs(
       accounts,
       (key, accountSignal) => this.ownCatalog(provider, key, accountSignal, preferCached),
-      { timeoutMs: DISCOVERY_TIMEOUT_MS, ...signal === undefined ? {} : { signal } },
+      { timeoutMs: DISCOVERY_TIMEOUT_MS, fallback: this.staticModels(provider), ...signal === undefined ? {} : { signal } },
     )
   }
 
@@ -311,22 +290,8 @@ export class ChatSubscriptionAdapter extends LlmAdapter implements AccountAwareA
     return (await catalog?.restoreLastKnown())?.map(entry => toModelInfo(provider, entry))
   }
 
-  clearAccountCatalog(account?: string): void {
-    if (this.discover === undefined) return
-    if (account === undefined) {
-      this.accountCatalogsInvalidated = true
-      this.invalidatedAccounts.clear()
-      for (const cache of this.accountCatalogs.values()) cache.invalidate()
-      this.accountCatalogs.clear()
-    } else {
-      this.invalidatedAccounts.add(account)
-      this.accountCatalogs.get(account)?.invalidate()
-      this.accountCatalogs.delete(account)
-    }
-    if (account === undefined || this.catalogOwner === account || this.catalogOwner === undefined) {
-      this.catalogOwner = undefined
-      this.catalog.invalidate()
-    }
+  clearAccountCatalog(account: string): void {
+    if (this.discover !== undefined) this.catalogs.clear(account)
   }
 
   private staticEntry(model: string): DiscoveredModel | undefined {

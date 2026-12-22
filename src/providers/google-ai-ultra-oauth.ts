@@ -3,6 +3,7 @@ import type { FlowSpec, OAuthAttempt } from '../auth/oauth-flow.js'
 import type { GoogleAiUltraSession } from '../auth/store.js'
 import { decodeJwtPayload } from '../auth/jwt.js'
 import { proxiedFetch } from '../http.js'
+import { OAuthEndpointError, parseRetryAfterMs } from './common.js'
 import type { FetchFn } from './common.js'
 import { generateDpopKey, GOOGLE_TOKEN_URL, importDpopKey, signDpopProof } from './google-ai-ultra-dpop.js'
 
@@ -132,8 +133,8 @@ async function postToken(credentials: GoogleAiUltraCredentials, form: Record<str
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json', DPoP: proof },
       body: new URLSearchParams({ ...form, client_id: clientId, client_secret: clientSecret }),
     })
-  } catch {
-    throw new Error('Could not reach the Google AI Ultra OAuth token endpoint')
+  } catch (cause) {
+    throw new Error('Could not reach the Google AI Ultra OAuth token endpoint', { cause })
   }
   const parsed: unknown = await response.json().catch(() => undefined)
   const body = parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : {}
@@ -219,7 +220,7 @@ export async function refreshGoogleAiUltra(
       if (result.nonce) nonce = result.nonce
       continue
     }
-    throw new Error(`Google AI Ultra token refresh failed (HTTP ${response.status})`)
+    throw new OAuthEndpointError(`Google AI Ultra token endpoint error (HTTP ${response.status})`, response.status, error, parseRetryAfterMs(response))
   }
 }
 
