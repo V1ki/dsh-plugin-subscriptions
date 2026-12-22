@@ -22,7 +22,6 @@ import { hostSupportsImageOffload, IMAGE_OFFLOAD_REQUIRED, requiredImageOffloadC
 import type { HostPathMapper, ImageRequestLimit, TranslatableMessage } from '../translate/resolved.js'
 import {
   assembleAnthropicMessages,
-  isBlankMessage,
   isRefusedThinkingError,
   markMessageCache,
   requestBaseDigest,
@@ -31,7 +30,7 @@ import {
   toAnthropicTools,
   toAnthropicToolsDeferred,
 } from '../translate/anthropic.js'
-import type { AnthropicMessage, PromptCacheTtl, ThinkingBinding } from '../translate/anthropic.js'
+import type { AnthropicMessagesAssembly, PromptCacheTtl, ThinkingBinding } from '../translate/anthropic.js'
 import {
   httpLlmError,
   idleWatchdog,
@@ -694,24 +693,28 @@ function refusesPrefill(model: string): boolean {
 /**
  * Refuse a request the Messages API cannot answer as the conversation meant it.
  *
- * Blank turns are left out of the request. Where that removes the user's side
- * at either end, the rest is another conversation: it starts with the
- * assistant, or asks the model to continue its own last answer. No content is
- * invented to fill the gap. A history that itself starts with an assistant
- * message is sent as it is, and so is one that itself ends with one unless the
- * model or the API's whitespace rule is documented to refuse it.
+ * A turn with nothing the API accepts is left out of the request. Where that
+ * removes the user's side at either end, the rest is another conversation: it
+ * starts with the assistant, or asks the model to continue its own last
+ * answer. No content is invented to fill the gap. A history that itself starts
+ * with an assistant message is sent as it is, and so is one that itself ends
+ * with one unless the model or the API's whitespace rule is documented to
+ * refuse it.
  * @param model - the concrete model.
  * @param history - the conversation as stored.
- * @param sent - the messages assembled from it.
+ * @param assembled - the request messages assembled from it.
  * @throws LlmError `INVALID_REQUEST`, which is not retried.
  */
-function assertSendable(model: string, history: readonly TranslatableMessage[], sent: readonly AnthropicMessage[]): void {
+function assertSendable(model: string, history: readonly TranslatableMessage[], { messages, sent }: AnthropicMessagesAssembly): void {
   const refuse = (reason: string): never => { throw new LlmError(`claude request not sent: ${reason}`, 'INVALID_REQUEST') }
-  const last = sent.at(-1)
+  const last = messages.at(-1)
   if (last === undefined) return refuse('no message has any content')
-  // A blank assistant message is no turn of its own, so it cannot make the end of the history a prefill.
-  const turns = history.filter(message => message.role !== 'assistant' || !isBlankMessage(message))
-  if (sent[0].role === 'assistant' && turns.find(message => message.role !== 'system')?.role !== 'assistant') {
+  // An assistant message counts as a turn only if some of it is sent. One left
+  // out whole (blank text, thinking that is not replayed, an unresolved image)
+  // must not pass for the message that starts or ends the request. A user-side
+  // turn always counts: leaving it out is what this check looks for.
+  const turns = history.filter((message, index) => message.role !== 'assistant' || sent.has(index))
+  if (messages[0].role === 'assistant' && turns.find(message => message.role !== 'system')?.role !== 'assistant') {
     refuse('the first turn has no content, so the conversation would start with an assistant message')
   }
   if (last.role !== 'assistant') return
@@ -808,7 +811,7 @@ export function claudeRequest(
     base: requestBaseDigest(system, tools),
     ...replayThinking ? {} : { disabled: true },
   })
-  assertSendable(options.model, messages, assembled.messages)
+  assertSendable(options.model, messages, assembled)
   markMessageCache(assembled.messages, ttl)
   const bound = withThinkingBinding(options.model, thinking)
   return {

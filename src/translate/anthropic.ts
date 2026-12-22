@@ -171,11 +171,6 @@ function isBlankText(text: string): boolean {
   return text.trim().length === 0
 }
 
-/** Whether a message says nothing: it has no block other than blank text. */
-export function isBlankMessage(message: TranslatableMessage): boolean {
-  return message.content.every(block => block.type === 'text' && isBlankText(block.text))
-}
-
 /** Whether Anthropic accepts a `cache_control` on a wire block; it rejects thinking and empty text (HTTP 400). */
 function canCarryCacheMark(block: Record<string, unknown>): boolean {
   return !isThinkingBlock(block) && !(block.type === 'text' && isBlankText(String(block.text)))
@@ -412,6 +407,8 @@ export function isRefusedThinkingError(error: LlmError): boolean {
 /** The messages to send, plus the binding the response to them must record. */
 export interface AnthropicMessagesAssembly {
   messages: AnthropicMessage[]
+  /** Indexes of the stored messages with at least one block in {@link messages}; a leading system message is never one. */
+  sent: ReadonlySet<number>
   binding: ThinkingBinding
   /** How many thinking / redacted_thinking blocks are replayed. */
   replayedThinking: number
@@ -607,6 +604,8 @@ export function assembleAnthropicMessages(
   const out: AnthropicMessage[] = []
   /** Placeholder object of each candidate, so the final position is known before choosing. */
   const placeholders = new Map<Record<string, unknown>, number>()
+  /** Stored message index of each block, so what was sent can be read off the final messages. */
+  const origins = new Map<Record<string, unknown>, number>()
   const start = conversationStart(messages)
   for (const [index, message] of messages.entries()) {
     // A leading system message is an opening instruction; toAnthropicSystem
@@ -624,6 +623,7 @@ export function assembleAnthropicMessages(
         content: toolResultContent({ type: 'tool-result', toolCallId: ToolCallId(id), content: message.content }),
         ...message.isError === true ? { is_error: true } : {},
       })
+      for (const block of blocks) origins.set(block, index)
       const last = out[out.length - 1]
       if (last?.role === 'user') last.content.push(...blocks)
       else out.push({ role: 'user', content: blocks })
@@ -687,6 +687,7 @@ export function assembleAnthropicMessages(
       }
     }
     if (blocks.length === 0) continue
+    for (const block of blocks) origins.set(block, index)
     const response = history.responseOf.get(index)
     const last = out[out.length - 1]
     if (last !== undefined && last.role === role) {
@@ -750,12 +751,14 @@ export function assembleAnthropicMessages(
   }
   let prev: string | null = null
   let replayed = 0
+  const sent = new Set<number>()
   const finalMessages: AnthropicMessage[] = working.map(message => ({
     role: message.role,
     content: message.content.flatMap(block => {
       const candidate = placeholders.get(block)
+      if (candidate !== undefined && !chosen.has(candidate)) return []
+      sent.add(origins.get(block)!)
       if (candidate === undefined) return [block]
-      if (!chosen.has(candidate)) return []
       replayed += 1
       prev = history.candidates[candidate]!.digest
       return [history.candidates[candidate]!.block]
@@ -763,6 +766,7 @@ export function assembleAnthropicMessages(
   }))
   return {
     messages: finalMessages,
+    sent,
     binding: {
       prefix: prefixDigest(hash),
       prev: replay?.disabled === true ? null : prev,
