@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import type { UsageWindow } from '../providers/common.js'
 import type { CreditBalance, ProviderUsage } from './SubscriptionsSection.js'
 import type { SubscriptionsKey } from './locales.js'
 import type { QuotaDisplayMode } from './usage-badge-preferences.js'
@@ -6,10 +7,11 @@ import type { QuotaDisplayMode } from './usage-badge-preferences.js'
 type Translate = (key: SubscriptionsKey, params?: Record<string, unknown>) => string
 
 /** Never coerce null, missing or non-finite telemetry into a full allowance. */
-export function quotaPercent(used: unknown, mode: QuotaDisplayMode): number | undefined {
+export function quotaPercent(used: unknown, mode: QuotaDisplayMode, kind?: UsageWindow['kind']): number | undefined {
   if (typeof used !== 'number' || !Number.isFinite(used)) return undefined
   const percent = Math.min(100, Math.max(0, used))
-  return Math.round(mode === 'remaining' ? 100 - percent : percent)
+  const value = mode === 'remaining' ? 100 - percent : percent
+  return kind === 'monthly' ? Number(value.toFixed(2)) : Math.round(value)
 }
 
 /** Group a reported credit balance without inventing a currency conversion. */
@@ -39,8 +41,8 @@ export function creditBalanceText(credits: CreditBalance | undefined, t: Transla
   return credits.hasCredits ? t('creditsAvailableUnknown') : undefined
 }
 
-export function quotaText(used: unknown, mode: QuotaDisplayMode, t: Translate): string {
-  const percent = quotaPercent(used, mode)
+export function quotaText(used: unknown, mode: QuotaDisplayMode, t: Translate, kind?: UsageWindow['kind']): string {
+  const percent = quotaPercent(used, mode, kind)
   return percent === undefined ? t('quotaUnknown') : t(mode === 'remaining' ? 'quotaRemainingPercent' : 'quotaUsedPercent', { percent })
 }
 
@@ -92,6 +94,31 @@ export function usageFreshnessText(usage: ProviderUsage | undefined, failed: boo
     time,
     validTimestamp(snapshot.retryAt) ? t('quotaRetryAt', { date: new Date(snapshot.retryAt).toLocaleString() }) : undefined,
   ].filter(Boolean).join(' · ')
+}
+
+export function GoogleModelUsage({ models, t }: { models: ProviderUsage['googleModelUsages']; t: Translate }) {
+  if (!models?.length) return null
+  return (
+    <details style={{ fontSize: 12, color: 'var(--dsw-alias-label-secondary)' }}>
+      <summary style={{ cursor: 'pointer' }}>{t('usageByModel')}</summary>
+      <table style={{ width: '100%', tableLayout: 'fixed', textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
+        <thead><tr>
+          <th scope="col" style={{ textAlign: 'left', width: '40%' }}>{t('googleModel')}</th>
+          <th scope="col">{t('googleShareOfUsed')}</th>
+          <th scope="col">{t('googlePoolPercent')}</th>
+        </tr></thead>
+        <tbody>
+          {models.map(({ modelId, shareOfUsed, poolPercent }) => (
+            <tr key={modelId}>
+              <th scope="row" style={{ textAlign: 'left', overflowWrap: 'anywhere', fontWeight: 400 }}>{modelId}</th>
+              <td>{Number(shareOfUsed.toFixed(1))}%</td>
+              <td>{poolPercent > 0 && poolPercent < 0.01 ? '<0.01' : Number(poolPercent.toFixed(2))}%</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </details>
+  )
 }
 
 export function UsageFreshness({ usage, failed = false, t, provider }: {

@@ -7,7 +7,7 @@
 ## 统计范围与隐私边界
 
 - **纳入统计的服务商**：`codex`、`claude`、`grok`、`kimi`、`glm` 与 `qwen`（见 `src/usage/constants.ts` 中的 `USAGE_TRACKED_PROVIDERS`）。
-- **排除的服务商**：**Copilot** 和 **Google AI Ultra** 不提供订阅用量/额度窗口接口，因此不纳入用量看板。
+- **Copilot** 和 **Google AI Ultra** 不纳入用量看板。状态栏和设置页通过 `GET /v1alpha:getUsagePerUserQuota` 显示 Google 的共享月度额度。展开「按模型」可查看各模型占已用额度和月度总额度的比例。[Google 试点计划](https://aistudio.google.com/docs/google-ai-plan-in-other-apps#eligible-coding-agents) 不允许使用 DSH 等未列入名单的应用。
 - **隐私边界**：插件仅在 `~/.dsh/plugins/subscriptions/usage/` 下保存按模型与 UTC 自然日聚合的 token 计数、观测到的额度使用占比（`quotaUsedPercent`、`quotaPeakPercent`）及窗口边界元数据。**绝不**在此保存提示词、回复内容、凭据或逐请求日志；打开看板不会额外发起上游额度请求，也不做费用估算。
 
 ## 本地存储目录结构

@@ -30,6 +30,7 @@ export const USAGE_TTL_MS = 5 * 60_000
 const FALLBACK_HORIZON_MS: Record<UsageWindow['kind'], number> = {
   session: 5 * 60 * 60_000,
   weekly: 7 * 24 * 60 * 60_000,
+  monthly: 30 * 24 * 60 * 60_000,
   other: 30 * 24 * 60 * 60_000,
 }
 

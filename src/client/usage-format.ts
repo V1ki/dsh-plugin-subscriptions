@@ -50,7 +50,7 @@ const KIND_KEYS: Readonly<Record<KindOption['kind'], SubscriptionsKey>> = {
 export function usageWindowLabel(t: Translate, window: UsageWindow): string {
   const { kind, durationMs, scope, label } = window
   const key = kind === 'session' ? 'usageSession' : kind === 'weekly' ? 'usageWeekly'
-    : durationMs !== undefined && durationMs >= WINDOW_LENGTH_MS.monthlyMin && durationMs <= WINDOW_LENGTH_MS.monthlyMax
+    : kind === 'monthly' || (durationMs !== undefined && durationMs >= WINDOW_LENGTH_MS.monthlyMin && durationMs <= WINDOW_LENGTH_MS.monthlyMax)
       ? 'usageMonthly' : 'usageWindow'
   return [t(key), scope, label].filter(Boolean).join(' · ')
 }

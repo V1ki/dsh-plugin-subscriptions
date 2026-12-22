@@ -11,7 +11,7 @@
  * 'settings.subscriptions' namespace. Buttons and inputs take the
  * native settings vocabulary with shared, scoped control states.
  */
-import { creditBalanceText, quotaPercent, quotaText, UsageFreshness, useQuotaClock } from './quota-display.js'
+import { creditBalanceText, GoogleModelUsage, quotaPercent, quotaText, UsageFreshness, useQuotaClock } from './quota-display.js'
 import { useQuotaDisplayMode } from './usage-badge-preferences.js'
 import { readUsageCache, subscribeUsage } from './usage-cache.js'
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
@@ -36,7 +36,7 @@ import { providerSettingsCss } from './provider-settings-styles.js'
 import { UsageBadgeDisplaySetting } from './UsageBadgeDisplaySetting.js'
 import { PoolCooldownSetting } from './PoolCooldownSetting.js'
 import type { SubscriptionsKey } from './locales.js'
-import type { UsageWindow } from '../providers/common.js'
+import type { ProviderUsage as ProviderUsageSnapshot, UsageWindow } from '../providers/common.js'
 import { usageWindowLabel } from './usage-format.js'
 export type { UsageWindow } from '../providers/common.js'
 
@@ -54,7 +54,7 @@ const MODEL_FILTER_THRESHOLD = 8
 
 /** Subscription provider ids, fixed by the node half's OAuth adapters. */
 export type SubscriptionProvider = 'codex' | 'claude' | 'grok' | 'copilot' | 'google-ai-ultra' | 'kimi' | 'glm' | 'qwen'
-export type UsageProvider = Exclude<SubscriptionProvider, 'copilot' | 'google-ai-ultra'>
+export type UsageProvider = Exclude<SubscriptionProvider, 'copilot'>
 
 /** One logged-in account as answered by the `status` endpoint. */
 export interface AccountStatus {
@@ -121,6 +121,7 @@ export interface ProviderUsage {
 
   supported: boolean
   windows?: UsageWindow[]
+  googleModelUsages?: ProviderUsageSnapshot['googleModelUsages']
   plan?: string
   /** Remaining purchased Codex credits from `wham/usage`, when disclosed. */
   credits?: CreditBalance
@@ -934,7 +935,6 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
     const live = new Set<string>()
     const retried = linkedUsageRetries.current
     for (const { id } of PROVIDERS) {
-      if (id === 'google-ai-ultra') continue
       for (const account of statuses[id]?.accounts ?? []) {
         const key = `${id}:${account.key}`
         live.add(key)
@@ -1296,13 +1296,13 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
                         <p style={styles.errorLine}>{t('usageError', { message: usageError })}</p>
                       )}
                       {shownWindows.map((window, index) => {
-                        const percent = quotaPercent(window.usedPercent, quotaMode)
+                        const percent = quotaPercent(window.usedPercent, quotaMode, window.kind)
                         return (
                           <div key={index} style={styles.usageRow}>
                             <div style={styles.usageMeta}>
                               <span>{usageWindowLabel(t, window)}</span>
                               <span style={{ color: usageBarColor(window.usedPercent) }}>
-                                {quotaText(window.usedPercent, quotaMode, t)}
+                                {quotaText(window.usedPercent, quotaMode, t, window.kind)}
                                 {window.resetsAt !== undefined
                                   && ` · ${t('usageResets', { date: new Date(window.resetsAt).toLocaleString() })}${window.resetsAt <= quotaNow ? ` · ${t('quotaExpiredWindow')}` : ''}`}
                               </span>
@@ -1313,6 +1313,7 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
                           </div>
                         )
                       })}
+                      {id === 'google-ai-ultra' && <GoogleModelUsage models={usage?.googleModelUsages} t={t} />}
                       {(balance !== undefined || usage?.resetCredits !== undefined || (resetAccount === account.key && !!resetMessage)) && (
                         <div className="subscriptions-credit-summary" style={styles.statusLine}>
                           {sortedCredits.length > 0 ? (

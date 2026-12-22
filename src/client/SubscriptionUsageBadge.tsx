@@ -21,7 +21,7 @@
  * show only the default account's shared windows. Details and freshness
  * remain available in the dialog in either mode.
  */
-import { creditBalanceText, quotaIsStale, quotaPercent, quotaText, quotaUnavailableText, UsageFreshness, useQuotaClock } from './quota-display.js'
+import { creditBalanceText, GoogleModelUsage, quotaIsStale, quotaPercent, quotaText, quotaUnavailableText, UsageFreshness, useQuotaClock } from './quota-display.js'
 import { readUsageCache, subscribeUsage, failUsage } from './usage-cache.js'
 import { usageWindowLabel } from './usage-format.js'
 import { matchesWindow, WINDOW_LENGTH_MS } from '../usage/window-length.js'
@@ -164,7 +164,6 @@ export function enabledBadgeRoster(
 ): { provider: SubscriptionProvider; account: AccountStatus }[] {
   const roster: { provider: SubscriptionProvider; account: AccountStatus }[] = []
   for (const provider of Object.keys(providers) as SubscriptionProvider[]) {
-    if (provider === 'google-ai-ultra') continue
     const status = providers[provider]
     for (const account of accountsOf(status)) roster.push({ provider, account })
   }
@@ -251,7 +250,7 @@ function compactWindows(windows: readonly UsageWindow[]): UsageWindow[] {
 
 /** At most two percentages, session window first; the rest of the readout lives in the dialog. */
 function compactPercentages(windows: readonly UsageWindow[], t: Translate, mode: QuotaDisplayMode): string {
-  return compactWindows(windows).slice(0, 2).map(w => quotaText(w.usedPercent, mode, t)).join(' / ')
+  return compactWindows(windows).slice(0, 2).map(w => quotaText(w.usedPercent, mode, t, w.kind)).join(' / ')
 }
 
 /**
@@ -876,6 +875,7 @@ export function SubscriptionUsageBadge({
                     translate={translate}
                     mode={quotaMode}
                   />}
+                  {d.provider === 'google-ai-ultra' && <GoogleModelUsage models={account.usage?.googleModelUsages} t={translate} />}
                 </div>
               ))}
             </section>
@@ -962,12 +962,12 @@ export function AccountWindows({ windows, model, translate, mode }: {
 function WindowRow({ label, window: w, translate, mode }: { label: string; window: UsageWindow; translate: Translate; mode?: QuotaDisplayMode | undefined }) {
   const selectedMode = useQuotaDisplayMode()
   const quotaMode = mode ?? selectedMode
-  const percent = quotaPercent(w.usedPercent, quotaMode)
+  const percent = quotaPercent(w.usedPercent, quotaMode, w.kind)
   return (
     <>
       <dt style={styles.dt}>{label}</dt>
       <dd style={{ ...styles.dd, color: usageBarColor(w.usedPercent) }}>
-        {quotaText(w.usedPercent, quotaMode, translate)}
+        {quotaText(w.usedPercent, quotaMode, translate, w.kind)}
         {w.resetsAt !== undefined && <span style={styles.reset}> · {w.resetsAt <= Date.now() ? translate('quotaExpiredWindow') : windowLabel(w)}</span>}
       </dd>
       <div style={styles.bar} aria-hidden>

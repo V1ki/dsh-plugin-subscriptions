@@ -537,7 +537,7 @@ export function withTimeout<T>(
 /** One rate-limit window reported by a provider's usage endpoint. */
 export interface UsageWindow {
   /** Window kind: `session` for the short rolling window, `weekly` for the 7-day one. */
-  kind: 'session' | 'weekly' | 'other'
+  kind: 'session' | 'weekly' | 'monthly' | 'other'
   /** Model scope for model-specific windows (e.g. `Opus`), when the provider names one. */
   scope?: string
   /** Display name for a distinct quota window of the same kind and model scope. */
@@ -592,6 +592,7 @@ export interface ProviderUsage {
   supported: boolean
   /** Usage windows in display order. */
   windows?: UsageWindow[]
+  googleModelUsages?: Array<{ modelId: string; shareOfUsed: number; poolPercent: number }>
   /** Plan name the usage endpoint reported, when present. */
   plan?: string
   /** Remaining purchased Codex credits, when `wham/usage` discloses them. */
