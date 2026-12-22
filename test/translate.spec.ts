@@ -331,19 +331,40 @@ test('tool-result images: image-only errors, multiple images and separate turns 
     { role: 'user', content: [{ type: 'tool-result', toolCallId: ToolCallId('second'), content: [{ type: 'text', text: 'caption' }, image] }] },
   ]
   const anthropic = toAnthropicMessages(messages)
-  assert.equal(anthropic[0].content[0].is_error, true)
-  assert.equal((anthropic[0].content[0].content as unknown[]).length, 2)
+  // Anthropic accepts only non-empty text in a failed result, so its images follow it.
+  const [failed, ...followUp] = anthropic[0].content
+  assert.equal(failed.is_error, true)
+  assert.equal(failed.content, 'The tool call failed. No text is available from its result.')
+  const wireImage = { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 'aGk=' } }
+  assert.deepEqual(followUp, [{ type: 'text', text: 'Images from tool result first:' }, wireImage, wireImage])
   const responses = toResponsesInput(messages).input
   assert.equal(responses[0].output, '', 'image-only result still answers its tool call')
-  assert.equal((responses[1].content as unknown[]).length, 3, 'label followed by two images')
+  const [firstLabel, ...firstImages] = responses[1].content as Record<string, unknown>[]
+  assert.deepEqual(firstLabel, { type: 'input_text', text: 'Images from tool result first:' })
+  assert.deepEqual(firstImages.map(part => part.type), ['input_image', 'input_image'])
   assert.equal(responses[2].role, 'assistant')
   assert.equal(responses[3].output, 'caption')
-  assert.equal((responses[4].content as unknown[]).length, 2)
+  const [secondLabel, ...secondImages] = responses[4].content as Record<string, unknown>[]
+  assert.deepEqual(secondLabel, { type: 'input_text', text: 'Images from tool result second:' })
+  assert.deepEqual(secondImages.map(part => part.type), ['input_image'])
   const chat = toChatMessages(messages)
   assert.deepEqual(chat.map(item => item.role), ['tool', 'user', 'assistant', 'tool', 'user'])
-  assert.deepEqual((chat[1].content as Record<string, unknown>[])[1], {
-    type: 'image_url', image_url: { url: 'data:image/jpeg;base64,aGk=' },
-  })
+  const chatImage = { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,aGk=' } }
+  assert.deepEqual(chat[1].content, [{ type: 'text', text: 'Images from tool result first:' }, chatImage, chatImage])
+  assert.deepEqual(chat[4].content, [{ type: 'text', text: 'Images from tool result second:' }, chatImage])
+})
+
+test('first-class tool images are labelled with the call each belongs to', () => {
+  const messages = ['first', 'second'].map((toolCallId): TranslatableMessage => ({
+    role: 'tool', toolCallId, content: [{ type: 'image', mediaType: 'image/png', dataBase64: 'aGk=' }],
+  }))
+  const labelled = (textType: string, image: Record<string, unknown>) => [
+    { type: textType, text: 'Images from tool result first:' }, image,
+    { type: textType, text: 'Images from tool result second:' }, image,
+  ]
+  const url = 'data:image/png;base64,aGk='
+  assert.deepEqual(toResponsesInput(messages).input[2].content, labelled('input_text', { type: 'input_image', image_url: url }))
+  assert.deepEqual(toChatMessages(messages)[2].content, labelled('text', { type: 'image_url', image_url: { url } }))
 })
 
 test('Responses translator: text + tool call stream yields usage before finish', () => {

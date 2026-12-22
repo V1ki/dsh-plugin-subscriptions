@@ -28,6 +28,11 @@ export interface ResolvedToolResultBlock extends Omit<ToolResultBlock, 'content'
   content: readonly TranslatableBlock[]
 }
 
+/** The text sent ahead of images that travel outside the tool result they belong to. */
+export function toolResultImagesLabel(callId: string): string {
+  return `Images from tool result ${callId}:`
+}
+
 /**
  * Wires with text-only tool outputs receive images in a following user turn.
  * Defer that turn until all consecutive user messages have been processed:
@@ -47,14 +52,14 @@ export function withToolResultImages(messages: readonly TranslatableMessage[]): 
     if (message.role === 'tool') {
       const parts = message.content.filter((part): part is ResolvedImagePart => part.type === 'image' && 'dataBase64' in part)
       if (parts.length > 0) {
-        images.push({ type: 'text', text: `Images from tool result ${String(message.toolCallId)}:` }, ...parts)
+        images.push({ type: 'text', text: toolResultImagesLabel(String(message.toolCallId)) }, ...parts)
       }
     }
     for (const block of message.content) {
       if (block.type !== 'tool-result') continue
       const parts = block.content.filter((part): part is ResolvedImagePart => part.type === 'image' && 'dataBase64' in part)
       if (parts.length > 0) {
-        images.push({ type: 'text', text: `Images from tool result ${String(block.toolCallId)}:` }, ...parts)
+        images.push({ type: 'text', text: toolResultImagesLabel(String(block.toolCallId)) }, ...parts)
       }
     }
   }
