@@ -15,6 +15,8 @@
  * - A request with no content, one whose blank first or last user-side turn would
  *   leave an assistant message there, and a prefill the model refuses fail with
  *   INVALID_REQUEST instead of being sent.
+ * - An assistant message of which nothing is sent, whatever it holds, is not the
+ *   turn a history starts or ends with.
  * - Signed thinking is replayed up to the first blank text of its response, not
  *   after it: its signature covers text that is no longer sent.
  * - At most four cache marks, never on blank text. No network.
@@ -30,11 +32,13 @@ import { AccountTokenManager } from '../src/providers/accounts.js'
 import { ClaudeAdapter, claudeRequest, claudeRequestBody } from '../src/providers/claude.js'
 import {
   AnthropicStreamTranslator,
+  assembleAnthropicMessages,
   cacheControl,
   CACHE_BLOCK_STRIDE as STRIDE,
   CLAUDE_CODE_IDENTITY,
   markMessageCache,
   MESSAGE_CACHE_BREAKPOINTS,
+  requestBaseDigest,
   SYSTEM_REMINDER_CLOSE,
   SYSTEM_REMINDER_OPEN,
   toAnthropicMessages,
@@ -490,6 +494,10 @@ interface RefusedCase {
   models?: string[]
 }
 
+/** An assistant message with blank text and unsigned reasoning, which is never sent. */
+const unsignedTurn = (blank: string): TranslatableMessage =>
+  ({ ...message('assistant'), content: [{ type: 'reasoning', text: 'r' }, ...parts(blank)] })
+
 const REFUSED_CASES: RefusedCase[] = [
   // Nothing left at all.
   { name: 'an empty list', history: () => [], error: NO_CONTENT },
@@ -508,6 +516,7 @@ const REFUSED_CASES: RefusedCase[] = [
   { name: 'a blank first turn and a blank last turn', history: blank => [message('user', blank), message('assistant', ANSWER), message('user', blank)], error: NO_FIRST_TURN },
   { name: 'a blank first turn and a prefill', history: blank => [message('user', blank), message('assistant', ANSWER)], error: NO_FIRST_TURN },
   { name: 'a blank first turn and a prefill ending with whitespace', history: blank => [message('user', blank), message('assistant', `${ANSWER} `)], error: NO_FIRST_TURN },
+  { name: 'unsent reasoning before a blank turn', history: blank => [unsignedTurn(blank), message('user', blank), message('assistant', ANSWER), message('user', QUESTION)], error: NO_FIRST_TURN, models: [...REFUSING_MODELS, ...ACCEPTING_MODELS, ...UNKNOWN_MODELS] },
   // A blank last turn behind an assistant message.
   { name: 'a blank last turn', history: blank => [message('user', QUESTION), message('assistant', ANSWER), message('user', blank)], error: NO_LAST_TURN, models: [...REFUSING_MODELS, ...ACCEPTING_MODELS, ...UNKNOWN_MODELS] },
   { name: 'a last turn without blocks', history: () => [message('user', QUESTION), message('assistant', ANSWER), message('user')], error: NO_LAST_TURN },
@@ -516,6 +525,7 @@ const REFUSED_CASES: RefusedCase[] = [
   { name: 'a blank last turn with a blank answer', history: blank => [message('user', QUESTION), message('assistant', ANSWER), message('user', blank), message('assistant', blank)], error: NO_LAST_TURN },
   { name: 'a blank last turn behind text ending with whitespace', history: blank => [message('user', QUESTION), message('assistant', `${ANSWER}\n`), message('user', blank)], error: NO_LAST_TURN },
   { name: 'a blank last turn after an assistant message first', history: blank => [message('assistant', ANSWER), message('user', blank)], error: NO_LAST_TURN },
+  { name: 'unsent reasoning behind a blank turn', history: blank => [message('user', QUESTION), message('assistant', ANSWER), message('user', blank), unsignedTurn(blank)], error: NO_LAST_TURN, models: [...REFUSING_MODELS, ...ACCEPTING_MODELS, ...UNKNOWN_MODELS] },
   // A prefill the model refuses.
   { name: 'a prefill', history: () => [message('user', QUESTION), message('assistant', ANSWER)], error: NO_PREFILL, models: REFUSING_MODELS },
   { name: 'a prefill with a blank assistant message behind it', history: blank => [message('user', QUESTION), message('assistant', ANSWER), message('assistant', blank)], error: NO_PREFILL, models: [MODEL] },
@@ -608,7 +618,7 @@ function responseEvents(response: readonly ResponsePart[]): AnthropicStreamEvent
 }
 
 /** Stream a response to the request with this binding, and store it the way the harness does. */
-function respond(binding: ThinkingBinding | undefined, response: readonly ResponsePart[]): Message {
+function respond(binding: ThinkingBinding | undefined, response: readonly ResponsePart[], model = THINKING_MODEL): Message {
   const translator = new AnthropicStreamTranslator(binding)
   const assembler = new BlockAssembler()
   for (const event of responseEvents(response)) for (const chunk of translator.push(event)) assembler.push(chunk)
@@ -617,7 +627,7 @@ function respond(binding: ThinkingBinding | undefined, response: readonly Respon
   return {
     ...message('assistant'),
     content: assembler.blocks(),
-    source: { kind: 'model', provider: 'claude', model: THINKING_MODEL, replayState: structuredClone(replayState) },
+    source: { kind: 'model', provider: 'claude', model, replayState: structuredClone(replayState) },
   } as Message
 }
 
@@ -654,6 +664,116 @@ for (const { name, response, sent } of THINKING_CASES) {
       // The next response answers the request without the blank text, and replays on the one after it.
       step(send(), NEXT_CALL, [{ thinking: 'next' }], [sentThinking('next')])
       send()
+    }
+  })
+}
+
+// ---- assistant messages of which nothing is sent ----
+
+/** The binding of a response to `history`, which may be one that is refused as a request. */
+function bindingAfter(history: readonly TranslatableMessage[], model: string): ThinkingBinding {
+  const { system, tools } = claudeRequestBody(requestOptions([message('user', 'q')], { model }), [message('user', 'q')], MAX_TOKENS) as { system: Block[], tools: Block[] }
+  return assembleAnthropicMessages(history, { provider: 'claude', model, base: requestBaseDigest(system, tools) }).binding
+}
+
+/** Every kind of assistant content that is left out, alone in its message. */
+const UNSENT_TURNS: { name: string, turn: (blank: string) => TranslatableMessage }[] = [
+  { name: 'no blocks', turn: () => message('assistant') },
+  { name: 'blank text', turn: blank => message('assistant', blank) },
+  { name: 'unsigned reasoning', turn: () => ({ ...message('assistant'), content: [{ type: 'reasoning', text: 'r' }] }) },
+  { name: 'unsigned reasoning and blank text', turn: unsignedTurn },
+  // The binding is right; the model, the prefix or the blank text in front rules the replay out.
+  { name: 'thinking signed for another model', turn: () => respond(bindingAfter([], THINKING_MODEL), [{ thinking: 't' }]) as TranslatableMessage },
+  { name: 'thinking signed after another prefix', turn: () => respond(bindingAfter([message('user', 'other')], PREFILL_MODEL), [{ thinking: 't' }], PREFILL_MODEL) as TranslatableMessage },
+  { name: 'signed thinking after blank text', turn: blank => respond(bindingAfter([], PREFILL_MODEL), [{ text: blank }, { thinking: 't' }], PREFILL_MODEL) as TranslatableMessage },
+  { name: 'an unresolved image', turn: () => ({ ...message('assistant'), content: [{ type: 'image', attachment: {} }] } as unknown as TranslatableMessage) },
+  { name: 'an unknown block', turn: () => ({ ...message('assistant'), content: [{ type: 'future-block' }] } as unknown as TranslatableMessage) },
+]
+
+/** The messages a history is sent as, or the error it is refused with. */
+type Outcome = AnthropicMessage[] | RegExp
+
+function checkOutcome(history: readonly TranslatableMessage[], expected: Outcome, replayThinking = true): void {
+  const build = () => claudeRequest(requestOptions(history, { model: PREFILL_MODEL }), history, MAX_TOKENS, undefined, undefined, undefined, replayThinking)
+  if (expected instanceof RegExp) assert.throws(build, refusedWith(expected))
+  else assert.deepEqual(unmarked(checkedRequest(build().body).messages), expected)
+}
+
+for (const { name, turn } of UNSENT_TURNS) {
+  test(`an assistant message with only ${name} is not the first or last turn`, () => {
+    const [question, answer] = [message('user', QUESTION), message('assistant', ANSWER)]
+    for (const blank of BLANKS) {
+      const [unsent, blankTurn] = [turn(blank), message('user', blank)]
+      // It hides no blank user turn, on whichever side of that turn it is.
+      checkOutcome([unsent, blankTurn, answer, question], NO_FIRST_TURN)
+      checkOutcome([blankTurn, unsent, answer, question], NO_FIRST_TURN)
+      checkOutcome([question, answer, blankTurn, unsent], NO_LAST_TURN)
+      checkOutcome([question, answer, unsent, blankTurn], NO_LAST_TURN)
+      // It makes no stored assistant-first history or prefill a refused one.
+      checkOutcome([unsent, answer, question], [wire('assistant', ANSWER), wire('user', QUESTION)])
+      checkOutcome([question, answer, unsent], [wire('user', QUESTION), wire('assistant', ANSWER)])
+      checkOutcome([question, unsent], [wire('user', QUESTION)])
+    }
+  })
+}
+
+// Thinking that is replayed is sent content, so its message is a turn. The same
+// history sent without replay (the fallback after a refused signature) is judged
+// by what is left then.
+const REPLAYED_CASES: {
+  name: string
+  /** The history the signed response answered. */
+  before: (blank: string) => TranslatableMessage[]
+  after: (blank: string) => TranslatableMessage[]
+  replayed: Outcome
+  withoutReplay: Outcome
+}[] = [
+  {
+    name: 'first, before a blank turn',
+    before: () => [],
+    after: blank => [message('user', blank), message('assistant', ANSWER), message('user', QUESTION)],
+    replayed: [wire('assistant', sentThinking('t'), ANSWER), wire('user', QUESTION)],
+    withoutReplay: NO_FIRST_TURN,
+  },
+  {
+    name: 'behind a blank first turn',
+    before: blank => [message('user', blank)],
+    after: () => [message('user', QUESTION)],
+    replayed: NO_FIRST_TURN,
+    withoutReplay: [wire('user', QUESTION)],
+  },
+  {
+    name: 'last, behind a blank turn',
+    before: blank => [message('user', QUESTION), message('user', blank)],
+    after: () => [],
+    replayed: [wire('user', QUESTION), wire('assistant', sentThinking('t'))],
+    withoutReplay: [wire('user', QUESTION)],
+  },
+  {
+    name: 'before a blank last turn',
+    before: () => [message('user', QUESTION)],
+    after: blank => [message('user', blank)],
+    replayed: NO_LAST_TURN,
+    withoutReplay: [wire('user', QUESTION)],
+  },
+  {
+    // Leaving the blank turn out joins it to the answer, so its prefix cannot match.
+    name: 'last, behind an answer and a blank turn',
+    before: blank => [message('user', QUESTION), message('assistant', ANSWER), message('user', blank)],
+    after: () => [],
+    replayed: NO_LAST_TURN,
+    withoutReplay: NO_LAST_TURN,
+  },
+]
+
+for (const { name, before, after, replayed, withoutReplay } of REPLAYED_CASES) {
+  test(`signed thinking and blank text ${name}`, () => {
+    for (const blank of BLANKS) {
+      const start = before(blank)
+      const response = respond(bindingAfter(start, PREFILL_MODEL), [{ thinking: 't' }, { text: blank }], PREFILL_MODEL) as TranslatableMessage
+      const history = [...start, response, ...after(blank)]
+      checkOutcome(history, replayed)
+      checkOutcome(history, withoutReplay, false)
     }
   })
 }
