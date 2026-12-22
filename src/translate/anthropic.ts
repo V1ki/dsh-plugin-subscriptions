@@ -163,6 +163,11 @@ function isBlankText(text: string): boolean {
   return text.trim().length === 0
 }
 
+/** Whether Anthropic accepts a `cache_control` on a wire block; it rejects thinking and empty text (HTTP 400). */
+function canCarryCacheMark(block: Record<string, unknown>): boolean {
+  return !isThinkingBlock(block) && !(block.type === 'text' && isBlankText(String(block.text)))
+}
+
 /**
  * Digest of the request-level part of every thinking block's prefix: the
  * `system` blocks, and the `tools` compared as a set (their order does not
@@ -762,10 +767,10 @@ export function toAnthropicMessages(messages: readonly TranslatableMessage[], re
  * Marks are counted across the flattened block sequence, not per message,
  * because the lookback window Anthropic walks counts blocks the same way.
  *
- * Anthropic rejects a `cache_control` on a `thinking` or `redacted_thinking`
- * block (HTTP 400), so a mark that would land on one moves to the nearest
- * earlier block that can carry it; the prefix it caches still includes the
- * thinking block, which the next mark's lookback spans either way.
+ * Anthropic rejects a `cache_control` on a `thinking`, `redacted_thinking` or
+ * empty text block (HTTP 400), so a mark that would land on one moves to the
+ * nearest earlier block that can carry it; the prefix it caches still includes
+ * the skipped block, which the next mark's lookback spans either way.
  * @param messages - assembled Anthropic messages, marked in place.
  * @param ttl - cache lifetime for every mark; defaults to five minutes.
  */
@@ -774,7 +779,7 @@ export function markMessageCache(messages: readonly AnthropicMessage[], ttl?: Pr
   let floor = blocks.length
   for (let mark = 0; mark < MESSAGE_CACHE_BREAKPOINTS; mark++) {
     let at = Math.min(blocks.length - 1 - mark * CACHE_BLOCK_STRIDE, floor - 1)
-    while (at >= 0 && isThinkingBlock(blocks[at])) at -= 1
+    while (at >= 0 && !canCarryCacheMark(blocks[at])) at -= 1
     if (at < 0) return
     blocks[at].cache_control = cacheControl(ttl)
     floor = at
