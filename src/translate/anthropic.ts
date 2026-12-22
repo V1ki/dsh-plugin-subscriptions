@@ -158,9 +158,22 @@ function isThinkingBlock(block: Record<string, unknown>): boolean {
   return block.type === 'thinking' || block.type === 'redacted_thinking'
 }
 
-/** Whether text is empty or only whitespace, so it instructs nothing and cannot carry a `cache_control`. */
+/**
+ * Whether text holds nothing but whitespace, or nothing at all.
+ *
+ * Blank system, user and assistant text is never sent: it says nothing, and
+ * the Messages API refuses the whole request over it (HTTP 400: "text content
+ * blocks must be non-empty", "text content blocks must contain non-whitespace
+ * text"). A tool result is data, not something said, and follows its own rule
+ * ({@link toolResultContent}).
+ */
 function isBlankText(text: string): boolean {
   return text.trim().length === 0
+}
+
+/** Whether a message says nothing: it has no block other than blank text. */
+export function isBlankMessage(message: TranslatableMessage): boolean {
+  return message.content.every(block => block.type === 'text' && isBlankText(block.text))
 }
 
 /** Whether Anthropic accepts a `cache_control` on a wire block; it rejects thinking and empty text (HTTP 400). */
@@ -319,6 +332,9 @@ function replayHistory(messages: readonly TranslatableMessage[], replay: Thinkin
     let predecessor: string | null | undefined = binding.prev
     const slots = new Map<number, number>()
     for (const [position, block] of message.content.entries()) {
+      // Blank text is not sent, so thinking produced after it no longer has the
+      // prefix it was signed with.
+      if (block.type === 'text' && isBlankText(block.text)) break
       if (block.type !== 'reasoning') continue
       const entry = entries[position] as Record<string, unknown> | null | undefined
       let wire: Record<string, unknown> | undefined
@@ -401,7 +417,13 @@ export interface AnthropicMessagesAssembly {
   replayedThinking: number
 }
 
-/** Preserve native image blocks, retaining the existing text-only wire shape. */
+/**
+ * Preserve native image blocks, retaining the existing text-only wire shape.
+ *
+ * Whitespace is part of what the tool returned and is sent verbatim; the API
+ * accepts it here, also as a text block of its own beside an image. Only
+ * zero-length text, which has nothing to preserve, gets no block.
+ */
 function toolResultContent(block: ResolvedToolResultBlock): string | Record<string, unknown>[] {
   if (!block.content.some(part => part.type === 'image' && 'dataBase64' in part)) {
     return block.content.map(part => (part.type === 'text' ? part.text : '')).join('')
@@ -620,9 +642,9 @@ export function assembleAnthropicMessages(
           break
         }
         case 'text':
-          // A response that only calls tools can be stored with an empty text
-          // block. Anthropic refuses the whole request over it (HTTP 400).
-          if (block.text.length === 0) break
+          // Other providers store a response that only calls tools with an
+          // empty text block beside the call.
+          if (isBlankText(block.text)) break
           blocks.push({
             type: 'text',
             text: message.role === 'system'
