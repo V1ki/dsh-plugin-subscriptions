@@ -125,6 +125,7 @@ import { PoolHealthRegistry } from './providers/pool-health.js'
 import { PoolUsageTracker } from './providers/pool-usage.js'
 import { BADGE_FORCE_MIN_INTERVAL_MS } from './usage/refresh-policy.js'
 import { observeUsageFetchers, type SnapshotObserver, type UsageFetchers } from './usage/snapshot-hook.js'
+import { QuotaSnapshotTracker, type QuotaSnapshotReadOptions } from './usage/quota-snapshot.js'
 import { WindowStore } from './usage/window-store.js'
 import type { HostSessionQuery } from './usage/host-events.js'
 import { PreTracking } from './usage/pre-tracking.js'
@@ -195,6 +196,17 @@ export type { ModelEntry, ProviderUsage, UsageWindow } from './providers/common.
 export type { RateLimitConfig, RateLimitWait } from './providers/rate-limit.js'
 export type { ProviderStatus } from './auth/rpc.js'
 export type { GoogleAiUltraSession, ClaudeSession, CodexSession, CopilotSession, GrokSession, ProviderId } from './auth/store.js'
+export { QuotaSnapshotTracker, quotaAccountKey } from './usage/quota-snapshot.js'
+export type {
+  QuotaSnapshot,
+  QuotaSnapshotEntry,
+  QuotaSnapshotReadOptions,
+  QuotaSnapshotStatus,
+  QuotaSnapshotWindow,
+} from './usage/quota-snapshot.js'
+
+/** Optional read-only host service name for the quota snapshot tracker. */
+export const QUOTA_SNAPSHOT_SERVICE = 'subscriptionQuotaSnapshot'
 
 export const name = 'dsh-plugin-subscriptions'
 export const inject = ['llm']
@@ -1722,11 +1734,31 @@ export function apply(ctx: Context, config: Config): void {
     }
   }
 
+  const quotaSnapshots = new QuotaSnapshotTracker()
+  try {
+    if (typeof ctx.provide === 'function') {
+      ctx.provide(QUOTA_SNAPSHOT_SERVICE, Object.freeze({
+        getSnapshot: (options: QuotaSnapshotReadOptions = {}) => quotaSnapshots.getSnapshot(options),
+        getProviderSnapshot: (provider: ProviderId, options: QuotaSnapshotReadOptions = {}) =>
+          quotaSnapshots.getProviderSnapshot(provider, options),
+      }))
+    }
+  } catch {
+    onWarn('Could not expose the read-only quota snapshot')
+  }
+
   const trackUsage: SnapshotObserver = (provider, account, snapshot, at) => {
     try { usageStore.observe(provider, account, snapshot, at) }
     catch { onWarn(`Could not track the ${provider} quota window`) }
   }
-  observeUsageFetchers(usageFetchers, trackUsage)
+  observeUsageFetchers(usageFetchers, (provider, account, snapshot, at) => {
+    trackUsage(provider, account, snapshot, at)
+    try { quotaSnapshots.observe(provider, account, snapshot, at) }
+    catch { onWarn(`Could not track the ${provider} quota snapshot`) }
+  }, onWarn, Date.now, (provider, account, _error, at) => {
+    try { quotaSnapshots.recordFailure(provider, account, at) }
+    catch { onWarn(`Could not track the ${provider} quota snapshot failure`) }
+  })
 
   // Every usage poll gets a hard timeout: a cold usage cache AWAITS the first
   // fetch during member selection, and a hanging usage endpoint must degrade
