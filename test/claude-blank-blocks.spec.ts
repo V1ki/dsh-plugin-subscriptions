@@ -5,11 +5,16 @@
  * leading system message. Anthropic answers HTTP 400 ("cache_control cannot be
  * set for empty text blocks") when a mark sits on one, so blank sections must
  * not reach `system`, and a message mark must move off a blank block.
+ *
+ * Stored histories also hold empty text next to a tool call (other providers
+ * write it). Anthropic refuses such a block with or without a mark ("text
+ * content blocks must be non-empty"), so it must not reach `messages` either.
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { MessageId } from '@deepseek-ai/dsh-llm'
 import type { Message } from '@deepseek-ai/dsh-llm'
+import { ToolCallId } from '../src/compat.js'
 import { claudeRequestBody } from '../src/providers/claude.js'
 import {
   cacheControl,
@@ -17,9 +22,13 @@ import {
   CLAUDE_CODE_IDENTITY,
   markMessageCache,
   MESSAGE_CACHE_BREAKPOINTS,
+  SYSTEM_REMINDER_CLOSE,
+  SYSTEM_REMINDER_OPEN,
+  toAnthropicMessages,
   toAnthropicSystem,
 } from '../src/translate/anthropic.js'
 import type { AnthropicMessage, PromptCacheTtl } from '../src/translate/anthropic.js'
+import type { TranslatableMessage } from '../src/translate/resolved.js'
 
 type Block = Record<string, unknown>
 
@@ -180,31 +189,35 @@ test('markMessageCache: marks that would meet on one block never share it', () =
 
 // ---- whole request body ----
 
-/** Build a body with tools, check the mark invariants, and return its `system`. */
-function bodySystem(history: Message[], explicit?: string, ttl?: PromptCacheTtl): Block[] {
+/** Build a body with tools, check what holds for every request, and return its `system` and `messages`. */
+function checkedBody(history: readonly TranslatableMessage[], explicit?: string, ttl?: PromptCacheTtl): { system: Block[], messages: AnthropicMessage[] } {
   const before = structuredClone(history)
   const options = {
     provider: 'claude',
     model: 'claude-opus-5',
-    messages: history,
+    messages: history as unknown as Message[],
     tools: [{ name: 'bash', description: 'run', parameters: { type: 'object' } }],
     ...explicit === undefined ? {} : { system: explicit },
   }
   const body = claudeRequestBody(options, history, 32_000, undefined, undefined, ttl)
   const system = body.system as Block[]
-  const messageBlocks = (body.messages as AnthropicMessage[]).flatMap(entry => entry.content)
+  const messages = body.messages as AnthropicMessage[]
+  const messageBlocks = messages.flatMap(entry => entry.content)
   const marked = [...body.tools as Block[], ...system, ...messageBlocks].filter(isMarked)
   assert.ok(marked.length <= MAX_REQUEST_MARKS, `${marked.length} marks exceed Anthropic's limit`)
   assert.deepEqual(marked.filter(isBlankText), [], 'no mark on blank text')
-  assert.ok(messageBlocks.some(isMarked), 'the conversation is still cached')
+  const messageMarks = messageBlocks.filter(isMarked).length
+  assert.ok(messageMarks >= 1 && messageMarks <= MESSAGE_CACHE_BREAKPOINTS, `${messageMarks} marks in the conversation`)
+  assert.equal(messageBlocks.some(block => block.type === 'text' && block.text === ''), false, 'no empty text block is sent')
+  assert.equal(messages.some(entry => entry.content.length === 0), false, 'no message has empty content')
   assert.deepEqual(history, before, 'the input messages are not mutated')
-  return system
+  return { system, messages }
 }
 
 test('claudeRequestBody: seven sections followed by two withdrawn ones (the production 400)', () => {
   const sections = range(1, 8).map(index => `section ${index}`)
   const history = [message('system', ...sections, '', ''), message('user', 'hi')]
-  for (const ttl of TTLS) assert.deepEqual(bodySystem(history, undefined, ttl), systemOf(sections, ttl), `ttl=${String(ttl)}`)
+  for (const ttl of TTLS) assert.deepEqual(checkedBody(history, undefined, ttl).system, systemOf(sections, ttl), `ttl=${String(ttl)}`)
 })
 
 test('claudeRequestBody: a long history with blank text keeps the mark limits', () => {
@@ -214,6 +227,139 @@ test('claudeRequestBody: a long history with blank text keeps the mark limits', 
   const last = turns.length - 1
   for (const blankTurns of [[], [last], turns]) {
     const history = [message('system', 'a', ''), message('system', ' '), ...conversation(blankTurns)]
-    assert.deepEqual(bodySystem(history, '\n'), systemOf(['a']), `blank text in ${blankTurns.length} turns`)
+    assert.deepEqual(checkedBody(history, '\n').system, systemOf(['a']), `blank text in ${blankTurns.length} turns`)
   }
+})
+
+// ---- empty text in the message history ----
+
+const CALL = 'c1'
+
+/** An assistant turn calling a tool, with text blocks before and after the call. */
+function callTurn(before: string[], after: string[] = []): TranslatableMessage {
+  const text = (value: string) => ({ type: 'text' as const, text: value })
+  const call = { type: 'tool-call' as const, id: ToolCallId(CALL), name: 'bash', arguments: '{"cmd":"ls"}' }
+  return { ...message('assistant'), content: [...before.map(text), call, ...after.map(text)] }
+}
+
+/** The result answering {@link callTurn}. */
+function resultTurn(text = 'ok'): TranslatableMessage {
+  return { role: 'tool', toolCallId: CALL, content: [{ type: 'text', text }], source: { kind: 'tool', callId: ToolCallId(CALL) } }
+}
+
+/** One request message; a string stands for its text block. */
+function wire(role: AnthropicMessage['role'], ...content: (string | Block)[]): AnthropicMessage {
+  return { role, content: content.map(part => typeof part === 'string' ? { type: 'text', text: part } : part) }
+}
+
+const TOOL_USE: Block = { type: 'tool_use', id: CALL, name: 'bash', input: { cmd: 'ls' } }
+const toolResult = (content = 'ok'): Block => ({ type: 'tool_result', tool_use_id: CALL, content })
+const reminder = (text: string): string => `${SYSTEM_REMINDER_OPEN}${text}${SYSTEM_REMINDER_CLOSE}`
+
+const HISTORY_CASES: { name: string, history: TranslatableMessage[], sent: AnthropicMessage[] }[] = [
+  // Nothing to drop: the same messages as before.
+  {
+    name: 'no empty text',
+    history: [message('user', 'q'), callTurn(['run', 'ls']), resultTurn(), message('system', 'terse'), message('user', 'next'), message('assistant', 'a')],
+    sent: [wire('user', 'q'), wire('assistant', 'run', 'ls', TOOL_USE), wire('user', toolResult(), reminder('terse'), 'next'), wire('assistant', 'a')],
+  },
+  {
+    name: 'whitespace-only text is sent verbatim',
+    history: [message('user', ' ', 'q'), message('assistant', '\n'), message('user', '\t'), callTurn([' \r\n ']), resultTurn()],
+    sent: [wire('user', ' ', 'q'), wire('assistant', '\n'), wire('user', '\t'), wire('assistant', ' \r\n ', TOOL_USE), wire('user', toolResult())],
+  },
+  {
+    name: 'an empty tool result still answers its call',
+    history: [message('user', 'q'), callTurn(['run']), resultTurn('')],
+    sent: [wire('user', 'q'), wire('assistant', 'run', TOOL_USE), wire('user', toolResult(''))],
+  },
+  // Empty text beside blocks that stay.
+  {
+    name: 'empty text before a tool call',
+    history: [message('user', 'q'), callTurn(['']), resultTurn()],
+    sent: [wire('user', 'q'), wire('assistant', TOOL_USE), wire('user', toolResult())],
+  },
+  {
+    name: 'empty text around a tool call with text',
+    history: [message('user', 'q'), callTurn(['run', ''], ['', 'done', '']), resultTurn()],
+    sent: [wire('user', 'q'), wire('assistant', 'run', TOOL_USE, 'done'), wire('user', toolResult())],
+  },
+  {
+    name: 'empty text after non-empty text, for each role',
+    history: [message('user', 'q', ''), message('assistant', 'a', ''), message('system', 'terse', ''), message('assistant', 'b')],
+    sent: [wire('user', 'q'), wire('assistant', 'a'), wire('user', reminder('terse')), wire('assistant', 'b')],
+  },
+  {
+    name: 'several empty blocks in a row',
+    history: [message('user', '', '', 'q', '', '', 'r', '', ''), message('assistant', '', '', 'a')],
+    sent: [wire('user', 'q', 'r'), wire('assistant', 'a')],
+  },
+  // Messages with nothing left: gone, and their neighbours merge.
+  {
+    name: 'an assistant message of only empty text',
+    history: [message('user', 'q'), message('assistant', ''), message('user', 'r')],
+    sent: [wire('user', 'q', 'r')],
+  },
+  {
+    name: 'a user message of only empty text',
+    history: [message('user', 'q'), message('assistant', 'a'), message('user', '', ''), message('assistant', 'b')],
+    sent: [wire('user', 'q'), wire('assistant', 'a', 'b')],
+  },
+  {
+    name: 'a mid-conversation system message of only empty text',
+    history: [message('user', 'q'), message('assistant', 'a'), message('system', ''), message('assistant', 'b')],
+    sent: [wire('user', 'q'), wire('assistant', 'a', 'b')],
+  },
+  {
+    name: 'consecutive messages of only empty text',
+    history: [message('user', 'q'), message('assistant', ''), message('user', ''), message('system', ''), message('assistant', 'a')],
+    sent: [wire('user', 'q'), wire('assistant', 'a')],
+  },
+  {
+    name: 'an empty assistant message between a call and its result',
+    history: [message('user', 'q'), callTurn([]), message('assistant', ''), resultTurn()],
+    sent: [wire('user', 'q'), wire('assistant', TOOL_USE), wire('user', toolResult())],
+  },
+]
+
+for (const { name, history, sent } of HISTORY_CASES) {
+  test(`message history: ${name}`, () => {
+    assert.deepEqual(toAnthropicMessages(history), sent)
+    const unmarked = checkedBody(history).messages.map(({ role, content }) =>
+      ({ role, content: content.map(({ cache_control: _mark, ...block }) => block) }))
+    assert.deepEqual(unmarked, sent, 'claudeRequestBody sends the same messages')
+  })
+}
+
+test('message history: only empty text leaves no messages', () => {
+  assert.deepEqual(toAnthropicMessages([message('user', ''), message('assistant', '', ''), message('system', '')]), [])
+})
+
+/** LONG alternating one-block turns; `extra` text follows the block of each turn in `at`. */
+function longHistory(extra = '', at: readonly number[] = []): Message[] {
+  return range(0, LONG).map(turn =>
+    message(turn % 2 === 0 ? 'user' : 'assistant', `b${turn}`, ...at.includes(turn) ? [extra] : []))
+}
+
+const markedTexts = (messages: AnthropicMessage[]): unknown[] =>
+  messages.flatMap(entry => entry.content).filter(isMarked).map(block => block.text)
+
+test('message history: empty text at a mark position changes neither the messages nor the marks', () => {
+  const clean = checkedBody(longHistory()).messages
+  assert.deepEqual(markedTexts(clean), GRID.map(index => `b${index}`))
+  // One extra block after turn GRID[i] would sit exactly where mark i counts back to.
+  for (const at of [...GRID.map(index => [index]), GRID, range(0, LONG)]) {
+    assert.deepEqual(checkedBody(longHistory('', at)).messages, clean, `empty text after turns ${at.join()}`)
+  }
+  assert.deepEqual(checkedBody([...longHistory(), message('user', '')]).messages, clean, 'an empty last message')
+})
+
+test('message history: whitespace-only text at the tail is sent and the mark moves off it', () => {
+  const { messages } = checkedBody(longHistory('\n', [TAIL]))
+  assert.deepEqual(messages.at(-1)?.content, [
+    { type: 'text', text: `b${TAIL}`, cache_control: cacheControl() },
+    { type: 'text', text: '\n' },
+  ])
+  // The kept block counts, so the earlier marks sit one block later than in GRID.
+  assert.deepEqual(markedTexts(messages), [...GRID.slice(0, -1).map(index => `b${index + 1}`), `b${TAIL}`])
 })
