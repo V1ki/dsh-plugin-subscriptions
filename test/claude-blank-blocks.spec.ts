@@ -10,8 +10,10 @@
  * - System, user and assistant text: a blank block is not sent; other text is
  *   sent verbatim. A message left with nothing is omitted and its same-role
  *   neighbours merge.
- * - Tool results are data: always sent, as the verbatim joined text, or, with an
- *   image, as an array that leaves out only zero-length text.
+ * - Tool results are data: always sent. A successful result keeps its whitespace
+ *   as the verbatim joined text, or, with an image, as an array that leaves out
+ *   only zero-length text. A failed result is one non-blank string (blank text
+ *   becomes a fixed sentence); its images ride after the `tool_result` blocks.
  * - A request with no content, one whose blank first or last user-side turn would
  *   leave an assistant message there, and a prefill the model refuses fail with
  *   INVALID_REQUEST instead of being sent.
@@ -449,6 +451,56 @@ for (const { name, history, sent } of HISTORY_CASES) {
     }
   })
 }
+
+/**
+ * What a failed result without readable text is sent as. Spelled out, not imported:
+ * requests already sent hold this exact text, so changing it rewrites their
+ * cached prefix and must be a deliberate change.
+ */
+const NO_TEXT_PLACEHOLDER = 'The tool call failed. No text is available from its result.'
+
+/** A failed `tool_result` on the wire. */
+const toolResultFailed = (content: string, id = CALL): Block =>
+  ({ type: 'tool_result', tool_use_id: id, content, is_error: true })
+
+test('message history: blank text beside a failed tool result that holds only an image', () => {
+  const sent = [
+    wire('user', 'q'),
+    wire('assistant', 'run', TOOL_USE),
+    wire('user', toolResultFailed(NO_TEXT_PLACEHOLDER), `Images from tool result ${CALL}:`, SENT_IMAGE, 'next'),
+  ]
+  for (const blank of BLANKS) {
+    const history = [
+      message('user', blank, 'q', blank),
+      callTurn([blank, 'run', blank], [blank]),
+      { role: 'tool' as const, toolCallId: CALL, content: parts(IMAGE), isError: true, source: { kind: 'tool' as const, callId: ToolCallId(CALL) } },
+      message('user', blank, 'next'),
+    ]
+    assert.deepEqual(toAnthropicMessages(history), sent, `translated, blank=${JSON.stringify(blank)}`)
+    for (const model of [MODEL, PREFILL_MODEL]) {
+      assert.deepEqual(unmarked(checkedBody(history, { model }).messages), sent, `sent to ${model}, blank=${JSON.stringify(blank)}`)
+    }
+  }
+})
+
+test('message history: blank text beside a failed tool result that keeps text and moves its image', () => {
+  const sent = [
+    wire('user', 'q'),
+    wire('assistant', TOOL_USE, 'done'),
+    wire('user', toolResultFailed('screenshot failed'), `Images from tool result ${CALL}:`, SENT_IMAGE),
+    wire('assistant', 'retrying'),
+  ]
+  for (const blank of BLANKS) {
+    const history = [
+      message('user', 'q', blank),
+      callTurn([blank], ['done', blank]),
+      { role: 'tool' as const, toolCallId: CALL, content: parts('screenshot failed', IMAGE), isError: true, source: { kind: 'tool' as const, callId: ToolCallId(CALL) } },
+      message('assistant', blank, 'retrying'),
+    ]
+    assert.deepEqual(toAnthropicMessages(history), sent, `translated, blank=${JSON.stringify(blank)}`)
+    assert.deepEqual(unmarked(checkedBody(history, { model: PREFILL_MODEL }).messages), sent, `sent, blank=${JSON.stringify(blank)}`)
+  }
+})
 
 /** LONG alternating one-block turns ending with a user turn; `extra` text follows the block of each turn in `at`. */
 function longHistory(extra = '', at: readonly number[] = []): Message[] {
