@@ -20,6 +20,7 @@ import type {
   ToolSchema,
 } from '@deepseek-ai/dsh-llm'
 import { parseSse } from './sse.js'
+import { toolResultImagesLabel } from './resolved.js'
 import type { ResolvedToolResultBlock, TranslatableBlock, TranslatableMessage } from './resolved.js'
 
 /**
@@ -406,6 +407,56 @@ function toolResultContent(block: ResolvedToolResultBlock): string | Record<stri
   return content
 }
 
+/**
+ * Sent as the text of a failed tool result that has none, or only whitespace,
+ * when the request is built. That is after `resolveImages`, which adds a
+ * reference line to every image: a stored result of only images has that line
+ * as its text and does not get this one. Requests already sent depend on this
+ * exact text: a change rewrites the cached prefix.
+ */
+const EMPTY_ERROR_RESULT_TEXT = 'The tool call failed. No text is available from its result.'
+
+/**
+ * Put between the text blocks of a failed tool result, which are sent as one
+ * string. A tool can store its error message and its output as separate blocks
+ * without a line break at the end of either. Requests already sent depend on
+ * this exact separator: a change rewrites the cached prefix.
+ */
+const ERROR_RESULT_TEXT_SEPARATOR = '\n'
+
+/**
+ * The wire blocks one tool result is sent as.
+ *
+ * The Messages API accepts only text in a failed result, and requires some
+ * (HTTP 400: "all content must be type `text` if `is_error` is true", "content
+ * cannot be empty if `is_error` is true"). Whether it accepts a text block of
+ * only whitespace there is not known, so the text of a failed result is sent
+ * as one string, which is never blank. Its images follow it in the same user
+ * message, under the label `withToolResultImages` uses on wires whose tool
+ * results are always text; {@link leadWithToolResults} then moves them behind
+ * every result of the turn. A successful result keeps its images inside.
+ * @param block - the tool result with resolved images.
+ * @param toolUseId - the wire id of the call it answers.
+ * @returns the `tool_result` block, then any images sent outside it.
+ */
+function toolResultBlocks(block: ResolvedToolResultBlock, toolUseId: string): Record<string, unknown>[] {
+  const content = toolResultContent(block)
+  if (block.isError !== true) return [{ type: 'tool_result', tool_use_id: toolUseId, content }]
+  const text = block.content
+    .flatMap(part => part.type === 'text' && part.text.length > 0 ? [part.text] : [])
+    .join(ERROR_RESULT_TEXT_SEPARATOR)
+  const images = typeof content === 'string' ? [] : content.filter(part => part.type === 'image')
+  return [
+    {
+      type: 'tool_result',
+      tool_use_id: toolUseId,
+      content: text.trim().length > 0 ? text : EMPTY_ERROR_RESULT_TEXT,
+      is_error: true,
+    },
+    ...images.length > 0 ? [{ type: 'text', text: toolResultImagesLabel(toolUseId) }, ...images] : [],
+  ]
+}
+
 /** Parse a tool call's raw JSON arguments into Anthropic's object-shaped `input`. */
 function parseToolInput(raw: string): Record<string, unknown> {
   try {
@@ -586,12 +637,12 @@ export function assembleAnthropicMessages(
     if (message.role === 'tool') {
       const id = toolMessageCallId(message)
       if (id === undefined) throw new LlmError('tool result has no call id', 'INVALID_REQUEST')
-      blocks.push({
-        type: 'tool_result',
-        tool_use_id: toolId(id),
-        content: toolResultContent({ type: 'tool-result', toolCallId: ToolCallId(id), content: message.content }),
-        ...message.isError === true ? { is_error: true } : {},
-      })
+      blocks.push(...toolResultBlocks({
+        type: 'tool-result',
+        toolCallId: ToolCallId(id),
+        content: message.content,
+        ...message.isError === undefined ? {} : { isError: message.isError },
+      }, toolId(id)))
       const last = out[out.length - 1]
       if (last?.role === 'user') last.content.push(...blocks)
       else out.push({ role: 'user', content: blocks })
@@ -629,12 +680,7 @@ export function assembleAnthropicMessages(
             : { type: 'text', text: `[tool call ${block.name}: ${block.arguments}]` })
           break
         case 'tool-result':
-          blocks.push({
-            type: 'tool_result',
-            tool_use_id: toolId(String(block.toolCallId)),
-            content: toolResultContent(block),
-            ...block.isError === true ? { is_error: true } : {},
-          })
+          blocks.push(...toolResultBlocks(block, toolId(String(block.toolCallId))))
           break
         case 'image':
           if ('dataBase64' in block) {
