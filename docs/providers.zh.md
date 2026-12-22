@@ -91,6 +91,7 @@
 ### 工具调用 ID 归一化与截图体积预算
 
 - **工具调用 ID 归一化**：Messages API 要求 `tool_use.id` 与 `tool_result.tool_use_id` 符合 `^[a-zA-Z0-9_-]+$`。合规 ID 原样透传；跨服务商会话中的不合规 ID（例如 Codex 产生的 `call_…|fc_…`）会在请求侧确定性映射为 `<清洗前缀>_<16 字符 base64url sha256>`（≤ 64 字符且无碰撞），不改写持久化历史。合并后的用户消息中，所有 `tool_result` 块会自动归并到最前面。
+- **失败的工具结果**：Messages API 只接受 `is_error: true` 的 `tool_result` 携带非空文本。失败结果的各文本块以换行符连接，作为一个字符串发送；其中的图片会放在同一条用户消息的所有 `tool_result` 块之后，并以标签注明所属调用；`resolveImages` 为每张图片添加的引用说明则作为文本留在结果内。经过这一步后文本仍为空或仅含空白字符的失败结果（例如内容为空）会填入固定占位文本。成功结果的图片仍保留在结果内。不改写持久化历史。
 - **图片尺寸限制与卸载预算**：
   - 单图限制（`CLAUDE_IMAGE_LIMIT`）：最长边 `2000` px、上限 `3,750,000` 字节（低于 Anthropic 5 MB base64 单图上限），超过 `softBytes: 1,000,000` 字节即触发重编码，避免大体积无损截图快速耗尽请求预算。
   - 单次请求内联图片总预算（`CLAUDE_REQUEST_IMAGE_BUDGET`）：`20 MiB` base64 数据（在 Anthropic 32 MB 请求体上限下留出约 12 MiB 给提示词、工具和文本）。在支持图片卸载的 DSH 0.2+ 宿主上，超出预算会抛出携带 `offloadImages` 的 `IMAGE_OFFLOAD_REQUIRED`，由宿主将最早的图片卸载为文本/路径引用后重试。
