@@ -158,6 +158,11 @@ function isThinkingBlock(block: Record<string, unknown>): boolean {
   return block.type === 'thinking' || block.type === 'redacted_thinking'
 }
 
+/** Whether text is empty or only whitespace, so it instructs nothing and cannot carry a `cache_control`. */
+function isBlankText(text: string): boolean {
+  return text.trim().length === 0
+}
+
 /**
  * Digest of the request-level part of every thinking block's prefix: the
  * `system` blocks, and the `tools` compared as a set (their order does not
@@ -779,6 +784,12 @@ export function markMessageCache(messages: readonly AnthropicMessage[], ttl?: Pr
 /**
  * Build the Anthropic `system` array: the mandatory Claude Code identity
  * block, then the explicit system prompt, then any system-role messages.
+ *
+ * Blank text is left out. DSH records a withdrawn prompt section as a text
+ * block with empty text and leaves dropping it to the adapter; Anthropic
+ * rejects the `cache_control` the last block carries when its text is empty
+ * (HTTP 400). Other text is sent verbatim. The identity block is never blank,
+ * so there is always a block to mark.
  * @param system - explicit system prompt, when set.
  * @param messages - conversation messages; the system-role text preceding the
  * conversation is appended, and a later one is left to {@link toAnthropicMessages}.
@@ -790,14 +801,14 @@ export function toAnthropicSystem(
   messages?: readonly TranslatableMessage[],
   ttl?: PromptCacheTtl,
 ): Record<string, unknown>[] {
-  const blocks: Record<string, unknown>[] = [{ type: 'text', text: CLAUDE_CODE_IDENTITY }]
-  if (system !== undefined && system.length > 0) blocks.push({ type: 'text', text: system })
+  const texts = [CLAUDE_CODE_IDENTITY, system ?? '']
   const history = messages ?? []
   for (const message of history.slice(0, conversationStart(history))) {
     for (const block of message.content) {
-      if (block.type === 'text') blocks.push({ type: 'text', text: block.text })
+      if (block.type === 'text') texts.push(block.text)
     }
   }
+  const blocks: Record<string, unknown>[] = texts.filter(text => !isBlankText(text)).map(text => ({ type: 'text', text }))
   // `tools` renders ahead of `system`, so this one marker caches both. It is
   // deliberately separate from the message marks: a tool_choice or thinking
   // change invalidates the messages tier only, and this entry survives it.
