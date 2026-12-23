@@ -757,13 +757,12 @@ export function reconcileResponsesToolCalls(input: ResponsesRequestInput['input'
 }
 
 /**
- * The `reasoning.effort` wire value for a selected effort. Codex's "ultra" is
- * a client-side selection (max reasoning plus proactive sub-agent delegation)
- * that the Codex CLI itself lowers to `max` at the Responses API boundary;
- * the backend answers HTTP 400 to a literal `ultra`. Discovery no longer
- * lists it, but an effort saved before that change may still arrive here.
+ * Match the Codex CLI's subscription request: `persistent` stays in the picker
+ * but sends `disabled` as the wire effort. Older saved `ultra` selections
+ * still send `max` even though discovery no longer lists that client mode.
  */
 export function codexWireEffort(effort: string): string {
+  if (effort === 'persistent') return 'disabled'
   return effort === 'ultra' ? 'max' : effort
 }
 
