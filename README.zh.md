@@ -77,7 +77,7 @@
 | `claude` | Claude Pro / Max | 从 `api.anthropic.com/v1/models` 实时获取；自动导入 Claude Code 凭据或浏览器 OAuth | 5 小时、每周及按模型每周窗口（`api.anthropic.com/api/oauth/usage`） |
 | `grok` | X Premium (xAI) | 从 `api.x.ai/v1/models` 实时获取对话模型 + Grok CLI 推理档与上下文档位；浏览器 OAuth | 共享每周额度与订阅档位（`cli-chat-proxy.grok.com/v1/billing`） |
 | `copilot` | GitHub Copilot | 从 `api.githubcopilot.com/models` 实时获取（`/chat/completions` 与 `/responses` 双协议）；GitHub OAuth 设备码 | Copilot 未提供用量接口 |
-| `google-ai-ultra` | Google AI Ultra | 固定 Gemini 目录，使用 Interactions API 和浏览器 OAuth | 无用量查询接口 |
+| `google-ai-ultra` | Google AI Ultra | 固定 Gemini 目录，使用 Interactions API 和浏览器 OAuth | 共享月度额度、重置时间和各模型用量占比 |
 | `kimi` | Kimi Code | OAuth 设备码；在线目录失败时使用内置清单 | 5 小时、旧套餐每周、共享月度池与 Extra Usage 钱包 |
 | `glm` | GLM Coding Plan | ZCode 浏览器授权；目录跟随账号站点 | 5 小时、每周与 MCP 月度额度；可用重置卡 |
 | `qwen` | Qwen 千问AI平台 | 平台 API Key；可选登录控制台读取账号目录 | 登录控制台后读取 Token Plan 额度或按量余额 |

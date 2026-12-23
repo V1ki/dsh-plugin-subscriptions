@@ -77,7 +77,7 @@ The `video_generate` tool plays generated MP4 clips inline:
 | `claude` | Claude Pro / Max | Live catalog from `api.anthropic.com/v1/models`; Claude Code credential import or browser OAuth | 5-hour, weekly & per-model weekly windows (`api.anthropic.com/api/oauth/usage`) |
 | `grok` | X Premium (xAI) | Live chat catalog from `api.x.ai/v1/models` + Grok CLI reasoning efforts & context tiers; browser OAuth | Shared weekly pool & tier (`cli-chat-proxy.grok.com/v1/billing`) |
 | `copilot` | GitHub Copilot | Live catalog from `api.githubcopilot.com/models` (`/chat/completions` & `/responses`); GitHub OAuth device flow | Not exposed by Copilot |
-| `google-ai-ultra` | Google AI Ultra | Fixed Gemini catalog via the Interactions API and browser OAuth | No usage endpoint |
+| `google-ai-ultra` | Google AI Ultra | Fixed Gemini catalog via the Interactions API and browser OAuth | Shared monthly quota, reset time and per-model breakdown |
 | `kimi` | Kimi Code | OAuth device flow; live catalog with a built-in fallback | 5-hour, legacy weekly, shared monthly pool, and Extra Usage wallet |
 | `glm` | GLM Coding Plan | ZCode browser authorization; catalog follows the account's station | 5-hour, weekly, and monthly MCP quota; available reset cards |
 | `qwen` | Qwen 千问AI平台 | Platform API key; optional console login for the account catalog | Token Plan quota or pay-as-you-go balance after console login |

@@ -171,6 +171,7 @@ import {
   refreshCopilot,
 } from './providers/copilot.js'
 import { GoogleAiUltraAdapter } from './providers/google-ai-ultra.js'
+import { fetchGoogleAiUltraUsage } from './providers/google-ai-ultra-usage.js'
 import { GOOGLE_AI_ULTRA_MODELS } from './providers/google-ai-ultra-models.js'
 import { GoogleAllowanceCooldowns } from './providers/google-ai-ultra-errors.js'
 import {
@@ -1542,6 +1543,8 @@ export function apply(ctx: Context, config: Config): void {
           ...(config.googleAiUltra?.baseURL === undefined ? {} : { baseURL: config.googleAiUltra.baseURL }),
           defaultEffortOf: model => defaultEffortOf(provider, model),
         })
+        usageFetchers[provider] = (account, signal) =>
+          fetchGoogleAiUltraUsage(force => tokens.session(account, force), signal)
         adapters.set(provider, adapter)
         handles.set(provider, register(provider, adapter))
         break

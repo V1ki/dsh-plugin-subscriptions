@@ -78,7 +78,10 @@ const rpc = { call: async (_channel: string, method: string, payload: any) => {
   }
   if (endpoint === 'usage') {
     state.usageCalls += 1
-    if (payload.provider === 'google-ai-ultra') state.googleUsageCalls = (state.googleUsageCalls ?? 0) + 1
+    if (payload.provider === 'google-ai-ultra') return { ok: true, value: {
+      supported: true, windows: [{ kind: 'monthly', usedPercent: 25 }],
+      googleModelUsages: [{ modelId: 'gemini-4-neon', shareOfUsed: 100, poolPercent: 25 }],
+    } }
     if (payload.provider === 'codex') {
       const now = Date.now()
       state.resetExpiry = now + 86_400_000

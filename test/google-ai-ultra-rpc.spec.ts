@@ -198,8 +198,13 @@ test('the mounted Google AI Ultra route supports write-only settings, login, loc
       assert.equal(String(init?.body), 'token=refresh-fixture')
       return new Response(null, { status: revokeFails ? 503 : 200 })
     }
-    assert.equal(String(url), 'https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota')
     assert.equal(headers.get('authorization'), refreshed > 0 ? 'Bearer new-access' : 'Bearer old-access')
+    if (String(url) === 'https://generativelanguage.googleapis.com/v1alpha:getUsagePerUserQuota') {
+      assert.equal(init?.method, 'GET')
+      assert.equal(init?.redirect, 'error')
+      return Response.json({ remainingPercentage: 72.5, resetTime: '2030-01-01T00:00:00Z' })
+    }
+    assert.equal(String(url), 'https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota')
     assert.equal(headers.has('dpop'), false)
     return new Response('data: {"event_type":"interaction.completed","interaction":{"status":"completed"}}\n\n')
   }
@@ -250,12 +255,13 @@ test('the mounted Google AI Ultra route supports write-only settings, login, loc
   activeClientSecret = clientSecret
   await signIn()
   assert.equal((await stat(authFilePath())).mode & 0o777, 0o600)
-  assert.deepEqual(await value('usage', { provider, account: key }), { supported: false })
   assert.deepEqual((await llm.listModels(provider)).map(model => model.id), ['gemini-4-carbon'])
   const session = (await loadStore(authFilePath()))[provider]?.accounts[key]
   assert.ok(session)
   const legacy = { ...session, refreshTokenExpiresAt: 1 }
   await saveAccountSession(provider, key, { ...legacy, expiresAt: Date.now() + 3_600_000 })
+  const usage = await value('usage', { provider, account: key })
+  assert.deepEqual(usage.windows, [{ kind: 'monthly', usedPercent: 27.5, resetsAt: Date.UTC(2030, 0, 1) }])
   for await (const chunk of llm.stream({ provider, model: 'gemini-4-carbon', messages: [] })) {
     if (chunk.type === 'finish') assert.equal(chunk.reason.kind, 'stop')
   }
