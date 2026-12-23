@@ -242,6 +242,8 @@ DSH profile 中的核心插件配置示例：
 
 插件仍保留可选的独立代理覆盖（**设置 → 订阅 → 代理 → 配置…**），适用于仅订阅相关请求走代理的场景（覆盖 token 交换、模型流式调用、用量查询、目录发现，以及 `web_search` / `x_search` / `image_generate` / `video_generate` 工具）。填写 HTTP(S) 代理地址（如 `http://127.0.0.1:7890`）、可选用户名/密码（密码保存在 `~/.dsh/plugins/subscriptions/proxy.json`，权限 `0600`，永不回传浏览器）和可选逗号分隔绕过列表后，可点**测试**验证。保存后立即生效无需重启；关闭或绕过时回退到 DSH 全局 fetch 路由（需要直连时请配置宿主 `NO_PROXY`）。浏览器 OAuth 页面走浏览器/系统代理，不支持 SOCKS 代理。
 
+**跟随系统代理**省去重填系统已知的地址：在同一对话框中启用后，插件约每分钟重读操作系统自身的设置（macOS 的 `scutil --proxy`、Windows 的 WinINET `Internet Settings` 注册表项，Linux 上则是 `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` 变量）并据此路由，同时把系统绕过列表与 OAuth 回调必需的环回主机合并。启用它的典型场景是 VPN 客户端（Clash、Surge、Veee 等）只配置了系统代理：此时 token 交换无需重启即可恢复；只提供 SOCKS 的系统代理会被报告为“未找到”而非错误配置，手动地址与凭据在该模式下不再生效。
+
 ## 文档
 
 - [文档索引](docs/README.zh.md) —— 全部技术与使用文档导览
