@@ -1544,7 +1544,7 @@ export function apply(ctx: Context, config: Config): void {
           defaultEffortOf: model => defaultEffortOf(provider, model),
         })
         usageFetchers[provider] = (account, signal) =>
-          fetchGoogleAiUltraUsage(force => tokens.session(account, force), signal)
+          fetchGoogleAiUltraUsage(force => tokens.session(account, force), signal, undefined, config.googleAiUltra?.baseURL)
         adapters.set(provider, adapter)
         handles.set(provider, register(provider, adapter))
         break

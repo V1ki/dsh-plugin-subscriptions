@@ -22,7 +22,7 @@
  * remain available in the dialog in either mode.
  */
 import { creditBalanceText, GoogleModelUsage, quotaIsStale, quotaPercent, quotaText, quotaUnavailableText, UsageFreshness, useQuotaClock } from './quota-display.js'
-import { readUsageCache, subscribeUsage, failUsage } from './usage-cache.js'
+import { failUsage, markUsageRefreshFailed, readUsageCache, subscribeUsage } from './usage-cache.js'
 import { usageWindowLabel } from './usage-format.js'
 import { matchesWindow, WINDOW_LENGTH_MS } from '../usage/window-length.js'
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -566,14 +566,14 @@ export function SubscriptionUsageBadge({
     if (outcome.kind === 'status-error') {
       for (const [key, previous] of lastKnownRef.current) {
         failUsage(rpc, key)
-        lastKnownRef.current.set(key, { ...previous, stale: true, refreshFailed: true })
+        lastKnownRef.current.set(key, markUsageRefreshFailed(previous))
       }
       errorStateRef.current = recordStatusRefreshError(outcome.error)
       setRefreshFailure(resolveUsageRefreshFailure(errorStateRef.current))
       // A failed status read retains values but must not present them as fresh.
       setDisplays(previous => previous.map(display => ({ ...display,
         accounts: display.accounts.map(account => ({ ...account,
-          ...(account.usage ? { usage: { ...account.usage, stale: true, refreshFailed: true } } : {}),
+          ...(account.usage ? { usage: markUsageRefreshFailed(account.usage) } : {}),
         })),
       })))
       return
@@ -602,7 +602,7 @@ export function SubscriptionUsageBadge({
       } else {
         failedAccounts.add(key)
         const previous = lastKnown.get(key)
-        if (previous) lastKnown.set(key, { ...previous, stale: true, refreshFailed: true })
+        if (previous) lastKnown.set(key, markUsageRefreshFailed(previous))
       }
     }
 
@@ -875,7 +875,9 @@ export function SubscriptionUsageBadge({
                     translate={translate}
                     mode={quotaMode}
                   />}
-                  {d.provider === 'google-ai-ultra' && <GoogleModelUsage models={account.usage?.googleModelUsages} t={translate} />}
+                  {d.provider === 'google-ai-ultra' && account.usage && !account.loadFailed
+                    && !quotaIsStale(account.usage)
+                    && <GoogleModelUsage models={account.usage.googleModelUsages} t={translate} />}
                 </div>
               ))}
             </section>

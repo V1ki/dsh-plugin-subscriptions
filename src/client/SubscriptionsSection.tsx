@@ -11,7 +11,7 @@
  * 'settings.subscriptions' namespace. Buttons and inputs take the
  * native settings vocabulary with shared, scoped control states.
  */
-import { creditBalanceText, GoogleModelUsage, quotaPercent, quotaText, UsageFreshness, useQuotaClock } from './quota-display.js'
+import { creditBalanceText, GoogleModelUsage, quotaIsStale, quotaPercent, quotaText, UsageFreshness, useQuotaClock } from './quota-display.js'
 import { useQuotaDisplayMode } from './usage-badge-preferences.js'
 import { readUsageCache, subscribeUsage } from './usage-cache.js'
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
@@ -1313,7 +1313,8 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
                           </div>
                         )
                       })}
-                      {id === 'google-ai-ultra' && <GoogleModelUsage models={usage?.googleModelUsages} t={t} />}
+                      {id === 'google-ai-ultra' && usage && usageError === undefined && !quotaIsStale(usage)
+                        && <GoogleModelUsage models={usage.googleModelUsages} t={t} />}
                       {(balance !== undefined || usage?.resetCredits !== undefined || (resetAccount === account.key && !!resetMessage)) && (
                         <div className="subscriptions-credit-summary" style={styles.statusLine}>
                           {sortedCredits.length > 0 ? (
