@@ -170,10 +170,22 @@ let route: ResolvedRoute = { bypass: [] }
 let routeAt = 0
 /** Single-flight re-detection of an `auto` route. */
 let routeRefresh: Promise<void> | undefined
+/**
+ * Monotonic epoch bumped whenever the user/disk config changes. In-flight
+ * `auto` refreshes capture the epoch before they probe and discard their
+ * result when it no longer matches, so a save to `off`/`manual` cannot be
+ * overwritten by a stale OS probe.
+ */
+let configGeneration = 0
 /** Last load/apply failure, surfaced by the config view. */
 let configError: string | undefined
 /** One lazy load of the on-disk config (module-import cheap; file read once). */
 let ready: Promise<ProxyConfig> | undefined
+/**
+ * System-proxy probe used by `auto` mode. Tests replace this to inject a
+ * delayed or fixed answer without spawning platform tools.
+ */
+let systemProxyDetect: () => Promise<SystemProxyInfo> = detectSystemProxy
 
 /** Absolute path of the proxy config file. */
 export function proxyFilePath(): string {
@@ -318,6 +330,51 @@ function buildAgent(route: ResolvedRoute): ProxyAgent | undefined {
 }
 
 /**
+ * Map a manual proxy config's `username`/`password` onto the `auth` field
+ * {@link buildAgent} reads. Draft "Test connection" probes must go through
+ * this same path; passing a {@link ProxyConfig} straight to {@link buildAgent}
+ * silently drops credentials.
+ */
+function manualResolvedRoute(cfg: Pick<ProxyConfig, 'url' | 'username' | 'password' | 'bypass'>): ResolvedRoute {
+  const auth = cfg.username === undefined && cfg.password === undefined
+    ? undefined
+    : { username: cfg.username ?? '', password: cfg.password ?? '' }
+  return auth === undefined
+    ? { url: cfg.url, bypass: cfg.bypass }
+    : { url: cfg.url, auth, bypass: cfg.bypass }
+}
+
+/** Normalize an unsaved manual draft into a {@link ProxyConfig}. */
+function draftManualConfig(draft: ProxyDraft): ProxyConfig {
+  return normalizeConfig({
+    mode: 'manual',
+    enabled: true,
+    url: draft.url,
+    ...draft.username === undefined || draft.username === '' ? {} : { username: draft.username },
+    ...draft.password === undefined || draft.password === '' ? {} : { password: draft.password },
+    bypass: [],
+  })
+}
+
+/**
+ * Resolve a draft manual proxy the same way {@link proxyTestConnection} does
+ * before building its probe agent.
+ * @internal Exported for tests only; not part of the plugin's public surface.
+ */
+export function resolveManualProxyDraft(draft: ProxyDraft): {
+  url: string
+  auth: SystemProxyAuth | undefined
+  bypass: string[]
+} {
+  const route = manualResolvedRoute(draftManualConfig(draft))
+  return {
+    url: route.url ?? '',
+    auth: route.auth,
+    bypass: route.bypass,
+  }
+}
+
+/**
  * Resolve what a config routes to right now. `manual` answers from the config;
  * `auto` asks the operating system (and falls back to host routing when the
  * system has no usable HTTP proxy).
@@ -326,15 +383,10 @@ async function resolveRoute(cfg: ProxyConfig): Promise<ResolvedRoute> {
   if (cfg.mode === 'manual') {
     // Manual credentials belong to the manual proxy only; an `auto` route
     // carries whatever the OS reports instead.
-    const auth = cfg.username === undefined && cfg.password === undefined
-      ? undefined
-      : { username: cfg.username ?? '', password: cfg.password ?? '' }
-    return auth === undefined
-      ? { url: cfg.url, bypass: cfg.bypass }
-      : { url: cfg.url, auth, bypass: cfg.bypass }
+    return manualResolvedRoute(cfg)
   }
   if (cfg.mode === 'auto') {
-    const system = await detectSystemProxy()
+    const system = await systemProxyDetect()
     if (!system.found || system.url === undefined) {
       return { bypass: mergeBypass(cfg.bypass, system.bypass), system }
     }
@@ -348,18 +400,24 @@ async function resolveRoute(cfg: ProxyConfig): Promise<ResolvedRoute> {
 
 /** Swap in a config and its agent; a failed agent falls back to host routing. */
 async function applyConfig(cfg: ProxyConfig | undefined): Promise<void> {
+  const generation = configGeneration
   let next: ProxyAgent | undefined
   let nextRoute: ResolvedRoute = { bypass: [] }
   if (cfg !== undefined) {
+    // Publish the desired config before any await so a concurrent auto refresh
+    // observes the new mode instead of probing against a stale `current`.
+    current = cfg
     configError = undefined
     try {
       nextRoute = await resolveRoute(cfg)
     } catch (error) {
       // A probe that fails must never fail the caller's request: degrade to
       // host routing and keep the reason on the config view.
+      if (generation !== configGeneration) return
       withError(error)
       nextRoute = { bypass: cfg.bypass }
     }
+    if (generation !== configGeneration) return
     try {
       next = buildAgent(nextRoute)
     } catch (error) {
@@ -368,7 +426,10 @@ async function applyConfig(cfg: ProxyConfig | undefined): Promise<void> {
       nextRoute = { ...nextRoute, url: undefined }
     }
     if (next === undefined && nextRoute.url !== undefined) nextRoute = { ...nextRoute, url: undefined }
-    current = cfg
+  }
+  if (generation !== configGeneration) {
+    if (next !== undefined) void next.close().catch(() => undefined)
+    return
   }
   const previous = agent
   agent = next
@@ -453,20 +514,69 @@ export async function resetProxyForTests(): Promise<void> {
   route = { bypass: [] }
   routeAt = 0
   routeRefresh = undefined
+  configGeneration += 1
   ready = undefined
   configError = undefined
   if (previous !== undefined) await previous.close().catch(() => undefined)
 }
 
 /**
+ * Replace the OS proxy probe used by `auto` mode.
+ * @internal Exported for tests only; not part of the plugin's public surface.
+ */
+export function setSystemProxyDetectForTests(detect: (() => Promise<SystemProxyInfo>) | undefined): void {
+  systemProxyDetect = detect ?? detectSystemProxy
+}
+
+/**
+ * Force the next `auto` caller to re-probe instead of using the cached route.
+ * @internal Exported for tests only; not part of the plugin's public surface.
+ */
+export function expireAutoRouteCacheForTests(): void {
+  routeAt = 0
+}
+
+/**
  * Re-resolve an `auto` route when its answer has aged out, so starting or
  * stopping the system proxy takes effect without a host restart. Concurrent
- * callers share one probe.
+ * callers share one probe. A save that bumps {@link configGeneration} (or
+ * leaves `auto`) while the probe is in flight discards the stale result.
  */
 async function refreshAutoRoute(): Promise<void> {
   if (current.mode !== 'auto') return
   if (Date.now() - routeAt < AUTO_DETECT_TTL_MS) return
-  routeRefresh ??= applyConfig(current).finally(() => { routeRefresh = undefined })
+  const generation = configGeneration
+  const cfg = current
+  routeRefresh ??= (async () => {
+    if (generation !== configGeneration || current.mode !== 'auto') return
+    let nextRoute: ResolvedRoute
+    try {
+      nextRoute = await resolveRoute(cfg)
+    } catch (error) {
+      if (generation !== configGeneration || current.mode !== 'auto') return
+      withError(error)
+      nextRoute = { bypass: cfg.bypass }
+    }
+    if (generation !== configGeneration || current.mode !== 'auto') return
+    let next: ProxyAgent | undefined
+    try {
+      next = buildAgent(nextRoute)
+    } catch (error) {
+      withError(error)
+      next = undefined
+      nextRoute = { ...nextRoute, url: undefined }
+    }
+    if (generation !== configGeneration || current.mode !== 'auto') {
+      if (next !== undefined) void next.close().catch(() => undefined)
+      return
+    }
+    if (next === undefined && nextRoute.url !== undefined) nextRoute = { ...nextRoute, url: undefined }
+    const previous = agent
+    agent = next
+    route = nextRoute
+    routeAt = Date.now()
+    if (previous !== undefined) void previous.close().catch(() => undefined)
+  })().finally(() => { routeRefresh = undefined })
   await routeRefresh
 }
 
@@ -521,6 +631,8 @@ export async function proxySetConfig(input: ProxyInput): Promise<ProxyConfigView
     ...password === undefined ? {} : { password },
     bypass: input.bypass ?? current.bypass,
   })
+  // Invalidate in-flight auto refreshes before the new config is applied.
+  configGeneration += 1
   await persistConfig(next, proxyFilePath())
   await applyConfig(next)
   return proxyGetConfig()
@@ -581,14 +693,10 @@ export async function proxyTestConnection(target = DEFAULT_PROXY_TEST_URL, draft
   let closeProbe = false
   if (draft !== undefined) {
     // Test the typed values: a throw here is a config problem, not a route one.
+    // Credentials must land on `route.auth` — {@link buildAgent} does not read
+    // `username`/`password` off a raw {@link ProxyConfig}.
     try {
-      probeAgent = buildAgent(normalizeConfig({
-        enabled: true,
-        url: draft.url,
-        ...draft.username === undefined || draft.username === '' ? {} : { username: draft.username },
-        ...draft.password === undefined || draft.password === '' ? {} : { password: draft.password },
-        bypass: [],
-      }))
+      probeAgent = buildAgent(manualResolvedRoute(draftManualConfig(draft)))
       viaProxy = probeAgent !== undefined
       closeProbe = true
     } catch (error) {

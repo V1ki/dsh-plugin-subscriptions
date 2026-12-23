@@ -9,8 +9,17 @@ import {
   parseEnvProxy,
   parseScutilProxy,
   parseWindowsProxyOutput,
+  type SystemProxyInfo,
 } from '../src/system-proxy.js'
-import { proxyFilePath, proxyGetConfig, proxySetConfig, resetProxyForTests } from '../src/http.js'
+import {
+  expireAutoRouteCacheForTests,
+  proxyFilePath,
+  proxyGetConfig,
+  proxySetConfig,
+  resetProxyForTests,
+  resolveManualProxyDraft,
+  setSystemProxyDetectForTests,
+} from '../src/http.js'
 
 /** `scutil --proxy` output with HTTP+HTTPS+SOCKS enabled (the Veee/Clash shape). */
 const SCUTIL_ENABLED = `<dictionary> {
@@ -221,6 +230,109 @@ test('off and manual modes keep their own routing', async () => {
     assert.equal(legacy.mode, 'manual')
     assert.equal(legacy.url, 'http://127.0.0.1:7891')
   } finally {
+    await resetProxyForTests()
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('draft manual proxy tests keep username and password on route.auth', () => {
+  const withBoth = resolveManualProxyDraft({
+    url: 'http://127.0.0.1:7890',
+    username: 'alice',
+    password: 's3cret',
+  })
+  assert.equal(withBoth.url, 'http://127.0.0.1:7890')
+  assert.deepEqual(withBoth.auth, { username: 'alice', password: 's3cret' })
+
+  const userOnly = resolveManualProxyDraft({ url: 'http://proxy.lan:8080', username: 'bob' })
+  assert.deepEqual(userOnly.auth, { username: 'bob', password: '' })
+
+  const passOnly = resolveManualProxyDraft({ url: 'http://proxy.lan:8080', password: 'only-pass' })
+  assert.deepEqual(passOnly.auth, { username: '', password: 'only-pass' })
+
+  const none = resolveManualProxyDraft({ url: 'http://proxy.lan:8080' })
+  assert.equal(none.auth, undefined)
+})
+
+test('a stale auto refresh does not overwrite a save to off or manual', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'subscriptions-system-proxy-'))
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = dir
+  await resetProxyForTests()
+
+  const detected: SystemProxyInfo = {
+    found: true,
+    url: 'http://127.0.0.1:1111',
+    bypass: [],
+    source: 'env',
+  }
+  const staleAnswer: SystemProxyInfo = {
+    found: true,
+    url: 'http://127.0.0.1:9999',
+    bypass: [],
+    source: 'env',
+  }
+  let holdProbes = false
+  let releaseProbe: ((info: SystemProxyInfo) => void) | undefined
+  setSystemProxyDetectForTests(() => {
+    if (!holdProbes) return Promise.resolve(detected)
+    return new Promise<SystemProxyInfo>(resolve => {
+      releaseProbe = resolve
+    })
+  })
+
+  try {
+    const auto = await proxySetConfig({ mode: 'auto', url: '', bypass: [] })
+    assert.equal(auto.mode, 'auto')
+    assert.equal(auto.effectiveUrl, detected.url)
+
+    holdProbes = true
+    releaseProbe = undefined
+    expireAutoRouteCacheForTests()
+    const staleRefresh = proxyGetConfig()
+    // Wait until the refresh has entered the deferred OS probe.
+    for (let i = 0; i < 50 && releaseProbe === undefined; i += 1) {
+      await new Promise<void>(resolve => setImmediate(resolve))
+    }
+    assert.equal(typeof releaseProbe, 'function', 'refresh should be waiting on the delayed probe')
+
+    const off = await proxySetConfig({ mode: 'off', url: '', bypass: [] })
+    assert.equal(off.mode, 'off')
+    assert.equal(off.effectiveUrl, undefined)
+
+    releaseProbe!(staleAnswer)
+    await staleRefresh
+
+    const settled = await proxyGetConfig()
+    assert.equal(settled.mode, 'off')
+    assert.equal(settled.effectiveUrl, undefined, 'stale auto probe must not reinstate a proxy route')
+
+    // Same race against a switch to manual.
+    holdProbes = false
+    await proxySetConfig({ mode: 'auto', url: '', bypass: [] })
+    holdProbes = true
+    releaseProbe = undefined
+    expireAutoRouteCacheForTests()
+    const staleRefreshManual = proxyGetConfig()
+    for (let i = 0; i < 50 && releaseProbe === undefined; i += 1) {
+      await new Promise<void>(resolve => setImmediate(resolve))
+    }
+    assert.equal(typeof releaseProbe, 'function')
+
+    const manual = await proxySetConfig({ mode: 'manual', url: 'http://127.0.0.1:7890', bypass: [] })
+    assert.equal(manual.mode, 'manual')
+    assert.equal(manual.effectiveUrl, 'http://127.0.0.1:7890')
+
+    releaseProbe!(staleAnswer)
+    await staleRefreshManual
+
+    const afterManual = await proxyGetConfig()
+    assert.equal(afterManual.mode, 'manual')
+    assert.equal(afterManual.effectiveUrl, 'http://127.0.0.1:7890')
+  } finally {
+    setSystemProxyDetectForTests(undefined)
     await resetProxyForTests()
     if (previousHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousHome
