@@ -99,7 +99,7 @@ import type {
   QwenSession,
   StoredSession,
 } from './auth/store.js'
-import { DISCOVERY_TIMEOUT_MS, validateModels, withTimeout } from './providers/common.js'
+import { DISCOVERY_TIMEOUT_MS, isMissingOrInvalidCredential, validateModels, withTimeout } from './providers/common.js'
 import { startCatalogRefresh } from './providers/catalog-refresh.js'
 import type { ModelEntry, ProviderUsage } from './providers/common.js'
 import { AccountTokenManager } from './providers/accounts.js'
@@ -1249,6 +1249,7 @@ export function apply(ctx: Context, config: Config): void {
     poolAdapter?.invalidate()
     for (const [route, handle] of handles) handle.replace([route])
   }
+  const quotaSnapshots = new QuotaSnapshotTracker()
   const authChanged = (provider: ProviderId, account?: string): void => {
     if (provider === 'codex' || provider === 'grok') imagePool.clear(provider, account)
     // Login, logout, and credential death all pass through here; a copilot
@@ -1258,6 +1259,12 @@ export function apply(ctx: Context, config: Config): void {
     adapters.get(provider)?.clearAccountCatalog(account)
     poolHealth?.clear(provider, account)
     poolUsage?.invalidate(provider, account)
+    // A removed account leaves the read-only quota view at once. A usage
+    // fetch that started before this call settles with the old generation
+    // and is ignored, so it cannot revive the deleted account. `account`
+    // is always supplied by the auth paths; `undefined` would name every
+    // account of the provider, so nothing is removed to avoid collateral loss.
+    if (account !== undefined) quotaSnapshots.remove(provider, account)
     poolAdapter?.invalidate()
     // Pool membership follows the accounts: re-announce every route so the
     // picker re-queries (the changed provider's own catalog may shift too).
@@ -1734,7 +1741,6 @@ export function apply(ctx: Context, config: Config): void {
     }
   }
 
-  const quotaSnapshots = new QuotaSnapshotTracker()
   try {
     if (typeof ctx.provide === 'function') {
       ctx.provide(QUOTA_SNAPSHOT_SERVICE, Object.freeze({
@@ -1751,14 +1757,22 @@ export function apply(ctx: Context, config: Config): void {
     try { usageStore.observe(provider, account, snapshot, at) }
     catch { onWarn(`Could not track the ${provider} quota window`) }
   }
-  observeUsageFetchers(usageFetchers, (provider, account, snapshot, at) => {
+  observeUsageFetchers(usageFetchers, (provider, account, snapshot, at, generation) => {
     trackUsage(provider, account, snapshot, at)
-    try { quotaSnapshots.observe(provider, account, snapshot, at) }
+    try { quotaSnapshots.observe(provider, account, snapshot, at, generation) }
     catch { onWarn(`Could not track the ${provider} quota snapshot`) }
-  }, onWarn, Date.now, (provider, account, _error, at) => {
-    try { quotaSnapshots.recordFailure(provider, account, at) }
+  }, onWarn, Date.now, (provider, account, error, at, generation) => {
+    try {
+      if (isMissingOrInvalidCredential(error)) {
+        if (generation === undefined || quotaSnapshots.generationOf(provider, account) === generation) {
+          quotaSnapshots.remove(provider, account)
+        }
+      } else {
+        quotaSnapshots.recordFailure(provider, account, at, undefined, generation)
+      }
+    }
     catch { onWarn(`Could not track the ${provider} quota snapshot failure`) }
-  })
+  }, (provider, account) => quotaSnapshots.generationOf(provider, account))
 
   // Every usage poll gets a hard timeout: a cold usage cache AWAITS the first
   // fetch during member selection, and a hanging usage endpoint must degrade
@@ -1975,7 +1989,7 @@ export function apply(ctx: Context, config: Config): void {
       if (!codexTokens) throw new BadRequest('Codex unavailable')
       return consumeCodexResetCredit(await codexTokens.session(account), creditId, requestId, proxiedFetch, signal)
     },
-    account => poolUsage?.invalidate('codex', account),
+    account => { poolUsage?.invalidate('codex', account); quotaSnapshots.remove('codex', account) },
     (account, at, kinds) => { usageStore.redeem('codex', account, at, kinds) },
   )
   registerAuthRpc(ctx, new SubscriptionsAuthController(

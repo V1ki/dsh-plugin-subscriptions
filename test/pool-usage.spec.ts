@@ -517,3 +517,41 @@ test('snapshotFor: a missing login does not consume the next forced badge refres
   await badge()
   assert.equal(calls, 3)
 })
+
+
+test('invalidate detaches in-flight fetches so relogin starts fresh and late settlement never corrupts cache', async () => {
+  const pending: Array<{ resolve: (value: ProviderUsage) => void; reject: (error: unknown) => void }> = []
+  let calls = 0
+  const tracker = new PoolUsageTracker(() => () => {
+    calls += 1
+    return new Promise<ProviderUsage>((resolve, reject) => { pending.push({ resolve, reject }) })
+  })
+  const first = tracker.snapshotFor('codex', 'acct-1')
+  assert.equal(calls, 1)
+  tracker.invalidate('codex', 'acct-1')
+  const second = tracker.snapshotFor('codex', 'acct-1')
+  assert.equal(calls, 2, 'relogin query must not join the invalidated in-flight fetch')
+
+  pending[1]!.resolve({ supported: true, windows: [{ kind: 'session', usedPercent: 10 }] })
+  const fresh = await second
+  assert.equal(fresh.windows?.[0]?.usedPercent, 10)
+
+  // Late old success must not overwrite the new cache entry or clear a newer inflight slot
+  pending[0]!.resolve({ supported: true, windows: [{ kind: 'session', usedPercent: 95 }] })
+  await first
+  const cached = await tracker.snapshotFor('codex', 'acct-1')
+  assert.equal(cached.windows?.[0]?.usedPercent, 10)
+
+  // Provider-wide invalidate also detaches in-flight fetches
+  const third = tracker.snapshotFor('codex', 'acct-1', true)
+  assert.equal(calls, 3)
+  tracker.invalidate('codex')
+  const fourth = tracker.snapshotFor('codex', 'acct-1')
+  assert.equal(calls, 4)
+  pending[3]!.resolve({ supported: true, windows: [{ kind: 'session', usedPercent: 5 }] })
+  await fourth
+  pending[2]!.reject(new Error('stale upstream 500'))
+  await assert.rejects(() => third, /stale upstream 500/)
+  const stillFresh = await tracker.snapshotFor('codex', 'acct-1')
+  assert.equal(stillFresh.windows?.[0]?.usedPercent, 5)
+})

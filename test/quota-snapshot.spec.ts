@@ -220,3 +220,126 @@ test('observing and reading use no extra upstream fetch, and fetch failures are 
   assert.equal(claude?.fetchedAt, undefined)
   assert.equal(claude?.status, 'unknown')
 })
+
+test('remove forgets only the named account and ignores settlements captured before it', () => {
+  const tracker = new QuotaSnapshotTracker()
+  tracker.observe(PROVIDER, 'removed', usage(), NOW)
+  tracker.observe(PROVIDER, 'kept', usage(), NOW)
+  tracker.observe('claude', 'removed', usage(), NOW)
+  const generation = tracker.generationOf(PROVIDER, 'removed')
+  tracker.remove(PROVIDER, 'removed')
+  const remaining = tracker.getSnapshot({ now: NOW }).entries
+    .map(entry => `${entry.provider}:${entry.accountKey}`)
+  assert.deepEqual(remaining.sort(), [
+    `${PROVIDER}:${quotaAccountKey(PROVIDER, 'kept')}`,
+    `claude:${quotaAccountKey('claude', 'removed')}`,
+  ].sort())
+  assert.equal(tracker.getProviderSnapshot(PROVIDER, { now: NOW }).entries.length, 1)
+  // Late success and late failure from the fetch that started before remove.
+  tracker.observe(PROVIDER, 'removed', usage(), NOW + 1, generation)
+  tracker.recordFailure(PROVIDER, 'removed', NOW + 2, NOW + 3, generation)
+  assert.equal(tracker.getProviderSnapshot(PROVIDER, { now: NOW + 4 }).entries.length, 1)
+  assert.equal(
+    tracker.getProviderSnapshot(PROVIDER, { now: NOW + 4 }).entries[0]?.accountKey,
+    quotaAccountKey(PROVIDER, 'kept'),
+  )
+  // A fresh fetch after remove/late re-login captures the new generation and records.
+  const fresh = tracker.generationOf(PROVIDER, 'removed')
+  assert.notEqual(fresh, generation)
+  tracker.observe(PROVIDER, 'removed', usage(), NOW + 5, fresh)
+  const revived = tracker.getProviderSnapshot(PROVIDER, { now: NOW + 5 }).entries
+    .find(entry => entry.accountKey === quotaAccountKey(PROVIDER, 'removed'))
+  assert.equal(revived?.status, 'available')
+  assert.equal(revived?.exact, true)
+  assert.equal(revived?.stale, false)
+  assert.equal(tracker.getProviderSnapshot(PROVIDER, { now: NOW + 5 }).entries.length, 2)
+})
+
+test('a fetch that settles after remove cannot revive the account through the observing hook', async () => {
+  const tracker = new QuotaSnapshotTracker()
+  const pending: Array<{ resolve: (value: ProviderUsage) => void; reject: (error: unknown) => void }> = []
+  const fetchers: UsageFetchers = {
+    codex: () => new Promise<ProviderUsage>((resolve, reject) => { pending.push({ resolve, reject }) }),
+  }
+  observeUsageFetchers(
+    fetchers,
+    (provider, account, snapshot, at, generation) => tracker.observe(provider, account, snapshot, at, generation),
+    () => undefined,
+    () => NOW,
+    (provider, account, _error, at, generation) => tracker.recordFailure(provider, account, at, undefined, generation),
+    (provider, account) => tracker.generationOf(provider, account),
+  )
+  const first = fetchers.codex!('a', new AbortController().signal)
+  tracker.remove(PROVIDER, 'a')
+  pending[0]!.resolve(usage())
+  await first
+  assert.equal(tracker.getProviderSnapshot(PROVIDER, { now: NOW }).entries.length, 0)
+
+  const second = fetchers.codex!('a', new AbortController().signal)
+  tracker.remove(PROVIDER, 'a')
+  pending[1]!.reject(new Error('upstream failed after logout'))
+  await assert.rejects(() => second, /upstream failed after logout/)
+  assert.equal(tracker.getProviderSnapshot(PROVIDER, { now: NOW }).entries.length, 0)
+
+  const third = fetchers.codex!('a', new AbortController().signal)
+  pending[2]!.resolve(usage())
+  await third
+  const [entry] = tracker.getProviderSnapshot(PROVIDER, { now: NOW }).entries
+  assert.equal(entry?.accountKey, quotaAccountKey(PROVIDER, 'a'))
+  assert.equal(entry?.status, 'available')
+  assert.equal(entry?.exact, true)
+})
+
+
+test('new fetch succeeding first is not clobbered by late old fetch, and capture errors fail closed', async () => {
+  const tracker = new QuotaSnapshotTracker()
+  const pending: Array<{ resolve: (value: ProviderUsage) => void; reject: (error: unknown) => void }> = []
+  const fetchers: UsageFetchers = {
+    codex: () => new Promise<ProviderUsage>((resolve, reject) => { pending.push({ resolve, reject }) }),
+  }
+  observeUsageFetchers(
+    fetchers,
+    (provider, account, snapshot, at, generation) => tracker.observe(provider, account, snapshot, at, generation),
+    () => { throw new Error('broken warn sink') },
+    () => NOW,
+    (provider, account, _error, at, generation) => tracker.recordFailure(provider, account, at, undefined, generation),
+    (provider, account) => tracker.generationOf(provider, account),
+  )
+  const oldFetch = fetchers.codex!('a', new AbortController().signal)
+  tracker.remove(PROVIDER, 'a')
+  tracker.remove(PROVIDER, 'a') // consecutive remove keeps bumping generation
+  const freshFetch = fetchers.codex!('a', new AbortController().signal)
+  pending[1]!.resolve(usage({ windows: [{ kind: 'session', usedPercent: 12 }] }))
+  await freshFetch
+  pending[0]!.resolve(usage({ windows: [{ kind: 'session', usedPercent: 99 }] }))
+  await oldFetch
+  const [entry] = tracker.getProviderSnapshot(PROVIDER, { now: NOW }).entries
+  assert.equal(entry?.windows[0]?.usedPercent, 12)
+  assert.equal(entry?.exact, true)
+
+  // When captureGeneration throws, the hook skips guarded snapshot updates and contains throwing onWarn
+  const guarded: UsageFetchers = { codex: async () => usage({ windows: [{ kind: 'session', usedPercent: 55 }] }) }
+  let observed = 0
+  let failed = 0
+  observeUsageFetchers(
+    guarded,
+    () => { observed += 1 },
+    () => { throw new Error('warn sink exploded') },
+    () => NOW,
+    () => { failed += 1 },
+    () => { throw new Error('capture failed') },
+  )
+  const returned = await guarded.codex!('a', new AbortController().signal)
+  assert.equal(returned.supported, true)
+  assert.equal(observed, 0)
+  assert.equal(failed, 0)
+})
+
+test('legacy observe/recordFailure without generation remains compatible', () => {
+  const tracker = new QuotaSnapshotTracker()
+  tracker.observe(PROVIDER, 'legacy', usage({ windows: [{ kind: 'weekly', usedPercent: 40 }] }), NOW)
+  tracker.remove(PROVIDER, 'legacy')
+  tracker.observe(PROVIDER, 'legacy', usage({ windows: [{ kind: 'weekly', usedPercent: 25 }] }), NOW + 1)
+  const [entry] = tracker.getProviderSnapshot(PROVIDER, { now: NOW + 1 }).entries
+  assert.equal(entry?.windows[0]?.usedPercent, 25)
+})

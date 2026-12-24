@@ -281,13 +281,25 @@ export class PoolUsageTracker {
       const key = `${provider}/${account}`
       this.entries.delete(key)
       this.lastLimitedForceAt.delete(key)
+      const pending = this.inflight.get(key)
+      if (pending !== undefined) {
+        this.expiredFetches.delete(pending)
+        this.inflight.delete(key)
+      }
       return
     }
+    const prefix = `${provider}/`
     for (const key of [...this.entries.keys()]) {
-      if (key.startsWith(`${provider}/`)) this.entries.delete(key)
+      if (key.startsWith(prefix)) this.entries.delete(key)
     }
     for (const key of [...this.lastLimitedForceAt.keys()]) {
-      if (key.startsWith(`${provider}/`)) this.lastLimitedForceAt.delete(key)
+      if (key.startsWith(prefix)) this.lastLimitedForceAt.delete(key)
+    }
+    for (const [key, pending] of [...this.inflight.entries()]) {
+      if (key.startsWith(prefix)) {
+        this.expiredFetches.delete(pending)
+        this.inflight.delete(key)
+      }
     }
   }
 
@@ -312,29 +324,33 @@ export class PoolUsageTracker {
       const lastSnapshotAt = prior?.snapshot !== undefined ? (prior.fetchedAt ?? prior.at) : prior?.lastSnapshotAt
       pending = fetcher().then(
         (snapshot) => {
-          const fetchedAt = Date.now()
-          const at = pending && this.expiredFetches.has(pending) ? Number.NEGATIVE_INFINITY : fetchedAt
-          this.entries.set(key, { snapshot, at, fetchedAt })
+          if (this.inflight.get(key) === pending) {
+            const fetchedAt = Date.now()
+            const at = pending && this.expiredFetches.has(pending) ? Number.NEGATIVE_INFINITY : fetchedAt
+            this.entries.set(key, { snapshot, at, fetchedAt })
+          }
           return snapshot
         },
         (error: unknown) => {
-          if (isMissingOrInvalidCredential(error)) {
-            // A missing login never reaches the provider and must not consume
-            // the next badge refresh after the credentials become available.
-            this.lastLimitedForceAt.delete(key)
-          } else {
-            this.entries.set(key, {
-              error,
-              at: Date.now(),
-              cooldownMs: cooldownFor(error, this.ttlMs),
-              ...lastSnapshot === undefined ? {} : { lastSnapshot },
-              ...lastSnapshotAt === undefined ? {} : { lastSnapshotAt },
-            })
+          if (this.inflight.get(key) === pending) {
+            if (isMissingOrInvalidCredential(error)) {
+              // A missing login never reaches the provider and must not consume
+              // the next badge refresh after the credentials become available.
+              this.lastLimitedForceAt.delete(key)
+            } else {
+              this.entries.set(key, {
+                error,
+                at: Date.now(),
+                cooldownMs: cooldownFor(error, this.ttlMs),
+                ...lastSnapshot === undefined ? {} : { lastSnapshot },
+                ...lastSnapshotAt === undefined ? {} : { lastSnapshotAt },
+              })
+            }
           }
           throw error
         },
       ).finally(() => {
-        this.inflight.delete(key)
+        if (this.inflight.get(key) === pending) this.inflight.delete(key)
       })
       this.inflight.set(key, pending)
     }

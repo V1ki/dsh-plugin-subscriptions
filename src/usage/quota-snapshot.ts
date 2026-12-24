@@ -134,6 +134,12 @@ function statusOf(windows: QuotaSnapshotWindow[]): QuotaSnapshotStatus {
  */
 export class QuotaSnapshotTracker {
   private readonly entries = new Map<string, EntryRecord>()
+  /**
+   * Monotonic per-account generation, bumped whenever the account is removed.
+   * Kept after deletion so a settlement captured before the removal can never
+   * recreate the record; it only holds a number per account ever observed.
+   */
+  private readonly generations = new Map<string, number>()
   private readonly ttlMs: number
   private readonly defaultNow: () => number
 
@@ -143,10 +149,37 @@ export class QuotaSnapshotTracker {
     this.defaultNow = options.now ?? Date.now
   }
 
-  /** Record one successful usage fetch. `completedAt` is the observation time. */
-  observe(provider: ProviderId, account: string, snapshot: ProviderUsage, completedAt: number): void {
+  private keyPair(provider: ProviderId, account: string): { key: string; accountKey: string } {
     const accountKey = quotaAccountKey(provider, account)
-    const key = `${provider}\u0000${accountKey}`
+    return { key: `${provider}\u0000${accountKey}`, accountKey }
+  }
+
+  /**
+   * Current revocation generation of one account. Capture it before starting
+   * a usage fetch and pass it back to `observe` / `recordFailure` at
+   * settlement: a settlement from before a `remove` call is then ignored.
+   */
+  generationOf(provider: ProviderId, account: string): number {
+    return this.generations.get(this.keyPair(provider, account).key) ?? 0
+  }
+
+  /**
+   * Forget one account (logout, account removal). In-flight usage requests
+   * started before this call carry the old generation, so their late success
+   * or failure can no longer revive the record. The generation is bumped
+   * rather than blacklisting the account: a fetch started after this call
+   * captures the new generation and records normally after a fresh login.
+   */
+  remove(provider: ProviderId, account: string): void {
+    const { key } = this.keyPair(provider, account)
+    this.entries.delete(key)
+    this.generations.set(key, (this.generations.get(key) ?? 0) + 1)
+  }
+
+  /** Record one successful usage fetch. `completedAt` is the observation time. */
+  observe(provider: ProviderId, account: string, snapshot: ProviderUsage, completedAt: number, generation?: number): void {
+    const { key, accountKey } = this.keyPair(provider, account)
+    if (generation !== undefined && (this.generations.get(key) ?? 0) !== generation) return
     const raw = (typeof snapshot === 'object' && snapshot !== null ? snapshot : {}) as ProviderUsage & Record<string, unknown>
     const supplied = raw.fetchedAt !== undefined ? finiteNumber(raw.fetchedAt) : undefined
     const fetchedAt = raw.fetchedAt !== undefined ? supplied : finiteNumber(completedAt)
@@ -165,9 +198,9 @@ export class QuotaSnapshotTracker {
   }
 
   /** Record one failed refresh without disturbing the last successful snapshot. */
-  recordFailure(provider: ProviderId, account: string, failedAt: number, retryAt?: number): void {
-    const accountKey = quotaAccountKey(provider, account)
-    const key = `${provider}\u0000${accountKey}`
+  recordFailure(provider: ProviderId, account: string, failedAt: number, retryAt?: number, generation?: number): void {
+    const { key, accountKey } = this.keyPair(provider, account)
+    if (generation !== undefined && (this.generations.get(key) ?? 0) !== generation) return
     let record = this.entries.get(key)
     if (record === undefined) {
       record = { provider, accountKey, windows: [], refreshFailed: false }
