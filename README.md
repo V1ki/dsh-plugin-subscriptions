@@ -263,7 +263,7 @@ pnpm build     # tsc (lib/) + tsdown (lib/client.js browser bundle)
 pnpm test      # node --test over compiled unit specs
 ```
 
-Restart `dsh web` after building to load changes. See [Development Guide](docs/development.md) for DSH compatibility policy, offline Playwright UI checks, repository layout, and the GitHub Actions release workflow.
+Restart `dsh web` after building to load changes (or configure `dsh-hmr` for hot reload — see [Development Guide — Hot reload](docs/development.md#hot-reload-dsh-hmr)). See [Development Guide](docs/development.md) for DSH compatibility policy, offline Playwright UI checks, repository layout, and the GitHub Actions release workflow.
 
 ## Related Plugins
 

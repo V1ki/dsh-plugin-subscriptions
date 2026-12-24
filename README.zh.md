@@ -263,7 +263,7 @@ pnpm build     # tsc (lib/) + tsdown (lib/client.js 浏览器 bundle)
 pnpm test      # 编译后运行 node --test 单元测试
 ```
 
-修改后执行 `pnpm build` 并重启 `dsh web` 生效。DSH 兼容性策略、离线 Playwright UI 回归测试、代码目录结构与 GitHub Actions 发布流程详见 [开发指南](docs/development.zh.md)。
+修改后执行 `pnpm build` 并重启 `dsh web` 生效（也可按 [开发指南 — 热加载](docs/development.zh.md#热加载dsh-hmr) 配置 `dsh-hmr` 免重启热加载）。DSH 兼容性策略、离线 Playwright UI 回归测试、代码目录结构与 GitHub Actions 发布流程详见 [开发指南](docs/development.zh.md)。
 
 ## 相关插件
 

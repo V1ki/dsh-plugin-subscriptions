@@ -18,16 +18,41 @@
 
 ```sh
 pnpm install        # 安装依赖（CI 中使用：pnpm install --frozen-lockfile）
-pnpm build          # 从源码重新生成 lib/
+pnpm build          # 原地执行 tsc && tsdown 更新 lib/（保留 dsh-hmr 文件监听）
+pnpm build:clean    # 清空 lib/ 后全量重建（删除或重命名源码文件后使用）
 pnpm test           # 重新生成 lib-test/ 并运行测试
 ```
 
 `package.json` 中的其他生命周期脚本：
 
+- `pnpm clean`：清空 `lib/` 目录
 - `pnpm prepare`：运行 `tsdown -c tsdown.prepare.config.ts`
-- `pnpm prepublishOnly`：运行 `pnpm build && pnpm test`
+- `pnpm prepublishOnly`：运行 `pnpm build:clean && pnpm test`
 
 类型检查已包含在 `pnpm build`（`tsc`）和 `pnpm test`（`tsc -p tsconfig.test.json`）中，无需单独执行 `typecheck` 脚本。
+
+## 热加载（`dsh-hmr`）
+
+在 `dsh web` 中以本地 `link:` 方式开发时，前端与后端改动均可免重启热加载：
+
+- **前端 UI（`lib/client.js`）**：`dsh web` 默认已启用 `@deepseek-ai/dsh-client-hmr`，无需额外配置。宿主会每 500 ms 轮询 `lib/client.js` 元数据，重新构建后自动替换已打开标签页中的浏览器 bundle，无需刷新页面。
+- **后端插件（`lib/`）**：`dsh-base` 默认以 `root: []` 挂载 `@deepseek-ai/dsh-hmr`（仅监听 profile 配置变更）。如需启用后端插件热加载，请在 `~/.dsh/profiles/web/cordis.patch.yml` 中添加 `hmr` 配置：
+
+  ```yaml
+  - id: hmr
+    disabled: false
+    config:
+      base: /absolute/path/to/dsh-plugin-subscriptions
+      root:
+        - lib
+  ```
+
+  注意：`cordis.patch.yml` 会整块替换 `hmr` 行的 `config` 对象。如果你已经配置了 `hmr` 监听其他本地插件（例如共用一个 `base` 目录），请将本插件的 `lib` 路径追加到现有的 `config.root` 列表中，不要重复添加 `- id: hmr`。
+
+- **使用与生命周期说明**：
+  1. 首次添加或修改 `hmr` patch 后，需重启一次 `dsh web` 使 Chokidar 挂上目录监听。
+  2. 此后直接运行 `pnpm build`（原地执行 `tsc && tsdown`）覆盖 `lib/` 中的文件即可自动触发热加载。
+  3. 由于 `dsh-hmr` 仅监听已有文件的 Chokidar `'change'` 事件，删除 `lib/` 目录会导致监听句柄失效。若删除或重命名源码文件后执行了 `pnpm build:clean`（或 `pnpm clean`），之后需重启一次 `dsh web` 让 Chokidar 重新挂上 `lib/` 监听。
 
 ## 离线 Playwright UI 回归脚本
 

@@ -56,10 +56,12 @@
     }
   },
   "scripts": {
-    "build": "node -e \"require('node:fs').rmSync('lib', { recursive: true, force: true })\" && tsc && tsdown",
+    "clean": "node -e \"require('node:fs').rmSync('lib', { recursive: true, force: true })\"",
+    "build": "tsc && tsdown",
+    "build:clean": "pnpm clean && pnpm build",
     "test": "node -e \"require('node:fs').rmSync('lib-test', { recursive: true, force: true })\" && tsc -p tsconfig.test.json && node --test \"lib-test/test/**/*.spec.js\"",
     "prepare": "tsdown -c tsdown.prepare.config.ts",
-    "prepublishOnly": "pnpm build && pnpm test"
+    "prepublishOnly": "pnpm build:clean && pnpm test"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1 || 4.0.5-alpha.1 || 4.0.5-alpha.2 || ^4.2.0-0",
