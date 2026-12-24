@@ -24,6 +24,7 @@ interface ModelRow {
 }
 interface Catalog {
   provider: SubscriptionProvider
+  catalogAvailable?: boolean
   settings: ProviderPreferences
   models: ModelRow[]
   /** One row per connected account; `unavailable` means its discovery failed. */
@@ -149,7 +150,7 @@ export const ProviderModelEditor = forwardRef<ProviderModelEditorHandle, Props>(
 
   useImperativeHandle(ref, () => ({
     collect() {
-      if (!catalog || !dirty) return { efforts: [] }
+      if (!catalog || catalog.catalogAvailable === false || !dirty) return { efforts: [] }
       const windows: Record<string, number> = Object.create(null) as Record<string, number>
       for (const [model, text] of Object.entries(contexts)) {
         if (!text.trim()) continue
@@ -208,13 +209,14 @@ export const ProviderModelEditor = forwardRef<ProviderModelEditorHandle, Props>(
     <div style={{ ...actions, gap: 4 }}>
       <h3 style={{ margin: 0 }}>{t('modelsEdit')}</h3>
       <SettingHelp title={t('modelsEdit')} hint={t('modelsHint')} t={t} portal={false} />
-      <ProviderRefreshButton label={t('usageRefresh')} disabled={busy || disabled || dirty}
+      <ProviderRefreshButton label={t('usageRefresh')} disabled={busy || disabled || dirty || catalog?.catalogAvailable === false}
         onClick={() => { void load(true) }} />
       {busy && <span role="status">{t('modelDefaultsLoading')}</span>}
     </div>
     <div style={{ display: 'grid', gap: 12, marginTop: 12 }}>
       {error && <p role="alert">{error}</p>}
-      {catalog && <fieldset disabled={busy || disabled} style={{ border: 0, padding: 0, margin: 0, minWidth: 0, display: 'grid', gap: 12 }}>
+      {catalog?.catalogAvailable === false && <p className="dsh-subscription-hint">{t('accountsCatalogUnavailable')}</p>}
+      {catalog && catalog.catalogAvailable !== false && <fieldset disabled={busy || disabled} style={{ border: 0, padding: 0, margin: 0, minWidth: 0, display: 'grid', gap: 12 }}>
         <label><input type="checkbox" checked={draft.visibleModels === undefined} onChange={event => {
           const next = { ...draft }
           if (event.target.checked) delete next.visibleModels

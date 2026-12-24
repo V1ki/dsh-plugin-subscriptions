@@ -188,7 +188,7 @@ import { createXSearchTool } from './tools/x-search.js'
 import { createImageGenerateTool } from './tools/image-generate.js'
 import { createVideoGenerateTool, videosDirectory } from './tools/video-generate.js'
 import { ensureConnectAttemptTimeout, proxiedFetch, proxyGetConfig, proxySetConfig, proxyTestConnection, restoreConnectAttemptTimeout } from './http.js'
-import { ProviderSettingsStore, PROVIDER_TOOLS, validatePreferences } from './provider-settings.js'
+import { assertNoRestrictedModelFields, ProviderSettingsStore, PROVIDER_TOOLS, validatePreferences } from './provider-settings.js'
 import { ModelSpeeds } from './model-speeds.js'
 
 export type { ModelEntry, ProviderUsage, UsageWindow } from './providers/common.js'
@@ -212,6 +212,12 @@ export interface Config {
   codexClientVersion?: string
   /** Provider routes to register; defaults to every supported provider. */
   providers?: ProviderId[]
+  /**
+   * Register LLM adapters, pool routing, tools, Codex web search, and background
+   * catalog/credential timers (default true). Set false to manage accounts and
+   * usage without taking over inference routes or tools.
+   */
+  registerProviders?: boolean
   /** Maximum provider idle time while one stream read is outstanding (default five minutes). */
   streamIdleTimeoutMs?: number
   /**
@@ -296,6 +302,7 @@ export const Config: z<Config> = z.object({
   providers: z.array(providerIdSchema).default([
     'codex', 'claude', 'grok', 'copilot', 'google-ai-ultra', 'kimi', 'glm', 'qwen',
   ]),
+  registerProviders: z.boolean().default(true),
   codexClientVersion: z.string(),
   streamIdleTimeoutMs: z.number().min(1).default(DEFAULT_STREAM_IDLE_TIMEOUT_MS),
   claudePromptCacheTtl: z.union(['5m', '1h']).default(DEFAULT_PROMPT_CACHE_TTL),
@@ -1164,6 +1171,8 @@ export function apply(ctx: Context, config: Config): void {
   const codexVersion = new CodexClientVersionCache()
   const claudeVersion = new ClaudeCliVersionCache()
   const providers = [...new Set(config.providers ?? [...PROVIDER_IDS])]
+  const configuredProviders = new Set<ProviderId>(providers)
+  const registerProviders = config.registerProviders !== false
   const streamIdleTimeoutMs = config.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS
   if (!Number.isFinite(streamIdleTimeoutMs) || streamIdleTimeoutMs <= 0) {
     throw new Error(`${name}: streamIdleTimeoutMs must be a positive finite number`)
@@ -1214,6 +1223,8 @@ export function apply(ctx: Context, config: Config): void {
   const handles = new Map<string, AdapterRegistrationHandle>()
   // The constructed adapters, for the pool route to fail over between.
   const adapters = new Map<ProviderId, AccountAwareAdapter>()
+  // Providers whose routes this plugin actually registered (empty when registerProviders is false).
+  const ownedRoutes = new Set<ProviderId>()
   // Per-provider account token managers; also the pool's account lists.
   const accountTokens = new Map<ProviderId, AccountTokenManager<StoredSession>>()
   // Pool state, assigned when the pool route registers below; read here so an
@@ -1222,23 +1233,30 @@ export function apply(ctx: Context, config: Config): void {
   let poolHealth: PoolHealthRegistry | undefined
   let poolUsage: PoolUsageTracker | undefined
   let poolAdapter: PoolAdapter | undefined
-  const imagePool = new ImageAccountPool({
-    enabled: config.pool?.enabled !== false && (config.pool?.autoAccounts ?? config.pool?.autoFamilies ?? true),
-    cooldown: poolCooldownEnabled(),
-    onWarn,
-  })
+  // Allocated lazily on first image_generate registration so no-route / no-tools hosts skip it.
+  let imagePoolInstance: ImageAccountPool | undefined
+  const getImagePool = (): ImageAccountPool => {
+    if (imagePoolInstance === undefined) {
+      imagePoolInstance = new ImageAccountPool({
+        enabled: config.pool?.enabled !== false && (config.pool?.autoAccounts ?? config.pool?.autoFamilies ?? true),
+        cooldown: poolCooldownEnabled(),
+        onWarn,
+      })
+    }
+    return imagePoolInstance
+  }
   // Disabling clears existing records, so change neither pool until the save succeeds.
   const applyPoolCooldown = async (enabled: boolean): Promise<void> => {
     await poolCooldownStore.set(enabled)
     poolHealth?.setEnabled(enabled)
-    imagePool.setCooldown(enabled)
+    imagePoolInstance?.setCooldown(enabled)
   }
   const catalogChanged = (): void => {
     poolAdapter?.invalidate()
     for (const [route, handle] of handles) handle.replace([route])
   }
   const authChanged = (provider: ProviderId, account?: string): void => {
-    if (provider === 'codex' || provider === 'grok') imagePool.clear(provider, account)
+    if (provider === 'codex' || provider === 'grok') imagePoolInstance?.clear(provider, account)
     // Login, logout, and credential death all pass through here; a copilot
     // auth transition also drops the adapter's captured reasoning replay
     // state (isolation is already account-scoped — this is memory hygiene).
@@ -1344,9 +1362,15 @@ export function apply(ctx: Context, config: Config): void {
       provider, adapter, settings: preferences, pool: () => poolAdapter, onRequestEnd,
       accounts: async () => (await accountTokens.get(provider)?.list() ?? []).map(({ key, session }) => ({ key, label: accountOf(provider, session) ?? key })),
     })
+    const handle = ctx.llm.registerAdapter([provider], route)
     memberAdapters.set(provider, route.poolMember())
-    return ctx.llm.registerAdapter([provider], route)
+    ownedRoutes.add(provider)
+    return handle
   }
+  // Account managers and usage fetchers exist for every configured provider;
+  // adapter construction + route registration are deferred to the single
+  // `registerProviders` gate below.
+  const adapterFactories: (() => void)[] = []
   for (const provider of providers) {
     switch (provider) {
       case 'codex': {
@@ -1374,35 +1398,37 @@ export function apply(ctx: Context, config: Config): void {
             return { ...usage, resetCreditsError: message }
           }
         }
-        let adapter!: CodexAdapter
-        adapter = new CodexAdapter({
-          ...config.codexClientVersion === undefined ? {} : { clientVersion: config.codexClientVersion },
-          resolveClientVersion: () => codexVersion.resolve(),
-          models: catalog.codex,
-          streamIdleTimeoutMs,
-          rateLimit,
-          tokens,
-          discovery: !overridden.has('codex'),
-          onWarn,
-          resolveAttachments,
-          // Durable catalog: capability metadata (reasoning efforts) survives
-          // restarts, so a resumed session's selected effort keeps resolving.
-          catalogStore: catalogStore('codex'),
-          onCatalogChanged: catalogChanged,
-          accountCatalogStore: account => accountCatalogStore('codex', account),
-          defaultEffortOf: (model: string) => defaultEffortOf('codex', model),
-          contextWindowOf: model => preferences.contextWindow('codex', model),
-          defaultContextWindow: () => preferences.get('codex').contextWindow,
-          defaultMaxTokens: () => preferences.get('codex').defaultMaxTokens,
-          pool: () => poolAdapter,
-          speedFor: (sessionId: string | undefined, model: string): boolean | Promise<boolean> =>
-            sessionId !== undefined
-            && selectedSpeed(sessionId, model) === 'fast'
-            && adapter.supportsFastTier(model),
+        adapterFactories.push(() => {
+          let adapter!: CodexAdapter
+          adapter = new CodexAdapter({
+            ...config.codexClientVersion === undefined ? {} : { clientVersion: config.codexClientVersion },
+            resolveClientVersion: () => codexVersion.resolve(),
+            models: catalog.codex,
+            streamIdleTimeoutMs,
+            rateLimit,
+            tokens,
+            discovery: !overridden.has('codex'),
+            onWarn,
+            resolveAttachments,
+            // Durable catalog: capability metadata (reasoning efforts) survives
+            // restarts, so a resumed session's selected effort keeps resolving.
+            catalogStore: catalogStore('codex'),
+            onCatalogChanged: catalogChanged,
+            accountCatalogStore: account => accountCatalogStore('codex', account),
+            defaultEffortOf: (model: string) => defaultEffortOf('codex', model),
+            contextWindowOf: model => preferences.contextWindow('codex', model),
+            defaultContextWindow: () => preferences.get('codex').contextWindow,
+            defaultMaxTokens: () => preferences.get('codex').defaultMaxTokens,
+            pool: () => poolAdapter,
+            speedFor: (sessionId: string | undefined, model: string): boolean | Promise<boolean> =>
+              sessionId !== undefined
+              && selectedSpeed(sessionId, model) === 'fast'
+              && adapter.supportsFastTier(model),
+          })
+          codexAdapter = adapter
+          adapters.set('codex', adapter)
+          handles.set('codex', register('codex', adapter))
         })
-        codexAdapter = adapter
-        adapters.set('codex', adapter)
-        handles.set('codex', register('codex', adapter))
         break
       }
       case 'claude': {
@@ -1424,30 +1450,32 @@ export function apply(ctx: Context, config: Config): void {
         accountTokens.set('claude', tokens as AccountTokenManager<StoredSession>)
         usageFetchers.claude = async (account, signal) =>
           fetchClaudeUsage(await tokens.session(account), proxiedFetch, signal, () => claudeVersion.resolve())
-        const adapter = new ClaudeAdapter({
-          models: catalog.claude,
-          streamIdleTimeoutMs,
-          rateLimit,
-          tokens,
-          discovery: !overridden.has('claude'),
-          onWarn,
-          resolveAttachments,
-          resolveHostPathMapper,
-          catalogStore: catalogStore('claude'),
-          onCatalogChanged: catalogChanged,
-          accountCatalogStore: account => accountCatalogStore('claude', account),
-          defaultEffortOf: (model: string) => defaultEffortOf('claude', model),
-          resolveCliVersion: () => claudeVersion.resolve(),
-          promptCacheTtl: claudePromptCacheTtl,
-          promptCacheTtlOverride: () => preferences.promptCacheTtl(),
-          deferToolPatterns: () => claudeDeferTools,
-          pool: () => poolAdapter,
-          speedFor: (sessionId: string | undefined, model: string): boolean =>
-            sessionId !== undefined && selectedSpeed(sessionId, model) === 'fast',
+        adapterFactories.push(() => {
+          const adapter = new ClaudeAdapter({
+            models: catalog.claude,
+            streamIdleTimeoutMs,
+            rateLimit,
+            tokens,
+            discovery: !overridden.has('claude'),
+            onWarn,
+            resolveAttachments,
+            resolveHostPathMapper,
+            catalogStore: catalogStore('claude'),
+            onCatalogChanged: catalogChanged,
+            accountCatalogStore: account => accountCatalogStore('claude', account),
+            defaultEffortOf: (model: string) => defaultEffortOf('claude', model),
+            resolveCliVersion: () => claudeVersion.resolve(),
+            promptCacheTtl: claudePromptCacheTtl,
+            promptCacheTtlOverride: () => preferences.promptCacheTtl(),
+            deferToolPatterns: () => claudeDeferTools,
+            pool: () => poolAdapter,
+            speedFor: (sessionId: string | undefined, model: string): boolean =>
+              sessionId !== undefined && selectedSpeed(sessionId, model) === 'fast',
+          })
+          claudeAdapter = adapter
+          adapters.set('claude', adapter)
+          handles.set('claude', register('claude', adapter))
         })
-        claudeAdapter = adapter
-        adapters.set('claude', adapter)
-        handles.set('claude', register('claude', adapter))
         break
       }
       case 'grok': {
@@ -1465,28 +1493,30 @@ export function apply(ctx: Context, config: Config): void {
         accountTokens.set('grok', tokens as AccountTokenManager<StoredSession>)
         usageFetchers.grok = async (account, signal) =>
           fetchGrokUsage(await tokens.session(account), proxiedFetch, signal)
-        const adapter = new GrokAdapter({
-          models: catalog.grok,
-          streamIdleTimeoutMs,
-          rateLimit,
-          tokens,
-          discovery: !overridden.has('grok'),
-          onWarn,
-          resolveAttachments,
-          // Durable catalog: capability metadata (reasoning efforts) survives
-          // restarts, so a resumed session's selected effort keeps resolving.
-          catalogStore: catalogStore('grok'),
-          onCatalogChanged: catalogChanged,
-          accountCatalogStore: account => accountCatalogStore('grok', account),
-          defaultEffortOf: (model: string) => defaultEffortOf('grok', model),
-          // Catalog-driven context tiers (issue #149): the Settings page
-          // offers the window list and the adapter caps the request here.
-          contextWindowOf: model => preferences.contextWindow('grok', model),
-          pool: () => poolAdapter,
+        adapterFactories.push(() => {
+          const adapter = new GrokAdapter({
+            models: catalog.grok,
+            streamIdleTimeoutMs,
+            rateLimit,
+            tokens,
+            discovery: !overridden.has('grok'),
+            onWarn,
+            resolveAttachments,
+            // Durable catalog: capability metadata (reasoning efforts) survives
+            // restarts, so a resumed session's selected effort keeps resolving.
+            catalogStore: catalogStore('grok'),
+            onCatalogChanged: catalogChanged,
+            accountCatalogStore: account => accountCatalogStore('grok', account),
+            defaultEffortOf: (model: string) => defaultEffortOf('grok', model),
+            // Catalog-driven context tiers (issue #149): the Settings page
+            // offers the window list and the adapter caps the request here.
+            contextWindowOf: model => preferences.contextWindow('grok', model),
+            pool: () => poolAdapter,
+          })
+          grokAdapter = adapter
+          adapters.set('grok', adapter)
+          handles.set('grok', register('grok', adapter))
         })
-        grokAdapter = adapter
-        adapters.set('grok', adapter)
-        handles.set('grok', register('grok', adapter))
         break
       }
       case 'copilot': {
@@ -1501,25 +1531,27 @@ export function apply(ctx: Context, config: Config): void {
           onAccountRemoved: account => { authChanged('copilot', account) },
         })
         accountTokens.set('copilot', tokens as AccountTokenManager<StoredSession>)
-        copilotAdapter = new CopilotAdapter({
-          models: catalog.copilot,
-          streamIdleTimeoutMs,
-          rateLimit,
-          tokens,
-          discovery: !overridden.has('copilot'),
-          onWarn,
-          resolveAttachments,
-          resolveHostPathMapper,
-          // Durable catalog: capability metadata (per-model vision support,
-          // context windows) survives restarts and network failures.
-          catalogStore: catalogStore('copilot'),
-          onCatalogChanged: catalogChanged,
-          accountCatalogStore: account => accountCatalogStore('copilot', account),
-          defaultEffortOf: (model: string) => defaultEffortOf('copilot', model),
-          pool: () => poolAdapter,
+        adapterFactories.push(() => {
+          copilotAdapter = new CopilotAdapter({
+            models: catalog.copilot,
+            streamIdleTimeoutMs,
+            rateLimit,
+            tokens,
+            discovery: !overridden.has('copilot'),
+            onWarn,
+            resolveAttachments,
+            resolveHostPathMapper,
+            // Durable catalog: capability metadata (per-model vision support,
+            // context windows) survives restarts and network failures.
+            catalogStore: catalogStore('copilot'),
+            onCatalogChanged: catalogChanged,
+            accountCatalogStore: account => accountCatalogStore('copilot', account),
+            defaultEffortOf: (model: string) => defaultEffortOf('copilot', model),
+            pool: () => poolAdapter,
+          })
+          adapters.set('copilot', copilotAdapter)
+          handles.set('copilot', register('copilot', copilotAdapter))
         })
-        adapters.set('copilot', copilotAdapter)
-        handles.set('copilot', register('copilot', copilotAdapter))
         break
       }
       case 'google-ai-ultra': {
@@ -1537,13 +1569,15 @@ export function apply(ctx: Context, config: Config): void {
           },
         })
         accountTokens.set(provider, tokens as AccountTokenManager<StoredSession>)
-        const adapter = new GoogleAiUltraAdapter({
-          models: catalog[provider], streamIdleTimeoutMs, tokens, resolveAttachments, cooldowns: googleCooldowns,
-          ...(config.googleAiUltra?.baseURL === undefined ? {} : { baseURL: config.googleAiUltra.baseURL }),
-          defaultEffortOf: model => defaultEffortOf(provider, model),
+        adapterFactories.push(() => {
+          const adapter = new GoogleAiUltraAdapter({
+            models: catalog[provider], streamIdleTimeoutMs, tokens, resolveAttachments, cooldowns: googleCooldowns,
+            ...(config.googleAiUltra?.baseURL === undefined ? {} : { baseURL: config.googleAiUltra.baseURL }),
+            defaultEffortOf: model => defaultEffortOf(provider, model),
+          })
+          adapters.set(provider, adapter)
+          handles.set(provider, register(provider, adapter))
         })
-        adapters.set(provider, adapter)
-        handles.set(provider, register(provider, adapter))
         break
       }
       case 'kimi': {
@@ -1558,37 +1592,39 @@ export function apply(ctx: Context, config: Config): void {
           onAccountRemoved: account => { authChanged('kimi', account) },
         })
         accountTokens.set('kimi', tokens as unknown as AccountTokenManager<StoredSession>)
-        const adapter = new ChatSubscriptionAdapter({
-          definition: {
-            id: 'kimi',
-            name: 'Kimi Code',
-            label: 'Kimi Code',
-            endpoint: `${KIMI_API_BASE}/chat/completions`,
-            replayReasoning: true,
-            headers: () => kimiHeaders(),
-            reasoning: kimiReasoning,
-            discoveredReasoningBody: effort => ({ reasoning_effort: effort }),
-            discover: (session, fetchFn, signal) => fetchKimiModels(
-              session as KimiSession, fetchFn, signal,
-            ),
-          },
-          tokens: tokens as unknown as AccountTokenManager<ChatSubscriptionSession>,
-          models: catalog.kimi,
-          discovery: !overridden.has('kimi'),
-          catalogStore: catalogStore('kimi'),
-          accountCatalogStore: account => accountCatalogStore('kimi', account),
-          onCatalogChanged: catalogChanged,
-          defaultEffortOf: model => defaultEffortOf('kimi', model),
-          streamIdleTimeoutMs,
-          rateLimit,
-          onWarn,
-          resolveAttachments,
-          pool: () => poolAdapter,
-        })
         usageFetchers.kimi = async (account, signal) =>
           fetchKimiUsage(await tokens.session(account), proxiedFetch, signal)
-        adapters.set('kimi', adapter)
-        handles.set('kimi', register('kimi', adapter))
+        adapterFactories.push(() => {
+          const adapter = new ChatSubscriptionAdapter({
+            definition: {
+              id: 'kimi',
+              name: 'Kimi Code',
+              label: 'Kimi Code',
+              endpoint: `${KIMI_API_BASE}/chat/completions`,
+              replayReasoning: true,
+              headers: () => kimiHeaders(),
+              reasoning: kimiReasoning,
+              discoveredReasoningBody: effort => ({ reasoning_effort: effort }),
+              discover: (session, fetchFn, signal) => fetchKimiModels(
+                session as KimiSession, fetchFn, signal,
+              ),
+            },
+            tokens: tokens as unknown as AccountTokenManager<ChatSubscriptionSession>,
+            models: catalog.kimi,
+            discovery: !overridden.has('kimi'),
+            catalogStore: catalogStore('kimi'),
+            accountCatalogStore: account => accountCatalogStore('kimi', account),
+            onCatalogChanged: catalogChanged,
+            defaultEffortOf: model => defaultEffortOf('kimi', model),
+            streamIdleTimeoutMs,
+            rateLimit,
+            onWarn,
+            resolveAttachments,
+            pool: () => poolAdapter,
+          })
+          adapters.set('kimi', adapter)
+          handles.set('kimi', register('kimi', adapter))
+        })
         break
       }
       case 'glm': {
@@ -1603,52 +1639,54 @@ export function apply(ctx: Context, config: Config): void {
           onAccountRemoved: account => { authChanged('glm', account) },
         })
         accountTokens.set('glm', tokens as unknown as AccountTokenManager<StoredSession>)
-        const adapter = new ChatSubscriptionAdapter({
-          definition: {
-            id: 'glm',
-            name: 'GLM Coding Plan',
-            label: 'GLM Coding Plan',
-            // Follow the account's station, not the current config: a saved
-            // bigmodel account must keep talking to bigmodel after the config
-            // is switched to zai.
-            endpoint: session => (session as GlmSession).station === 'zai'
-              ? 'https://api.z.ai/api/coding/paas/v4/chat/completions'
-              : 'https://open.bigmodel.cn/api/coding/paas/v4/chat/completions',
-            replayReasoning: true,
-            reasoning: glmReasoning,
-            discover: async (session, fetchFn, signal) => {
-              const known = new Map(catalog.glm.map(entry => [entry.id, entry]))
-              return (await fetchGlmModels(session as GlmSession, fetchFn, signal)).map(id => {
-                const entry = known.get(id)
-                return {
-                  id,
-                  name: entry?.name ?? id,
-                  // New GLM-5 releases share the same 1M/128k coding window;
-                  // vision stays opt-in unless the catalog entry says so.
-                  contextWindow: entry?.contextWindow ?? 1_000_000,
-                  maxTokens: entry?.maxTokens ?? 128_000,
-                  inputModalities: entry?.inputModalities ?? ['text'],
-                }
-              })
-            },
-          },
-          tokens: tokens as unknown as AccountTokenManager<ChatSubscriptionSession>,
-          models: catalog.glm,
-          discovery: !overridden.has('glm'),
-          catalogStore: catalogStore('glm'),
-          accountCatalogStore: account => accountCatalogStore('glm', account),
-          onCatalogChanged: catalogChanged,
-          defaultEffortOf: model => defaultEffortOf('glm', model),
-          streamIdleTimeoutMs,
-          rateLimit,
-          onWarn,
-          resolveAttachments,
-          pool: () => poolAdapter,
-        })
         usageFetchers.glm = async (account, signal) =>
           fetchGlmUsage(await tokens.session(account), proxiedFetch, signal)
-        adapters.set('glm', adapter)
-        handles.set('glm', register('glm', adapter))
+        adapterFactories.push(() => {
+          const adapter = new ChatSubscriptionAdapter({
+            definition: {
+              id: 'glm',
+              name: 'GLM Coding Plan',
+              label: 'GLM Coding Plan',
+              // Follow the account's station, not the current config: a saved
+              // bigmodel account must keep talking to bigmodel after the config
+              // is switched to zai.
+              endpoint: session => (session as GlmSession).station === 'zai'
+                ? 'https://api.z.ai/api/coding/paas/v4/chat/completions'
+                : 'https://open.bigmodel.cn/api/coding/paas/v4/chat/completions',
+              replayReasoning: true,
+              reasoning: glmReasoning,
+              discover: async (session, fetchFn, signal) => {
+                const known = new Map(catalog.glm.map(entry => [entry.id, entry]))
+                return (await fetchGlmModels(session as GlmSession, fetchFn, signal)).map(id => {
+                  const entry = known.get(id)
+                  return {
+                    id,
+                    name: entry?.name ?? id,
+                    // New GLM-5 releases share the same 1M/128k coding window;
+                    // vision stays opt-in unless the catalog entry says so.
+                    contextWindow: entry?.contextWindow ?? 1_000_000,
+                    maxTokens: entry?.maxTokens ?? 128_000,
+                    inputModalities: entry?.inputModalities ?? ['text'],
+                  }
+                })
+              },
+            },
+            tokens: tokens as unknown as AccountTokenManager<ChatSubscriptionSession>,
+            models: catalog.glm,
+            discovery: !overridden.has('glm'),
+            catalogStore: catalogStore('glm'),
+            accountCatalogStore: account => accountCatalogStore('glm', account),
+            onCatalogChanged: catalogChanged,
+            defaultEffortOf: model => defaultEffortOf('glm', model),
+            streamIdleTimeoutMs,
+            rateLimit,
+            onWarn,
+            resolveAttachments,
+            pool: () => poolAdapter,
+          })
+          adapters.set('glm', adapter)
+          handles.set('glm', register('glm', adapter))
+        })
         break
       }
       case 'qwen': {
@@ -1664,50 +1702,6 @@ export function apply(ctx: Context, config: Config): void {
           onAccountRemoved: account => { authChanged('qwen', account) },
         })
         accountTokens.set('qwen', tokens as unknown as AccountTokenManager<StoredSession>)
-        const adapter = new ChatSubscriptionAdapter({
-          definition: {
-            id: 'qwen',
-            name: 'Qwen 千问AI平台',
-            label: 'Qwen 千问AI平台',
-            endpoint: session => `${(session as QwenSession).baseURL ?? QWEN_STANDARD_BASE}/chat/completions`,
-            headers: () => ({ 'user-agent': QWEN_USER_AGENT }),
-            reasoning: qwenReasoning,
-            canDiscover: session => activeQwenConsole(session as QwenSession) !== undefined,
-            discover: async (session, fetchFn, signal, account) => {
-              // The console catalog reflects the account's real (including
-              // preview) list; without a console login the static fallback wins.
-              const qwen = session as QwenSession
-              const console = activeQwenConsole(qwen)
-              if (console === undefined) return undefined
-              const known = new Map(catalog.qwen.map(entry => [entry.id, entry]))
-              return (await listQwenConsoleModels(console, fetchFn, signal,
-                token => persistQwenCliToken(account, qwen, token))).map(id => {
-                const entry = known.get(id)
-                return {
-                  id,
-                  name: entry?.name ?? id,
-                  // The platform's text models share the 1M/131k window; known
-                  // entries keep their own metadata instead of losing it.
-                  contextWindow: entry?.contextWindow ?? 1_000_000,
-                  maxTokens: entry?.maxTokens ?? 131_072,
-                  inputModalities: entry?.inputModalities ?? ['text'],
-                }
-              })
-            },
-          },
-          tokens: tokens as unknown as AccountTokenManager<ChatSubscriptionSession>,
-          models: catalog.qwen,
-          discovery: !overridden.has('qwen'),
-          catalogStore: catalogStore('qwen'),
-          accountCatalogStore: account => accountCatalogStore('qwen', account),
-          onCatalogChanged: catalogChanged,
-          streamIdleTimeoutMs,
-          rateLimit,
-          onWarn,
-          resolveAttachments,
-          defaultEffortOf: model => defaultEffortOf('qwen', model),
-          pool: () => poolAdapter,
-        })
         usageFetchers.qwen = async (account, signal) => {
           const session = await tokens.session(account)
           const result = await fetchQwenUsage(session, proxiedFetch, signal)
@@ -1715,11 +1709,63 @@ export function apply(ctx: Context, config: Config): void {
           if (cliAccessToken !== undefined) await persistQwenCliToken(account, session, cliAccessToken)
           return result.usage
         }
-        adapters.set('qwen', adapter)
-        handles.set('qwen', register('qwen', adapter))
+        adapterFactories.push(() => {
+          const adapter = new ChatSubscriptionAdapter({
+            definition: {
+              id: 'qwen',
+              name: 'Qwen 千问AI平台',
+              label: 'Qwen 千问AI平台',
+              endpoint: session => `${(session as QwenSession).baseURL ?? QWEN_STANDARD_BASE}/chat/completions`,
+              headers: () => ({ 'user-agent': QWEN_USER_AGENT }),
+              reasoning: qwenReasoning,
+              canDiscover: session => activeQwenConsole(session as QwenSession) !== undefined,
+              discover: async (session, fetchFn, signal, account) => {
+                // The console catalog reflects the account's real (including
+                // preview) list; without a console login the static fallback wins.
+                const qwen = session as QwenSession
+                const console = activeQwenConsole(qwen)
+                if (console === undefined) return undefined
+                const known = new Map(catalog.qwen.map(entry => [entry.id, entry]))
+                return (await listQwenConsoleModels(console, fetchFn, signal,
+                  token => persistQwenCliToken(account, qwen, token))).map(id => {
+                  const entry = known.get(id)
+                  return {
+                    id,
+                    name: entry?.name ?? id,
+                    // The platform's text models share the 1M/131k window; known
+                    // entries keep their own metadata instead of losing it.
+                    contextWindow: entry?.contextWindow ?? 1_000_000,
+                    maxTokens: entry?.maxTokens ?? 131_072,
+                    inputModalities: entry?.inputModalities ?? ['text'],
+                  }
+                })
+              },
+            },
+            tokens: tokens as unknown as AccountTokenManager<ChatSubscriptionSession>,
+            models: catalog.qwen,
+            discovery: !overridden.has('qwen'),
+            catalogStore: catalogStore('qwen'),
+            accountCatalogStore: account => accountCatalogStore('qwen', account),
+            onCatalogChanged: catalogChanged,
+            streamIdleTimeoutMs,
+            rateLimit,
+            onWarn,
+            resolveAttachments,
+            defaultEffortOf: model => defaultEffortOf('qwen', model),
+            pool: () => poolAdapter,
+          })
+          adapters.set('qwen', adapter)
+          handles.set('qwen', register('qwen', adapter))
+        })
         break
       }
     }
+  }
+
+  // Single construction gate: everything above (accounts, login RPC, usage
+  // fetchers) stays available when adapters are disabled.
+  if (registerProviders) {
+    for (const constructAdapter of adapterFactories) constructAdapter()
   }
 
   const trackUsage: SnapshotObserver = (provider, account, snapshot, at) => {
@@ -1745,7 +1791,7 @@ export function apply(ctx: Context, config: Config): void {
   // still uses the pool for quota checks and cooldowns. Tiers add extra rows.
   const poolConfig = config.pool
   const autoAccounts = poolConfig?.autoAccounts ?? poolConfig?.autoFamilies ?? true
-  if (poolConfig?.enabled !== false && adapters.size >= 1) {
+  if (poolConfig?.enabled !== false && ownedRoutes.size > 0) {
     poolHealth = new PoolHealthRegistry({ enabled: poolCooldownEnabled() })
     const families = async (): Promise<Map<string, PoolDefinition>> => {
       const pools = new Map<string, PoolDefinition>()
@@ -1810,6 +1856,7 @@ export function apply(ctx: Context, config: Config): void {
 
   const speed: SpeedController = {
     async speed(sessionId, model) {
+      if (ownedRoutes.size === 0) return { tier: 'standard', fastModels: [] }
       const fastModels = await codexAdapter?.fastCapableModels() ?? []
       const accountPreferences = preferences.get('codex').accounts
       for (const { key } of await codexTokens?.list() ?? []) {
@@ -1834,6 +1881,7 @@ export function apply(ctx: Context, config: Config): void {
       }
     },
     async setSpeed(sessionId, tier, model) {
+      if (ownedRoutes.size === 0) throw new BadRequest('ROUTE_NOT_OWNED: no subscription routes are registered')
       if (model === undefined) {
         speedBySession.set(sessionId, tier)
         if (tier === 'fast') claudeAdapter?.clearFastCooldown()
@@ -1854,6 +1902,7 @@ export function apply(ctx: Context, config: Config): void {
   // exactly, and the configured default merges in through the adapters.
   const modelDefaults: ModelDefaultsController = {
     async catalog(force = false): Promise<ModelDefaultsCatalog[]> {
+      if (ownedRoutes.size === 0) return []
       if (force) {
         codexVersion.invalidate()
         claudeVersion.invalidate()
@@ -1866,7 +1915,7 @@ export function apply(ctx: Context, config: Config): void {
       const visible = new Set((await ctx.llm.listProviders()).map(provider => provider.id))
       const catalog: ModelDefaultsCatalog[] = []
       for (const provider of PROVIDER_IDS) {
-        if (!visible.has(provider)) continue
+        if (!ownedRoutes.has(provider) || !visible.has(provider)) continue
         let models: readonly { id: string; name: string }[] = []
         try {
           models = await ctx.llm.listModels(provider)
@@ -1910,6 +1959,7 @@ export function apply(ctx: Context, config: Config): void {
       return catalog
     },
     async set(provider, model, effort) {
+      if (!ownedRoutes.has(provider)) throw new BadRequest(`ROUTE_NOT_OWNED: provider ${provider} has no registered route`)
       // Garbage in, garbage out: accept only levels the model's own catalog
       // actually advertises (clearing with `undefined` always passes). A value
       // from elsewhere — a hand-edited store file — would otherwise ride on
@@ -1969,7 +2019,7 @@ export function apply(ctx: Context, config: Config): void {
     visibleModels: provider => preferences.get(provider).visibleModels,
     googleOAuth,
     async setGoogleOAuth(input) {
-      if (!adapters.has('google-ai-ultra')) throw new BadRequest('Google AI Ultra is not configured')
+      if (!configuredProviders.has('google-ai-ultra')) throw new BadRequest('Google AI Ultra is not configured')
       try { await preferences.setGoogleOAuth(input) } catch (error) {
         throw new BadRequest(redactGoogleAiUltraOAuthError(error instanceof Error ? error.message : String(error),
           input.clientSecret, preferences.get('google-ai-ultra').oauthClientSecret))
@@ -1977,8 +2027,26 @@ export function apply(ctx: Context, config: Config): void {
     },
     async get(provider, force) {
       await loadModelDefaults()
-      const adapter = adapters.get(provider)
-      if (!adapter) throw new BadRequest(`provider ${provider} is not configured`)
+      if (!configuredProviders.has(provider)) throw new BadRequest(`provider ${provider} is not configured`)
+      const adapter = ownedRoutes.has(provider) ? adapters.get(provider) : undefined
+      if (!adapter) {
+        const accounts = await accountTokens.get(provider)?.list() ?? []
+        return {
+          provider,
+          catalogAvailable: false,
+          settings: safePreferences(provider),
+          models: [],
+          tools: PROVIDER_TOOLS[provider],
+          ...(provider === 'google-ai-ultra' ? googleOAuth() : {}),
+          ...(provider === 'claude' ? { promptCacheTtlDefault: claudePromptCacheTtl } : {}),
+          accounts: accounts.map(({ key, session }) => ({
+            key,
+            label: accountOf(provider, session) ?? key,
+            models: [],
+            unavailable: true,
+          })),
+        }
+      }
       if (force) {
         if (provider === 'codex') codexVersion.invalidate()
         if (provider === 'claude') claudeVersion.invalidate()
@@ -1996,11 +2064,12 @@ export function apply(ctx: Context, config: Config): void {
       const fastModels = new Set(provider === 'codex' ? await codexAdapter?.fastCapableModels() ?? [] : [])
       const rows = await Promise.all(models.map(async model => {
         const contexts: { default: number; max: number }[] = []
-        if (provider === 'codex' && codexAdapter) {
+        const codexLimits = provider === 'codex' ? codexAdapter : undefined
+        if (codexLimits) {
           for (const account of accountCatalogs) {
             if (account.models?.some(entry => entry.id === model.id)) {
               const limits = await withTimeout(
-                () => codexAdapter.contextLimits(model.id, account.account),
+                () => codexLimits.contextLimits(model.id, account.account),
                 DISCOVERY_TIMEOUT_MS,
               ).catch(() => undefined)
               if (limits) contexts.push(limits)
@@ -2008,11 +2077,12 @@ export function apply(ctx: Context, config: Config): void {
           }
         }
         const grokContexts: { default: number; max: number; options?: number[] }[] = []
-        if (provider === 'grok' && grokAdapter) {
+        const grokLimitsAdapter = provider === 'grok' ? grokAdapter : undefined
+        if (grokLimitsAdapter) {
           for (const account of accountCatalogs) {
             if (account.models?.some(entry => entry.id === model.id)) {
               const limits = await withTimeout(
-                () => grokAdapter.contextLimits(model.id, account.account),
+                () => grokLimitsAdapter.contextLimits(model.id, account.account),
                 DISCOVERY_TIMEOUT_MS,
               ).catch(() => undefined)
               if (limits) grokContexts.push(limits)
@@ -2055,7 +2125,7 @@ export function apply(ctx: Context, config: Config): void {
       // Announce forced refresh only after the replacement catalog is ready.
       if (force) handles.get(provider)?.replace([provider])
       return {
-        provider, settings: safePreferences(provider), models: rows, tools: PROVIDER_TOOLS[provider],
+        provider, catalogAvailable: true, settings: safePreferences(provider), models: rows, tools: PROVIDER_TOOLS[provider],
         ...(provider === 'google-ai-ultra' ? googleOAuth() : {}),
         // The config value the "follow config" choice resolves to, for the Settings page to label it.
         ...(provider === 'claude' ? { promptCacheTtlDefault: claudePromptCacheTtl } : {}),
@@ -2066,7 +2136,16 @@ export function apply(ctx: Context, config: Config): void {
       }
     },
     async set(provider, settings) {
-      if (!adapters.has(provider)) throw new BadRequest(`provider ${provider} is not configured`)
+      if (!configuredProviders.has(provider)) throw new BadRequest(`provider ${provider} is not configured`)
+      if (!ownedRoutes.has(provider)) {
+        try {
+          assertNoRestrictedModelFields(settings)
+          await preferences.patch(provider, settings)
+        } catch (error) {
+          throw new BadRequest(error instanceof Error ? error.message : String(error))
+        }
+        return
+      }
       let validated
       try { validated = validatePreferences(provider, settings) } catch (error) {
         throw new BadRequest(error instanceof Error ? error.message : String(error))
@@ -2089,21 +2168,23 @@ export function apply(ctx: Context, config: Config): void {
 
   // OpenCode-style cadence: a startup check (five-minute cache freshness),
   // then one hour between completed runs. Picker reads never schedule refreshes.
-  ctx.effect(() => startCatalogRefresh(async signal => {
-    await Promise.all([...adapters].map(async ([provider, adapter]) => {
-      if (signal.aborted || overridden.has(provider) || provider === 'google-ai-ultra') return
-      // Account unions bound each discovery and omit logged-out accounts.
-      await adapter.listOwnModels(provider, undefined, signal)
-    }))
-  }, () => onWarn('background model catalog refresh failed; next automatic attempt is in one hour')),
-  'dsh-plugin-subscriptions: hourly model catalog refresh')
+  if (adapters.size > 0) {
+    ctx.effect(() => startCatalogRefresh(async signal => {
+      await Promise.all([...adapters].map(async ([provider, adapter]) => {
+        if (signal.aborted || overridden.has(provider) || provider === 'google-ai-ultra') return
+        // Account unions bound each discovery and omit logged-out accounts.
+        await adapter.listOwnModels(provider, undefined, signal)
+      }))
+    }, () => onWarn('background model catalog refresh failed; next automatic attempt is in one hour')),
+    'dsh-plugin-subscriptions: hourly model catalog refresh')
+  }
 
   // Proactively keep keychain-bound Claude accounts synced with Claude Code's
   // own store (Keychain/file) every 5 minutes, so a session left idle between
   // requests does not go stale from a token rotation that happened outside
   // this plugin (the `claude` CLI refreshing on its own, or another
   // consumer). OAuth-only accounts refresh on demand and are not touched.
-  if (claudeTokens !== undefined) {
+  if (ownedRoutes.has('claude') && claudeTokens !== undefined) {
     const tokens = claudeTokens
     const syncTimer = setInterval(() => {
       void tokens.list().then((accounts) => {
@@ -2127,7 +2208,7 @@ export function apply(ctx: Context, config: Config): void {
   // reports WEB_PROVIDER_UNAVAILABLE the way dsh-tool-web expects. Denying the
   // tool per agent would instead take web_search away from every other
   // provider in the composition.
-  if (codexTokens !== undefined) {
+  if (ownedRoutes.has('codex') && codexTokens !== undefined) {
     const tokens = codexTokens
     ctx.inject(['web'], webCtx => {
       webCtx.web.registerSearchProvider(new CodexWebSearchProvider({
@@ -2142,47 +2223,49 @@ export function apply(ctx: Context, config: Config): void {
   // registration waits for the service instead of injecting it at load.
   // x_search and video_generate follow the grok provider; image_generate
   // prefers the codex provider and falls back to grok.
-  ctx.inject(['tools'], (toolsCtx) => {
-    const registeredNames = new Map<string, string>()
-    if (grokTokens !== undefined) {
-      for (const definition of [
-        createXSearchTool({ tokens: grokTokens }),
-        createVideoGenerateTool({ tokens: grokTokens }),
-      ]) {
-        const result = registerWithAlias(toolsCtx.tools, definition)
-        if (result !== undefined) registeredNames.set(definition.name, result.name)
-      }
-    }
-    if (codexTokens !== undefined || grokTokens !== undefined) {
-      const result = registerWithAlias(toolsCtx.tools, createImageGenerateTool({
-        imagePool,
-        ...codexTokens === undefined ? {} : { codexTokens },
-        ...grokTokens === undefined ? {} : { grokTokens },
-        resolveAttachments,
-        resolveLlm: () => ctx.get('llm'),
-        providerEnabled: (provider, createdAt) => preferences.toolEnabled(provider, 'image_generate', createdAt),
-      }))
-      if (result !== undefined) registeredNames.set('image_generate', result.name)
-    }
-    // Restrictions are scoped to each agent. Keep global definitions registered
-    // so already-open sessions retain both their schemas and execution path.
-    toolsCtx.on('agent/created', ({ agent }) => {
-      const at = agent.session.header.createdAt
-      const deny: string[] = []
+  if (ownedRoutes.size > 0) {
+    ctx.inject(['tools'], (toolsCtx) => {
+      const registeredNames = new Map<string, string>()
       if (grokTokens !== undefined) {
-        for (const tool of ['x_search', 'video_generate'] as const) {
-          const registered = registeredNames.get(tool)
-          if (registered !== undefined && !preferences.toolEnabled('grok', tool, at)) deny.push(registered)
+        for (const definition of [
+          createXSearchTool({ tokens: grokTokens }),
+          createVideoGenerateTool({ tokens: grokTokens }),
+        ]) {
+          const result = registerWithAlias(toolsCtx.tools, definition)
+          if (result !== undefined) registeredNames.set(definition.name, result.name)
         }
       }
-      if ((codexTokens !== undefined || grokTokens !== undefined)
-        && !(codexTokens !== undefined && preferences.toolEnabled('codex', 'image_generate', at))
-        && !(grokTokens !== undefined && preferences.toolEnabled('grok', 'image_generate', at))) {
-        const registered = registeredNames.get('image_generate')
-        if (registered !== undefined) deny.push(registered)
+      if (codexTokens !== undefined || grokTokens !== undefined) {
+        const result = registerWithAlias(toolsCtx.tools, createImageGenerateTool({
+          imagePool: getImagePool(),
+          ...codexTokens === undefined ? {} : { codexTokens },
+          ...grokTokens === undefined ? {} : { grokTokens },
+          resolveAttachments,
+          resolveLlm: () => ctx.get('llm'),
+          providerEnabled: (provider, createdAt) => preferences.toolEnabled(provider, 'image_generate', createdAt),
+        }))
+        if (result !== undefined) registeredNames.set('image_generate', result.name)
       }
-      if (deny.length) agent.ctx.tools.restrict({ deny })
-      return undefined
+      // Restrictions are scoped to each agent. Keep global definitions registered
+      // so already-open sessions retain both their schemas and execution path.
+      toolsCtx.on('agent/created', ({ agent }) => {
+        const at = agent.session.header.createdAt
+        const deny: string[] = []
+        if (grokTokens !== undefined) {
+          for (const tool of ['x_search', 'video_generate'] as const) {
+            const registered = registeredNames.get(tool)
+            if (registered !== undefined && !preferences.toolEnabled('grok', tool, at)) deny.push(registered)
+          }
+        }
+        if ((codexTokens !== undefined || grokTokens !== undefined)
+          && !(codexTokens !== undefined && preferences.toolEnabled('codex', 'image_generate', at))
+          && !(grokTokens !== undefined && preferences.toolEnabled('grok', 'image_generate', at))) {
+          const registered = registeredNames.get('image_generate')
+          if (registered !== undefined) deny.push(registered)
+        }
+        if (deny.length) agent.ctx.tools.restrict({ deny })
+        return undefined
+      })
     })
-  })
+  }
 }
