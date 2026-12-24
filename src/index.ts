@@ -535,6 +535,16 @@ async function persistQwenCliToken(account: string, session: QwenSession, cliAcc
 }
 
 /**
+ * Distinguishes an account removal from a routing-only change (default
+ * account switch). Both refresh catalogs and caches; only an account removal
+ * drops the read-only quota snapshot.
+ */
+interface AuthChangedOptions {
+  /** Keep the account's quota snapshot even though routing caches refresh. */
+  preserveQuotaSnapshot?: boolean
+}
+
+/**
  * Auth operations behind the `/subscriptions-auth` RPC channel: start/complete
  * OAuth attempts in the background, feed pasted codes, cancel, log out, and
  * answer usage lookups.
@@ -600,7 +610,7 @@ export class SubscriptionsAuthController implements AuthController {
     /** Device-flow attempts (copilot); polled in the background like the loopback flows. */
     private readonly deviceFlows: DeviceFlowManager,
     /** Announces an auth-state change so catalog readers re-query (fires `llm/adapters-updated`). */
-    private readonly onAuthChanged: (provider: ProviderId, account?: string) => void,
+    private readonly onAuthChanged: (provider: ProviderId, account?: string, options?: AuthChangedOptions) => void,
     /** Lazy attachment-store lookup for the `image` endpoint. */
     private readonly resolveAttachments: () => AttachmentStore | undefined,
     /** Usage lookups for providers that expose a usage endpoint. */
@@ -1131,7 +1141,9 @@ export class SubscriptionsAuthController implements AuthController {
 
   async setDefault(provider: ProviderId, account: string): Promise<void> {
     await setDefaultAccount(provider, account)
-    this.onAuthChanged(provider, account)
+    // Switching the default only changes routing. The account and its quota
+    // observation are still valid, so refresh caches but keep the snapshot.
+    this.onAuthChanged(provider, account, { preserveQuotaSnapshot: true })
   }
 }
 
@@ -1250,7 +1262,7 @@ export function apply(ctx: Context, config: Config): void {
     for (const [route, handle] of handles) handle.replace([route])
   }
   const quotaSnapshots = new QuotaSnapshotTracker()
-  const authChanged = (provider: ProviderId, account?: string): void => {
+  const authChanged = (provider: ProviderId, account?: string, options: AuthChangedOptions = {}): void => {
     if (provider === 'codex' || provider === 'grok') imagePool.clear(provider, account)
     // Login, logout, and credential death all pass through here; a copilot
     // auth transition also drops the adapter's captured reasoning replay
@@ -1264,7 +1276,11 @@ export function apply(ctx: Context, config: Config): void {
     // and is ignored, so it cannot revive the deleted account. `account`
     // is always supplied by the auth paths; `undefined` would name every
     // account of the provider, so nothing is removed to avoid collateral loss.
-    if (account !== undefined) quotaSnapshots.remove(provider, account)
+    // A routing-only change (switching the default account) keeps a valid
+    // snapshot.
+    if (!options.preserveQuotaSnapshot && account !== undefined) {
+      quotaSnapshots.remove(provider, account)
+    }
     poolAdapter?.invalidate()
     // Pool membership follows the accounts: re-announce every route so the
     // picker re-queries (the changed provider's own catalog may shift too).
