@@ -38,7 +38,14 @@ export interface QuotaSnapshotEntry {
   stale: boolean
   refreshFailed: boolean
   retryAt?: number
-  /** True only when the status is backed by a fresh, well-formed observation. */
+  /**
+   * True only when `status` is backed by a fresh, well-formed observation of
+   * this account's own usage windows. It is a single-account window summary
+   * for routing hints: any window at or above 100% makes the summary
+   * `unavailable`, but this is NOT proof that every model reachable through
+   * the account is blocked, nor does `available` prove that a particular
+   * model route is usable.
+   */
   exact: boolean
   windows: QuotaSnapshotWindow[]
 }
@@ -122,6 +129,12 @@ function copyWindow(window: QuotaSnapshotWindow): QuotaSnapshotWindow {
   return copy
 }
 
+/**
+ * Derive a single-account window summary. `unavailable` means at least one
+ * reported window is at >= 100%; it does not identify which models are
+ * affected and is not a model-route proof. `available` likewise only means
+ * every reported window is below 100%.
+ */
 function statusOf(windows: QuotaSnapshotWindow[]): QuotaSnapshotStatus {
   if (windows.length === 0) return 'unknown'
   return windows.some(window => window.usedPercent >= 100) ? 'unavailable' : 'available'

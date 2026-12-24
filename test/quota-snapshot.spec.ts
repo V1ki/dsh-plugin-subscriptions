@@ -66,6 +66,24 @@ test('explicitly exhausted windows become unavailable; unknown shapes stay unkno
   }
 })
 
+test('exact is a single-account window summary, not a model-route proof', () => {
+  const tracker = new QuotaSnapshotTracker()
+  tracker.observe('claude', 'mixed-scopes', usage({
+    windows: [
+      { kind: 'session', scope: 'opus', usedPercent: 100 },
+      { kind: 'session', scope: 'sonnet', usedPercent: 20 },
+    ],
+  }), NOW)
+  const [entry] = tracker.getProviderSnapshot('claude', { now: NOW }).entries
+  // Any window at 100% makes the aggregated summary unavailable, even though
+  // the sonnet window is still below capacity. No per-model verdict is exposed.
+  assert.equal(entry?.status, 'unavailable')
+  assert.equal(entry?.exact, true)
+  assert.equal(entry?.windows.find(window => window.scope === 'opus')?.usedPercent, 100)
+  assert.equal(entry?.windows.find(window => window.scope === 'sonnet')?.usedPercent, 20)
+  assert.equal('route' in (entry ?? {}), false)
+})
+
 test('missing, non-finite or future fetchedAt is stale and unknown', () => {
   const tracker = new QuotaSnapshotTracker()
   tracker.observe('glm', 'missing', usage({ fetchedAt: Number.NaN }), Number.NaN)
