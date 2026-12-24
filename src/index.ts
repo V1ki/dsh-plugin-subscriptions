@@ -542,6 +542,8 @@ async function persistQwenCliToken(account: string, session: QwenSession, cliAcc
 interface AuthChangedOptions {
   /** Keep the account's quota snapshot even though routing caches refresh. */
   preserveQuotaSnapshot?: boolean
+  /** Extra caller-known keys (for example the raw alias passed to logout). */
+  forgetQuotaAccounts?: readonly string[]
 }
 
 /**
@@ -646,17 +648,23 @@ export class SubscriptionsAuthController implements AuthController {
     private readonly glmStation: () => 'bigmodel' | 'zai' = () => 'bigmodel',
   ) {}
 
-  prepareReset(account: string, signal: AbortSignal) {
+  async prepareReset(account: string, signal: AbortSignal) {
     if (!this.resetRedemption) throw new BadRequest('Reset redemption unavailable')
-    return this.resetRedemption.prepare(account, AbortSignal.any([signal, AbortSignal.timeout(20_000)]))
+    const canonical = await resolveAccountKey('codex', account)
+    return this.resetRedemption.prepare(canonical, AbortSignal.any([signal, AbortSignal.timeout(20_000)]))
   }
 
   async consumeReset(account: string, ticket: string, signal: AbortSignal): Promise<ResetConsumeOutcome> {
     if (!this.resetRedemption) throw new BadRequest('Reset redemption unavailable')
-    return this.resetRedemption.redeem(account, ticket, AbortSignal.any([signal, AbortSignal.timeout(20_000)]))
+    const canonical = await resolveAccountKey('codex', account)
+    return this.resetRedemption.redeem(canonical, ticket, AbortSignal.any([signal, AbortSignal.timeout(20_000)]))
   }
 
-  usage(provider: ProviderId, account: string, signal: AbortSignal, force = false, resetPoolHealth = true): Promise<ProviderUsage> {
+  async usage(provider: ProviderId, account: string, signal: AbortSignal, force = false, resetPoolHealth = true): Promise<ProviderUsage> {
+    // Snapshot observations and cache invalidations are keyed by the
+    // canonical account key, never by a caller-supplied alias. Resolving here
+    // keeps observe()/remove()/onUsageForced on the same key.
+    account = await resolveAccountKey(provider, account)
     if (force && resetPoolHealth) this.onUsageForced?.(provider, account)
     const fetcher = this.usageFetchers[provider]
     if (fetcher === undefined) return Promise.resolve({ supported: false })
@@ -1117,8 +1125,9 @@ export class SubscriptionsAuthController implements AuthController {
   async logout(provider: ProviderId, account: string, revoke = false): Promise<void | string> {
     void this.cancel(provider)
     let warning: string | undefined
+    const requested = account
+    account = await resolveAccountKey(provider, account)
     if (provider === 'google-ai-ultra') {
-      account = await resolveAccountKey(provider, account)
       const session = await getAccountSession(provider, account)
       if (session) {
         if (revoke) {
@@ -1135,15 +1144,19 @@ export class SubscriptionsAuthController implements AuthController {
       await deleteAccountSession(provider, account)
     }
     this.lastError.delete(provider)
-    this.onAuthChanged(provider, account)
+    // Aliases used to be accepted by observe()/logout directly, so forget the
+    // caller's raw key as well as the canonical one it resolves to.
+    this.onAuthChanged(provider, account,
+      requested === account ? undefined : { forgetQuotaAccounts: [requested] })
     return warning
   }
 
   async setDefault(provider: ProviderId, account: string): Promise<void> {
-    await setDefaultAccount(provider, account)
+    const canonical = await resolveAccountKey(provider, account)
+    await setDefaultAccount(provider, canonical)
     // Switching the default only changes routing. The account and its quota
     // observation are still valid, so refresh caches but keep the snapshot.
-    this.onAuthChanged(provider, account, { preserveQuotaSnapshot: true })
+    this.onAuthChanged(provider, canonical, { preserveQuotaSnapshot: true })
   }
 }
 
@@ -1277,9 +1290,11 @@ export function apply(ctx: Context, config: Config): void {
     // is always supplied by the auth paths; `undefined` would name every
     // account of the provider, so nothing is removed to avoid collateral loss.
     // A routing-only change (switching the default account) keeps a valid
-    // snapshot.
+    // snapshot; logout also forgets the raw key the caller named.
     if (!options.preserveQuotaSnapshot && account !== undefined) {
-      quotaSnapshots.remove(provider, account)
+      for (const key of new Set([account, ...(options.forgetQuotaAccounts ?? [])])) {
+        quotaSnapshots.remove(provider, key)
+      }
     }
     poolAdapter?.invalidate()
     // Pool membership follows the accounts: re-announce every route so the
@@ -1394,6 +1409,11 @@ export function apply(ctx: Context, config: Config): void {
             isPermanent: isCodexPermanentRefreshError,
           }),
           onAccountRemoved: account => { authChanged('codex', account) },
+          // A Codex save can upgrade an email-fallback key to the stable user
+          // key; snapshots (and other caches) keyed by the old key are stale.
+          onAccountKeyChanged: (previous, account) => {
+            authChanged('codex', previous, { forgetQuotaAccounts: [account] })
+          },
         })
         codexTokens = tokens
         accountTokens.set('codex', tokens as AccountTokenManager<StoredSession>)
