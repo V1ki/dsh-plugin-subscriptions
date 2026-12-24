@@ -84,6 +84,55 @@ test('exact is a single-account window summary, not a model-route proof', () => 
   assert.equal('route' in (entry ?? {}), false)
 })
 
+test('plain scope and label text is preserved', () => {
+  const tracker = new QuotaSnapshotTracker()
+  tracker.observe('claude', 'a', usage({
+    windows: [
+      { kind: 'session', scope: 'opus', label: '5h', usedPercent: 10 },
+      { kind: 'other', scope: 'gpt-5.1', label: 'Code review', usedPercent: 20 },
+      { kind: 'weekly', scope: 'team:primary', label: 'weekly', usedPercent: 30 },
+    ],
+  }), NOW)
+  const windows = tracker.getProviderSnapshot('claude', { now: NOW }).entries[0]?.windows ?? []
+  assert.deepEqual(windows.map(window => [window.scope, window.label]), [
+    ['opus', '5h'],
+    ['gpt-5.1', 'Code review'],
+    ['team:primary', 'weekly'],
+  ])
+})
+
+test('unsafe or secret-shaped scope and label are omitted without dropping the window', () => {
+  const unsafe = [
+    'ops\nnext',
+    'ops\u0007bell',
+    'a'.repeat(65),
+    'sk-proj-SECRET1234567890',
+    'Bearer eyJhbGciOiJIUzI1NiJ9.payload.signature',
+    'person@example.com',
+    'https://example.com/path?token=SECRET',
+    '0123456789abcdef0123456789abcdef',
+    'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature',
+    ' leading',
+    'trailing ',
+  ]
+  const windows = unsafe.flatMap((value, index) => [
+    { kind: 'session' as const, scope: value, usedPercent: index },
+    { kind: 'session' as const, label: value, usedPercent: index + 0.5 },
+  ])
+  const tracker = new QuotaSnapshotTracker()
+  tracker.observe('claude', 'unsafe-text', usage({ windows }), NOW)
+  const snapshot = tracker.getProviderSnapshot('claude', { now: NOW })
+  const entry = snapshot.entries[0]
+  assert.equal(entry?.windows.length, windows.length)
+  for (const window of entry?.windows ?? []) {
+    assert.equal(window.scope, undefined)
+    assert.equal(window.label, undefined)
+  }
+  assert.deepEqual(entry?.windows.map(window => window.usedPercent), windows.map(window => window.usedPercent))
+  assert.equal(JSON.stringify(snapshot).includes('SECRET'), false)
+  assert.equal(JSON.stringify(snapshot).includes('person@example.com'), false)
+})
+
 test('missing, non-finite or future fetchedAt is stale and unknown', () => {
   const tracker = new QuotaSnapshotTracker()
   tracker.observe('glm', 'missing', usage({ fetchedAt: Number.NaN }), Number.NaN)

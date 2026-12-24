@@ -85,8 +85,31 @@ function finiteNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
 
+/** Bound on sanitized `scope`/`label` text; longer values are dropped. */
+const SAFE_TEXT_MAX_LENGTH = 64
+/** Whitelist for non-sensitive descriptive text (no controls, `@`, `%`, `?`, `#`, `=`...). */
+const SAFE_TEXT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/ -]*$/
+const SAFE_TEXT_DENY: readonly RegExp[] = [
+  /^sk-/i, // API-key-shaped prefix
+  /^(?:bearer|basic)\b/i, // authorization-scheme-shaped text
+  /:\/\//, // URL
+  /[0-9a-f]{24,}/i, // long hex strings (opaque ids/tokens)
+  /^[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\./, // JWT-shaped text
+]
+
+/**
+ * Whitelist-sanitize optional descriptive text (`scope`, `label`). Anything
+ * that does not look like a short, plain identifier is omitted; the window
+ * itself is still kept. Never trims or redacts in place: either the value is
+ * plainly safe or it is not exposed at all.
+ */
 function safeText(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length > 0 ? value : undefined
+  if (typeof value !== 'string') return undefined
+  if (value.length === 0 || value.length > SAFE_TEXT_MAX_LENGTH) return undefined
+  if (value !== value.trim()) return undefined
+  if (!SAFE_TEXT_PATTERN.test(value)) return undefined
+  if (SAFE_TEXT_DENY.some(pattern => pattern.test(value))) return undefined
+  return value
 }
 
 /** Opaque, deterministic account key; output never contains the raw account. */
