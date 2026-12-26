@@ -1,4 +1,4 @@
-import { useEffect, useReducer, useRef, useState } from 'react'
+import { useCallback, useEffect, useReducer, useRef, useState } from 'react'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-api-remotes/client'
 import type { ClearResult } from '../usage/service.js'
 import type { TrackedProvider } from '../usage/usage-schema.js'
@@ -12,6 +12,7 @@ import {
   initialUsageDashboardState,
   usageDashboardReducer,
   type ClearConfirmState,
+  type DistributionMode,
   type ProviderFilter,
   type UsageDashboardAction,
   type UsageDashboardState,
@@ -111,6 +112,16 @@ export function UsageDashboardView({ state, t, onAction, onOpenClear, embedded =
     }
     onAction({ type: 'account', account: raw })
   }
+
+  const handleSelectDate = useCallback(
+    (date?: string) => onAction(date === undefined ? { type: 'selectDate' } : { type: 'selectDate', date }),
+    [onAction],
+  )
+
+  const handleDistributionMode = useCallback(
+    (mode: DistributionMode) => onAction({ type: 'distribution', mode }),
+    [onAction],
+  )
 
   const summary = response?.summary
   const hasVisibleUsage = response !== undefined && (
@@ -388,7 +399,7 @@ export function UsageDashboardView({ state, t, onAction, onOpenClear, embedded =
             <UsageHeatmap
               days={response.heatmap}
               {...state.selectedDate === undefined ? {} : { selectedDate: state.selectedDate }}
-              onSelectDate={date => onAction(date === undefined ? { type: 'selectDate' } : { type: 'selectDate', date })}
+              onSelectDate={handleSelectDate}
               t={t}
             />
 
@@ -398,8 +409,8 @@ export function UsageDashboardView({ state, t, onAction, onOpenClear, embedded =
               models={response.models}
               providerBreakdown={response.providerBreakdown}
               distributionMode={state.distributionMode}
-              onDistributionMode={mode => onAction({ type: 'distribution', mode })}
-              onSelectDate={date => onAction({ type: 'selectDate', date })}
+              onDistributionMode={handleDistributionMode}
+              onSelectDate={handleSelectDate}
               t={t}
             />
 

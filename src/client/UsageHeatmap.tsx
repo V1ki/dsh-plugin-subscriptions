@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { memo, useCallback, useMemo, useState, type FocusEvent, type MouseEvent } from 'react'
 import type { TrackedProvider } from '../usage/usage-schema.js'
 import type { DashboardDailyBucket } from '../usage/usage-dashboard.js'
 import {
@@ -17,9 +17,145 @@ interface Props {
   t: Translate
 }
 
+type HeatmapGridData = ReturnType<typeof buildHeatmapWeeks>
+
 const WEEKDAY_LABELS: readonly string[] = ['', 'Mon', '', 'Wed', '', 'Fri', '']
 
-export function UsageHeatmap({ days, selectedDate, onSelectDate, t }: Props) {
+function getCellDate(target: EventTarget | null): string | undefined {
+  if (target === null || typeof (target as Element).closest !== 'function') return undefined
+  const button = (target as Element).closest('button[data-date]')
+  return button?.getAttribute('data-date') ?? undefined
+}
+
+interface HeatmapGridProps {
+  grid: HeatmapGridData
+  selectedDate?: string
+  onHoverDate: (date: string | undefined) => void
+  onLeaveDate: (date: string) => void
+  onSelectDate: (date?: string) => void
+  t: Translate
+}
+
+const HeatmapGrid = memo(function HeatmapGrid({
+  grid,
+  selectedDate,
+  onHoverDate,
+  onLeaveDate,
+  onSelectDate,
+  t,
+}: HeatmapGridProps) {
+  const monthByCol = useMemo(() => {
+    const map = new Map<number, string>()
+    for (const entry of grid.monthLabels) map.set(entry.col, entry.label)
+    return map
+  }, [grid.monthLabels])
+
+  const handleMouseOver = useCallback((event: MouseEvent<HTMLDivElement>) => {
+    const date = getCellDate(event.target)
+    if (date !== undefined) onHoverDate(date)
+  }, [onHoverDate])
+
+  const handleMouseOut = useCallback((event: MouseEvent<HTMLDivElement>) => {
+    const date = getCellDate(event.target)
+    if (date !== undefined && getCellDate(event.relatedTarget) === undefined) {
+      onLeaveDate(date)
+    }
+  }, [onLeaveDate])
+
+  const handleMouseLeave = useCallback(() => {
+    onHoverDate(undefined)
+  }, [onHoverDate])
+
+  const handleFocus = useCallback((event: FocusEvent<HTMLDivElement>) => {
+    const date = getCellDate(event.target)
+    if (date !== undefined) onHoverDate(date)
+  }, [onHoverDate])
+
+  const handleBlur = useCallback((event: FocusEvent<HTMLDivElement>) => {
+    const date = getCellDate(event.target)
+    if (date !== undefined && getCellDate(event.relatedTarget) === undefined) {
+      onLeaveDate(date)
+    }
+  }, [onLeaveDate])
+
+  const handleClick = useCallback((event: MouseEvent<HTMLDivElement>) => {
+    const date = getCellDate(event.target)
+    if (date !== undefined) onSelectDate(selectedDate === date ? undefined : date)
+  }, [onSelectDate, selectedDate])
+
+  return (
+    <div className="dsh-usage-heatmap-scroll">
+      <div className="dsh-usage-heatmap-inner">
+        <div
+          className="dsh-usage-heatmap-months"
+          style={{ gridTemplateColumns: `repeat(${grid.weeks.length}, 14px)` }}
+          aria-hidden="true"
+        >
+          {grid.weeks.map((_, col) => (
+            <span key={col} className="dsh-usage-heatmap-month-label">
+              {monthByCol.get(col) ?? ''}
+            </span>
+          ))}
+        </div>
+        <div className="dsh-usage-heatmap-matrix">
+          <div className="dsh-usage-heatmap-weekdays" aria-hidden="true">
+            {WEEKDAY_LABELS.map((label, idx) => (
+              <span key={idx}>{label}</span>
+            ))}
+          </div>
+          <div
+            className="dsh-usage-heatmap-weeks"
+            role="grid"
+            aria-label={t('usageHeatmapTitle')}
+            onMouseOver={handleMouseOver}
+            onMouseOut={handleMouseOut}
+            onMouseLeave={handleMouseLeave}
+            onFocus={handleFocus}
+            onBlur={handleBlur}
+            onClick={handleClick}
+          >
+            {grid.weeks.map((week, col) => (
+              <div key={col} className="dsh-usage-heatmap-col" role="row">
+                {week.map((cell, row) => {
+                  if (cell.date === undefined || cell.bucket === undefined) {
+                    return (
+                      <span
+                        key={row}
+                        className="dsh-usage-heat-cell"
+                        data-empty="true"
+                        aria-hidden="true"
+                      />
+                    )
+                  }
+                  const date = cell.date
+                  const total = cell.bucket.totalTokens
+                  const isSelected = selectedDate === date
+                  const label = total > 0
+                    ? `${date}: ${t('usageTokens', { count: formatTokens(total) })}`
+                    : `${date}: ${t('usageHeatmapEmptyDay')}`
+                  return (
+                    <button
+                      key={date}
+                      type="button"
+                      className="dsh-usage-heat-cell"
+                      data-date={date}
+                      data-level={cell.level}
+                      aria-label={label}
+                      aria-pressed={isSelected}
+                      title={label}
+                    />
+                  )
+                })}
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+})
+
+export const UsageHeatmap = memo(function UsageHeatmap({ days, selectedDate, onSelectDate, t }: Props) {
   const [hoveredDate, setHoveredDate] = useState<string | undefined>(undefined)
 
   const grid = useMemo(() => buildHeatmapWeeks(days), [days])
@@ -44,14 +180,16 @@ export function UsageHeatmap({ days, selectedDate, onSelectDate, t }: Props) {
     return { activeDays, avgPerActiveDay: activeDays > 0 ? Math.round(sum / activeDays) : 0, peak }
   }, [days])
 
+  const handleHoverDate = useCallback((date: string | undefined) => {
+    setHoveredDate(date)
+  }, [])
+
+  const handleLeaveDate = useCallback((date: string) => {
+    setHoveredDate(current => (current === date ? undefined : current))
+  }, [])
+
   const inspectedDate = selectedDate ?? hoveredDate
   const inspected = inspectedDate !== undefined ? byDate.get(inspectedDate) : undefined
-
-  const monthByCol = useMemo(() => {
-    const map = new Map<number, string>()
-    for (const entry of grid.monthLabels) map.set(entry.col, entry.label)
-    return map
-  }, [grid.monthLabels])
 
   return (
     <section className="dsh-usage-card" aria-label={t('usageHeatmapTitle')}>
@@ -74,68 +212,14 @@ export function UsageHeatmap({ days, selectedDate, onSelectDate, t }: Props) {
       </div>
 
       <div className="dsh-usage-heatmap-body">
-        <div className="dsh-usage-heatmap-scroll">
-          <div className="dsh-usage-heatmap-inner">
-            <div
-              className="dsh-usage-heatmap-months"
-              style={{ gridTemplateColumns: `repeat(${grid.weeks.length}, 14px)` }}
-              aria-hidden="true"
-            >
-              {grid.weeks.map((_, col) => (
-                <span key={col} className="dsh-usage-heatmap-month-label">
-                  {monthByCol.get(col) ?? ''}
-                </span>
-              ))}
-            </div>
-            <div className="dsh-usage-heatmap-matrix">
-              <div className="dsh-usage-heatmap-weekdays" aria-hidden="true">
-                {WEEKDAY_LABELS.map((label, idx) => (
-                  <span key={idx}>{label}</span>
-                ))}
-              </div>
-              <div className="dsh-usage-heatmap-weeks" role="grid" aria-label={t('usageHeatmapTitle')}>
-                {grid.weeks.map((week, col) => (
-                  <div key={col} className="dsh-usage-heatmap-col" role="row">
-                    {week.map((cell, row) => {
-                      if (cell.date === undefined || cell.bucket === undefined) {
-                        return (
-                          <span
-                            key={row}
-                            className="dsh-usage-heat-cell"
-                            data-empty="true"
-                            aria-hidden="true"
-                          />
-                        )
-                      }
-                      const date = cell.date
-                      const total = cell.bucket.totalTokens
-                      const isSelected = selectedDate === date
-                      const label = total > 0
-                        ? `${date}: ${t('usageTokens', { count: formatTokens(total) })}`
-                        : `${date}: ${t('usageHeatmapEmptyDay')}`
-                      return (
-                        <button
-                          key={date}
-                          type="button"
-                          className="dsh-usage-heat-cell"
-                          data-level={cell.level}
-                          aria-label={label}
-                          aria-pressed={isSelected}
-                          title={label}
-                          onMouseEnter={() => setHoveredDate(date)}
-                          onMouseLeave={() => setHoveredDate(current => (current === date ? undefined : current))}
-                          onFocus={() => setHoveredDate(date)}
-                          onBlur={() => setHoveredDate(current => (current === date ? undefined : current))}
-                          onClick={() => onSelectDate(isSelected ? undefined : date)}
-                        />
-                      )
-                    })}
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-        </div>
+        <HeatmapGrid
+          grid={grid}
+          {...selectedDate === undefined ? {} : { selectedDate }}
+          onHoverDate={handleHoverDate}
+          onLeaveDate={handleLeaveDate}
+          onSelectDate={onSelectDate}
+          t={t}
+        />
 
         <aside className="dsh-usage-day-inspector" aria-live="polite">
           {inspected !== undefined ? (
@@ -240,4 +324,4 @@ export function UsageHeatmap({ days, selectedDate, onSelectDate, t }: Props) {
       </div>
     </section>
   )
-}
+})
