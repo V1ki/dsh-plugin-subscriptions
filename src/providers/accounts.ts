@@ -135,6 +135,12 @@ export interface AccountTokenManagerOptions<S extends TimedSession> {
   makeOptions: (account: string) => Omit<TokenManagerOptions<S>, 'load' | 'save' | 'remove' | 'onRemoved' | 'displayName'>
   /** Called after a permanent refresh failure deleted one account's session. */
   onAccountRemoved?: (account: string) => void
+  /**
+   * Called after a save moved an account to a canonical key (for example
+   * Codex's email fallback upgrading to the stable user key). Caches and
+   * observations keyed by `previous` are now stale.
+   */
+  onAccountKeyChanged?: (previous: string, account: string) => void
   /** Store backend; defaults to the durable auth store. */
   io?: AccountStoreIo<S>
 }
@@ -215,9 +221,11 @@ export class AccountTokenManager<S extends TimedSession> {
             // Move the binding as well as the cache entry: logout can delete
             // aliases, so callbacks must not keep relying on the old key.
             // Retain the manager itself to preserve its in-flight refresh.
+            const previous = boundAccount
             this.managers.set(canonical, manager!)
-            if (this.managers.get(boundAccount) === manager) this.managers.delete(boundAccount)
+            if (this.managers.get(previous) === manager) this.managers.delete(previous)
             boundAccount = canonical
+            this.options.onAccountKeyChanged?.(previous, canonical)
           }
         },
         remove: attempted => io.remove(boundAccount, attempted),
