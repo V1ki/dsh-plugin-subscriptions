@@ -18,7 +18,8 @@ import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 // Type-only: pulls the locale plugin's Context merge (ctx.locale).
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 // Type-only: the slash-command registry contract (the /fast contribution).
-import type { CommandUiContract } from '@deepseek-ai/dsh-client-ui-commands/client'
+// DSH 0.4 moved CommandUiContract to dsh-client-commands; ui-commands re-exports it.
+import type { CommandUiContract } from '@deepseek-ai/dsh-client-commands/client'
 // `.js` extension: this package's tsconfig lacks the reference repo's
 // allowImportingTsExtensions/rewriteRelativeImportExtensions pair; under
 // nodenext the .js specifier resolves to the .tsx source (see README note).

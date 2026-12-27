@@ -1,5 +1,5 @@
 packageExtensions:
-  '@deepseek-ai/dsh-client-store@0.3.0-rc.1':
+  '@deepseek-ai/dsh-client-store@0.4.0-rc.1':
     dependencies:
       'zustand': '~4.5.7'
       'immer': '^10.1.1'
