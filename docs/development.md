@@ -6,10 +6,10 @@ Build, test, compatibility policy, UI regression verification, release automatio
 
 ## DSH host compatibility and peer-range policy
 
-- Development and tests use DSH `0.3.0-rc.1`, Cordis `4.2.0`, Schemastery `3.20.0`, and React `19.3.1`. Use Node 24.22.3 or later in the 24.x line and `pnpm@10.26.2`.
+- Development and tests use DSH `0.4.0-rc.1`, Cordis `4.3.0`, Schemastery `3.21.0`, and React `19.3.1`. Use Node 24.22.3 or later in the 24.x line and `pnpm@10.26.2`.
 - The minimum DSH version remains `0.2.0-rc.2`. All five DSH peers share this range.
   ```
-  >=0.2.0-rc.2 || >=0.2.1-0 || >=0.2.2-0 || >=0.2.3-0 || >=0.3.0-0
+  >=0.2.0-rc.2 || >=0.2.1-0 || >=0.2.2-0 || >=0.2.3-0 || >=0.3.0-0 || >=0.4.0-0
   ```
   DSH app-boot uses `includePrerelease: true`. npm excludes prerelease lines by default unless the range explicitly includes them. Add the corresponding `-0` comparator to each DSH peer when supporting a new prerelease line and update `test/dsh-compatibility.spec.ts`, which exercises both modes. The plugin omits `engines.dsh` so the host checks the peer ranges.
 - **Host bundle metadata**: `package.json` declares `dsh.bundle.patch` pointing to `cordis.patch.yml` (Node half self-activation) and `dsh.client` (`platform: "web"`, injecting `@deepseek-ai/dsh-client-ui-renderer`, `@deepseek-ai/dsh-client-ui-settings`, and `@deepseek-ai/dsh-client-locale`).
@@ -58,7 +58,7 @@ When developing against a linked local checkout in `dsh web`, both frontend and 
 
 Nine standalone browser scripts under `test/*-browser.mjs` bundle React fixtures via the installed `rolldown` package and drive headless Chromium completely offline (no live DSH server, no real accounts or credentials).
 
-DSH 0.3 provides UI components through its browser entry. Unit and browser tests use `test/host-primitives.cjs` to load the published client factories. The installed plugin uses the host module loader.
+DSH 0.4 provides UI components through its browser entry. Unit and browser tests use `test/host-primitives.cjs` to load the published client factories. The installed plugin uses the host module loader.
 
 Point `PLAYWRIGHT_PATH` to a local Playwright package directory (optionally set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` to use a custom Chromium binary):
 

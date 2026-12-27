@@ -1,4 +1,4 @@
-// DSH 0.3 publishes the browser components as a set of module factories.
+// DSH 0.4 publishes the browser components as a set of module factories.
 // Collect those factories before materializing them with the test renderer's React.
 const modules = new Map([
   ['react', require('react')],

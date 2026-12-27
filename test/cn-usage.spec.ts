@@ -158,6 +158,26 @@ const glmSession: GlmSession = {
 }
 
 test('glm usage: credit windows, plan, and available reset cards', async () => {
+  // Dashboard timestamps omit a zone and are interpreted as Beijing time.
+  // Keep expiry fixtures relative so the filter for unexpired cards stays green.
+  const formatBeijing = (ms: number): string => {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Shanghai',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(new Date(ms))
+    const value = (type: Intl.DateTimeFormatPartTypes) => parts.find(part => part.type === type)?.value ?? ''
+    return `${value('year')}-${value('month')}-${value('day')} ${value('hour')}:${value('minute')}:${value('second')}`
+  }
+  const fiveHourExpireMs = Date.now() + 30 * 24 * 60 * 60_000
+  const weekExpireMs = Date.now() + 45 * 24 * 60 * 60_000
+  const fiveHourExpire = formatBeijing(fiveHourExpireMs)
+  const weekExpire = formatBeijing(weekExpireMs)
   const { fetchFn, headers, redirects } = stubFetch({
     [GLM_LIMIT]: [{
       status: 200,
@@ -180,10 +200,10 @@ test('glm usage: credit windows, plan, and available reset cards', async () => {
         success: true,
         data: {
           fiveHourResets: [
-            { recordId: 11, resetType: 'FIVE_HOUR', expireTime: '2026-12-20 23:59:59', available: true },
-            { recordId: 12, resetType: 'FIVE_HOUR', expireTime: '2026-12-20 23:59:59', status: 'consumed' },
+            { recordId: 11, resetType: 'FIVE_HOUR', expireTime: fiveHourExpire, available: true },
+            { recordId: 12, resetType: 'FIVE_HOUR', expireTime: fiveHourExpire, status: 'consumed' },
           ],
-          weekResets: [{ id: 21, expireTime: '2026-12-25 23:59:59' }],
+          weekResets: [{ id: 21, expireTime: weekExpire }],
         },
       },
     }],
@@ -196,7 +216,7 @@ test('glm usage: credit windows, plan, and available reset cards', async () => {
   ])
   assert.equal(usage.windows?.[0]?.resetsAt, 1787563232239)
   assert.deepEqual(usage.resetCredits?.map(card => card.id), ['11', '21'])
-  assert.equal(usage.resetCredits?.[0]?.expiresAt, Date.parse('2026-12-20T23:59:59+08:00'))
+  assert.equal(usage.resetCredits?.[0]?.expiresAt, Date.parse(`${fiveHourExpire.replace(' ', 'T')}+08:00`))
   // The official client sends the minted key bare, without a Bearer prefix.
   assert.equal(headers(GLM_LIMIT)[0]?.authorization, 'kid.secret')
   assert.deepEqual(redirects(GLM_LIMIT), ['error'])
