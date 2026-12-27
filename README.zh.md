@@ -36,9 +36,9 @@
 
 ![推理等级选择器](https://raw.githubusercontent.com/V1ki/dsh-plugin-subscriptions/main/docs/images/model-effort.png)
 
-目录声明了 fast tier 的 Codex 模型会在输入框工具行提供**速度**开关（标准 / 快速，`service_tier: priority`）和 `/fast` 斜杠命令。Claude Opus 5.5、Fable 5.2、Mythos 5.2 与 Opus 5 也提供同一开关，对应 Claude 快速模式（`speed: "fast"`），从 usage credits 扣费。选择按底层模型跨切换和重启记住；Codex 子代理遵循 **编辑模型列表** 中各自模型的**子代理默认速度**（Claude 子代理默认保持标准速度），除非在该子会话内显式覆盖：
+目录声明了 fast tier 的 Codex 模型会在输入框工具行提供闪电图标**速度**开关（空心 = 标准，实心 = 快速，`service_tier: priority`）和 `/fast` 斜杠命令。Claude Opus 5.5、Fable 5.2、Mythos 5.2 与 Opus 5 也提供同一开关，对应 Claude 快速模式（`speed: "fast"`），从 usage credits 扣费。点击直接切换档位；悬停或聚焦显示当前速度。选择按底层模型跨切换和重启记住；Codex 子代理遵循 **编辑模型列表** 中各自模型的**子代理默认速度**（Claude 子代理默认保持标准速度），除非在该子会话内显式覆盖：
 
-![速度开关及其标准/快速菜单](https://raw.githubusercontent.com/V1ki/dsh-plugin-subscriptions/main/docs/images/speed-toggle.png)
+![输入框闪电图标速度开关（标准 / 快速）](https://raw.githubusercontent.com/V1ki/dsh-plugin-subscriptions/main/docs/images/speed-toggle.png)
 
 输入框下方的统计行会显示当前订阅模型对应服务商的紧凑**订阅用量**胶囊（切换至非订阅模型时自动隐藏）。点击可展开查看所有已登录服务商及账号（默认账号带星标）、重置时间、数据过期状态与 Codex credits 余额。**设置 → 订阅** 中的**状态栏额度显示**（仅显示当前订阅 / 不显示）、**额度百分比**（已用 / 剩余）与 **左侧边栏入口**（显示 / 不显示）均保存在浏览器本地并在同源标签页间同步，与设置页共享连接内内存缓存而不额外增加上游轮询；关闭侧边栏入口只隐藏那一行，页面与设置分区照常保留，可用同一张卡片里的 **打开用量看板** 回到看板 —— 缓存与刷新机制详见 [用量追踪与看板](docs/usage-tracking.zh.md)。
 

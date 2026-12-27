@@ -79,6 +79,8 @@ export type SpeedSelectProps = PropsRuntime<'conversation.input.right'>
   & Partial<SpeedSelectInjected>
   & Partial<PropsLocale<'settings.subscriptions'>>
 
+type Translate = (key: SubscriptionsKey, params?: Record<string, unknown>) => string
+
 /**
  * The `loadSpeed` half of the inject face: the plugin's own speed state plus
  * the host's current model selection (the visibility gate). A model-RPC
@@ -138,11 +140,9 @@ export function createSpeedSetter(
 }
 
 /** English-dictionary fallback for a missing inject `t` (standalone renders). */
-function fallbackTranslate(key: SubscriptionsKey): string {
-  return en[key]
+function fallbackTranslate(key: SubscriptionsKey, params?: Record<string, unknown>): string {
+  return en[key].replace(/\{(\w+)\}/g, (_, name: string) => String(params?.[name] ?? `{${name}}`))
 }
-
-const TIERS: readonly SpeedTier[] = ['standard', 'fast']
 
 /** Locale key describing one tier; Claude fast mode bills usage credits, so it says so. */
 export function fastDescriptionKey(tier: SpeedTier, provider: string | undefined): SubscriptionsKey {
@@ -150,29 +150,38 @@ export function fastDescriptionKey(tier: SpeedTier, provider: string | undefined
   return provider === 'claude' ? 'speedFastDescriptionClaude' : 'speedFastDescription'
 }
 
+/** Localized name of one speed tier. */
+export function speedTierName(tier: SpeedTier, translate: Translate): string {
+  return translate(tier === 'fast' ? 'speedFast' : 'speedStandard')
+}
+
 /**
- * The composer Speed control: a trigger reading `速度 · 快速`/`速度 · 标准`
- * that opens a two-row menu (standard/fast with descriptions, check mark on
- * the current tier). Mount and every open reload the host state so a model
- * switch made since the last open self-corrects.
+ * Hover/focus tooltip for the lightning toggle: "Current speed: Standard"
+ * / "当前速度：标准". Updates with the tier immediately after a click.
  */
+export function speedCurrentLabel(tier: SpeedTier, translate: Translate): string {
+  return translate('speedCurrent', { tier: speedTierName(tier, translate) })
+}
+
+/** The opposite of the current tier — one click flips Standard ↔ Fast. */
+export function nextSpeedTier(tier: SpeedTier): SpeedTier {
+  return tier === 'fast' ? 'standard' : 'fast'
+}
+
 /** How often the control re-reads the host state (model switches arrive only by asking). */
 const POLL_INTERVAL_MS = 3000
 
 /**
- * The composer Speed control: a trigger reading `速度 · 快速`/`速度 · 标准`
- * that opens a two-row menu (standard/fast with descriptions, check mark on
- * the current tier). The host pushes nothing on a model switch, so the
- * control re-reads on a slow poll with a single-flight guard; a failed read
- * keeps the last known state, so a transient RPC failure can never lock the
- * toggle away (the earlier mount-only load had no recovery path).
+ * Compact lightning-bolt Speed toggle: hollow = Standard, filled = Fast.
+ * One click flips the tier directly (no menu). Hover and keyboard focus show
+ * the current speed via `title` / `aria-label`. The host pushes nothing on a
+ * model switch, so the control re-reads on a slow poll with a single-flight
+ * guard; a failed read keeps the last known state.
  */
 export function SpeedSelect({ loadSpeed, setSpeed, t }: SpeedSelectProps) {
-  const translate = t ?? fallbackTranslate
+  const translate: Translate = t ?? fallbackTranslate
   const [state, setState] = useState<SpeedSelectState | null>(null)
-  const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
-  const rootRef = useRef<HTMLDivElement | null>(null)
   // The inject face may be re-evaluated (new callback identities) on re-render;
   // the poll effect mounts once and reads through this ref, so identity churn
   // neither resets the interval nor multiplies in-flight loads.
@@ -210,121 +219,103 @@ export function SpeedSelect({ loadSpeed, setSpeed, t }: SpeedSelectProps) {
     }
   }, [])
 
-  useEffect(() => {
-    if (!open) return
-    const closeOutside = (event: MouseEvent): void => {
-      if (!rootRef.current?.contains(event.target as Node)) setOpen(false)
-    }
-    document.addEventListener('mousedown', closeOutside)
-    return () => { document.removeEventListener('mousedown', closeOutside) }
-  }, [open])
-
   if (loadSpeed === undefined || setSpeed === undefined || state === null || !state.visible) {
     return null
   }
 
-  const choose = (tier: SpeedTier): void => {
+  const toggle = (): void => {
     if (busy) return
-    if (tier === state.tier) {
-      setOpen(false)
-      return
-    }
+    const next = nextSpeedTier(state.tier)
+    const previous = state.tier
+    // Flip the icon and tooltip immediately; revert if the write fails.
+    setState({ ...state, tier: next })
     setBusy(true)
-    void setSpeed(tier, state.model).then((ok) => {
+    void setSpeed(next, state.model).then((ok) => {
       if (!mounted.current) return
       setBusy(false)
-      if (ok) setOpen(false)
+      if (!ok) setState(current => current === null ? current : { ...current, tier: previous })
       void refresh() // Read the currently selected model, even when the save concerned another.
-    }, () => { if (mounted.current) { setBusy(false); void refresh() } })
+    }, () => {
+      if (!mounted.current) return
+      setBusy(false)
+      setState(current => current === null ? current : { ...current, tier: previous })
+      void refresh()
+    })
   }
-
-  const show = (): void => {
-    setOpen(true)
-    void refresh()
-  }
-
-  const tierName = (tier: SpeedTier): string =>
-    translate(tier === 'fast' ? 'speedFast' : 'speedStandard')
-  const tierDescription = (tier: SpeedTier): string =>
-    translate(fastDescriptionKey(tier, state.provider))
-  const triggerLabel = `${translate('speed')} · ${tierName(state.tier)}`
 
   return (
-    <div
-      ref={rootRef}
-      className="dsh-subscription-speed"
-      style={styles.root}
-      onKeyDown={(event) => {
-        if (event.key === 'Escape' && open) {
-          event.preventDefault()
-          setOpen(false)
-        }
-      }}
-    >
+    <SpeedToggleButton
+      tier={state.tier}
+      busy={busy}
+      onToggle={toggle}
+      t={translate}
+    />
+  )
+}
+
+/** Props for the lightning Speed control once a fast-capable model is known. */
+export interface SpeedToggleButtonProps {
+  tier: SpeedTier
+  busy?: boolean
+  onToggle: () => void
+  t: Translate
+}
+
+/**
+ * Compact lightning-bolt control: hollow = Standard, filled = Fast. One click
+ * calls `onToggle`; hover/focus expose the localized current-speed tooltip.
+ */
+export function SpeedToggleButton({ tier, busy = false, onToggle, t }: SpeedToggleButtonProps) {
+  const fast = tier === 'fast'
+  const label = speedCurrentLabel(tier, t)
+  return (
+    <div className="dsh-subscription-speed" style={styles.root}>
       <style>{subscriptionChromeCss}</style>
-      {open && (
-        <div style={styles.menu} role="menu" aria-label={translate('speed')}>
-          {TIERS.map(tier => (
-            <button
-              key={tier}
-              type="button"
-              role="menuitemradio"
-              aria-checked={tier === state.tier}
-              style={styles.item}
-              disabled={busy}
-              onClick={() => { choose(tier) }}
-            >
-              <span style={styles.itemCheck}>{tier === state.tier ? '✓' : ''}</span>
-              <span style={styles.itemText}>
-                <span style={styles.itemName}>{tierName(tier)}</span>
-                <span style={styles.itemDescription}>{tierDescription(tier)}</span>
-              </span>
-            </button>
-          ))}
-        </div>
-      )}
       <button
         type="button"
+        className="dsh-subscription-speed-toggle"
         style={styles.trigger}
-        aria-haspopup="menu"
-        aria-expanded={open}
-        title={triggerLabel}
-        disabled={busy}
-        onClick={() => {
-          if (open) setOpen(false)
-          else show()
-        }}
+        aria-label={label}
+        aria-pressed={fast}
+        aria-disabled={busy || undefined}
+        title={label}
+        data-speed-tier={tier}
+        onClick={() => { if (!busy) onToggle() }}
       >
-        {triggerLabel}
+        <LightningIcon filled={fast} />
       </button>
     </div>
   )
 }
 
+/** Hollow bolt for Standard; solid fill for Fast. */
+function LightningIcon({ filled }: { filled: boolean }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width="16"
+      height="16"
+      aria-hidden="true"
+      style={{ fill: filled ? 'currentColor' : 'none' }}
+    >
+      <path
+        d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"
+        stroke="currentColor"
+        strokeWidth="1.7"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
+
 const styles: Record<string, CSSProperties> = {
-  root: { position: 'relative', display: 'inline-flex' },
+  root: { position: 'relative', display: 'inline-flex', alignItems: 'center' },
   trigger: {
-    border: '0.5px solid var(--dsw-alias-border-l3)', borderRadius: 'var(--dsw-radius-sm, 8px)',
-    background: 'var(--dsh-subscription-speed-hover, transparent)', color: 'var(--dsw-alias-label-secondary)',
-    font: 'inherit', fontSize: 12, lineHeight: '18px',
-    padding: '2px 8px', cursor: 'pointer', whiteSpace: 'nowrap',
+    display: 'grid', placeItems: 'center',
+    width: 28, height: 28, padding: 0,
+    border: 'none', borderRadius: 'var(--dsw-radius-sm, 8px)',
+    background: 'var(--dsh-subscription-speed-hover, transparent)',
+    color: 'var(--dsw-alias-label-secondary)',
+    cursor: 'pointer',
   },
-  menu: {
-    position: 'absolute', bottom: '100%', right: 0, marginBottom: 4,
-    minWidth: 180, padding: 4, zIndex: 20,
-    background: 'var(--dsw-specific-menu, var(--dsw-alias-bg-layer-2))', border: 0,
-    boxShadow: 'var(--dsw-elevation-prominent)', borderRadius: 'var(--dsw-radius-lg, 16px)', display: 'flex', flexDirection: 'column', gap: 2,
-  },
-  item: {
-    display: 'flex', alignItems: 'flex-start', gap: 6, width: '100%',
-    border: 'none', borderRadius: 'var(--dsw-radius-sm, 8px)', background: 'var(--dsh-subscription-speed-hover, transparent)',
-    padding: '6px 8px', cursor: 'pointer', font: 'inherit', textAlign: 'left',
-  },
-  itemCheck: {
-    width: 14, flexShrink: 0, fontSize: 12, lineHeight: '18px',
-    color: 'var(--dsw-alias-label-primary)',
-  },
-  itemText: { display: 'flex', flexDirection: 'column' },
-  itemName: { fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-primary)' },
-  itemDescription: { fontSize: 11, lineHeight: '16px', color: 'var(--dsw-alias-label-tertiary)' },
 }
