@@ -75,7 +75,8 @@ export function observeUsageFetchers(
       }
       if (!captureFailed) {
         try {
-          observe(provider, account, snapshot, now(), generation)
+          if (generation === undefined) observe(provider, account, snapshot, now())
+          else observe(provider, account, snapshot, now(), generation)
         } catch (error) {
           safeWarn(`usage window tracking failed for ${provider}: ${errorMessage(error)}`)
         }

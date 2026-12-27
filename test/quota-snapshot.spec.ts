@@ -46,6 +46,16 @@ test('observed usage becomes an available, exact snapshot with a stable opaque a
   assert.deepEqual(entry.windows.map(window => window.kind), ['session', 'weekly'])
 })
 
+test('Google AI Ultra monthly-only usage yields an exact snapshot', () => {
+  const tracker = new QuotaSnapshotTracker()
+  const windows = [{ kind: 'monthly' as const, usedPercent: 35, resetsAt: NOW + 86_400_000 }]
+  tracker.observe('google-ai-ultra', 'account-1', usage({ windows }), NOW)
+  const [entry] = tracker.getProviderSnapshot('google-ai-ultra', { now: NOW }).entries
+  assert.deepEqual(entry.windows, windows)
+  assert.equal(entry.status, 'available')
+  assert.equal(entry.exact, true)
+})
+
 test('explicitly exhausted windows become unavailable; unknown shapes stay unknown', () => {
   const tracker = new QuotaSnapshotTracker()
   tracker.observe('claude', 'a', usage({ windows: [{ kind: 'session', usedPercent: 100 }] }), NOW)

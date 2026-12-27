@@ -79,7 +79,7 @@ interface EntryRecord {
   retryAt?: number
 }
 
-const WINDOW_KINDS = new Set<UsageWindow['kind']>(['session', 'weekly', 'other'])
+const WINDOW_KINDS = new Set<UsageWindow['kind']>(['session', 'weekly', 'monthly', 'other'])
 
 function finiteNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined
