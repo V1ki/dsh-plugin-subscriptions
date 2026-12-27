@@ -21,8 +21,8 @@
  * show only the default account's shared windows. Details and freshness
  * remain available in the dialog in either mode.
  */
-import { creditBalanceText, quotaIsStale, quotaPercent, quotaText, quotaUnavailableText, UsageFreshness, useQuotaClock } from './quota-display.js'
-import { readUsageCache, subscribeUsage, failUsage } from './usage-cache.js'
+import { creditBalanceText, GoogleModelUsage, quotaIsStale, quotaPercent, quotaText, quotaUnavailableText, UsageFreshness, useQuotaClock } from './quota-display.js'
+import { failUsage, markUsageRefreshFailed, readUsageCache, subscribeUsage } from './usage-cache.js'
 import { usageWindowLabel } from './usage-format.js'
 import { matchesWindow, WINDOW_LENGTH_MS } from '../usage/window-length.js'
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -164,7 +164,6 @@ export function enabledBadgeRoster(
 ): { provider: SubscriptionProvider; account: AccountStatus }[] {
   const roster: { provider: SubscriptionProvider; account: AccountStatus }[] = []
   for (const provider of Object.keys(providers) as SubscriptionProvider[]) {
-    if (provider === 'google-ai-ultra') continue
     const status = providers[provider]
     for (const account of accountsOf(status)) roster.push({ provider, account })
   }
@@ -251,7 +250,7 @@ function compactWindows(windows: readonly UsageWindow[]): UsageWindow[] {
 
 /** At most two percentages, session window first; the rest of the readout lives in the dialog. */
 function compactPercentages(windows: readonly UsageWindow[], t: Translate, mode: QuotaDisplayMode): string {
-  return compactWindows(windows).slice(0, 2).map(w => quotaText(w.usedPercent, mode, t)).join(' / ')
+  return compactWindows(windows).slice(0, 2).map(w => quotaText(w.usedPercent, mode, t, w.kind)).join(' / ')
 }
 
 /**
@@ -567,14 +566,14 @@ export function SubscriptionUsageBadge({
     if (outcome.kind === 'status-error') {
       for (const [key, previous] of lastKnownRef.current) {
         failUsage(rpc, key)
-        lastKnownRef.current.set(key, { ...previous, stale: true, refreshFailed: true })
+        lastKnownRef.current.set(key, markUsageRefreshFailed(previous))
       }
       errorStateRef.current = recordStatusRefreshError(outcome.error)
       setRefreshFailure(resolveUsageRefreshFailure(errorStateRef.current))
       // A failed status read retains values but must not present them as fresh.
       setDisplays(previous => previous.map(display => ({ ...display,
         accounts: display.accounts.map(account => ({ ...account,
-          ...(account.usage ? { usage: { ...account.usage, stale: true, refreshFailed: true } } : {}),
+          ...(account.usage ? { usage: markUsageRefreshFailed(account.usage) } : {}),
         })),
       })))
       return
@@ -603,7 +602,7 @@ export function SubscriptionUsageBadge({
       } else {
         failedAccounts.add(key)
         const previous = lastKnown.get(key)
-        if (previous) lastKnown.set(key, { ...previous, stale: true, refreshFailed: true })
+        if (previous) lastKnown.set(key, markUsageRefreshFailed(previous))
       }
     }
 
@@ -876,6 +875,9 @@ export function SubscriptionUsageBadge({
                     translate={translate}
                     mode={quotaMode}
                   />}
+                  {d.provider === 'google-ai-ultra' && account.usage && !account.loadFailed
+                    && !quotaIsStale(account.usage)
+                    && <GoogleModelUsage models={account.usage.googleModelUsages} t={translate} />}
                 </div>
               ))}
             </section>
@@ -962,12 +964,12 @@ export function AccountWindows({ windows, model, translate, mode }: {
 function WindowRow({ label, window: w, translate, mode }: { label: string; window: UsageWindow; translate: Translate; mode?: QuotaDisplayMode | undefined }) {
   const selectedMode = useQuotaDisplayMode()
   const quotaMode = mode ?? selectedMode
-  const percent = quotaPercent(w.usedPercent, quotaMode)
+  const percent = quotaPercent(w.usedPercent, quotaMode, w.kind)
   return (
     <>
       <dt style={styles.dt}>{label}</dt>
       <dd style={{ ...styles.dd, color: usageBarColor(w.usedPercent) }}>
-        {quotaText(w.usedPercent, quotaMode, translate)}
+        {quotaText(w.usedPercent, quotaMode, translate, w.kind)}
         {w.resetsAt !== undefined && <span style={styles.reset}> · {w.resetsAt <= Date.now() ? translate('quotaExpiredWindow') : windowLabel(w)}</span>}
       </dd>
       <div style={styles.bar} aria-hidden>

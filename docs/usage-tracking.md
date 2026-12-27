@@ -7,7 +7,7 @@ This document describes the architecture behind the **Usage Dashboard** (`src/us
 ## Scope and Privacy Boundary
 
 - **Tracked providers**: `codex`, `claude`, `grok`, `kimi`, `glm`, and `qwen` (`USAGE_TRACKED_PROVIDERS` in `src/usage/constants.ts`).
-- **Copilot** and **Google AI Ultra** are excluded from the Usage Dashboard because they expose no subscription usage endpoint.
+- **Copilot** and **Google AI Ultra** are excluded from the Usage Dashboard. The badge and Settings show Google’s shared monthly quota from `GET /v1alpha:getUsagePerUserQuota`. **By Model** shows each model’s share of usage and of the full allowance. [Google’s pilot](https://aistudio.google.com/docs/google-ai-plan-in-other-apps#eligible-coding-agents) excludes unlisted apps such as DSH.
 - **Privacy boundary**: the plugin stores only aggregate token counts per model and UTC day, observed quota percentages (`quotaUsedPercent`, `quotaPeakPercent`), and window boundary metadata under `~/.dsh/plugins/subscriptions/usage/`. It **never** writes prompts, responses, credentials, or per-request logs there, and opening the dashboard makes no extra upstream quota requests and estimates no dollar cost.
 
 ## On-Disk Storage Layout

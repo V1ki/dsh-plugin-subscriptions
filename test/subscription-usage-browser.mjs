@@ -64,8 +64,7 @@ try {
   await page.getByRole('button', { name: 'Reset Grok', exact: true }).click()
   assert.match(await badge.innerText(), /^Grok /)
   await choose('ultra', 'google-ai-ultra')
-  await badge.waitFor({ state: 'detached' })
-  assert.equal(await page.evaluate(() => document.documentElement.dataset.googleUsageRequested), undefined)
+  await badge.filter({ hasText: 'Google AI Ultra · 21.7% used' }).waitFor()
   await choose('grok', 'grok')
   await badge.click()
   await panel.waitFor()
@@ -88,7 +87,7 @@ try {
   await badge.waitFor()
   assert.equal(await page.getByRole('dialog').count(), 0, 'unhiding does not reopen the previous dialog')
   await page.waitForFunction(() => localStorage.getItem('dsh.subscriptions.usageBadgeMode') === 'recent')
-  console.log('70%: Google AI Ultra usage exclusion, cross-tab hiding and persisted preference verified')
+  console.log('70%: Google AI Ultra monthly usage, cross-tab hiding and persisted preference verified')
   await page.evaluate(() => {
     window.savedSetItem = Storage.prototype.setItem
     Storage.prototype.setItem = function (key, value) {

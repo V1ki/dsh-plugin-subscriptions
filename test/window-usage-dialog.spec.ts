@@ -384,6 +384,16 @@ test('formatCompactTokens, formatPercent, computeNiceTicks, and heatmap helpers'
   assert.equal(formatCompactTokens(14_600_000), '14.6M')
   assert.equal(formatCompactTokens(1_250_000_000), '1.25B')
 
+  // Rounding that would print "1000" of a unit must promote to the next unit.
+  assert.equal(formatCompactTokens(999.4), '999')
+  assert.equal(formatCompactTokens(999.5), '1K')
+  assert.equal(formatCompactTokens(999_499), '999K')
+  assert.equal(formatCompactTokens(999_500), '1M')
+  assert.equal(formatCompactTokens(999_999), '1M')
+  assert.equal(formatCompactTokens(999_499_999), '999M')
+  assert.equal(formatCompactTokens(999_500_000), '1B')
+  assert.equal(formatCompactTokens(999_999_999), '1B')
+
   assert.equal(formatPercent(0), '0%')
   assert.equal(formatPercent(0.0004), '<0.1%')
   assert.equal(formatPercent(0.423), '42.3%')

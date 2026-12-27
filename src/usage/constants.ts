@@ -30,6 +30,7 @@ export const NOMINAL_LENGTH_MS: Readonly<Partial<Record<WindowKind, number>>> = 
 export const REPORTED_KIND: Readonly<Record<Exclude<UsageWindow['kind'], 'other'>, WindowKind>> = {
   session: '5h',
   weekly: 'weekly',
+  monthly: 'monthly',
 }
 
 /**

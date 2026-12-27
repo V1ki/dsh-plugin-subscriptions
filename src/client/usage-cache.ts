@@ -16,9 +16,15 @@ export function publishUsage(rpc: Rpc, key: string, usage: ProviderUsage): void 
   state.values.set(key, usage)
   for (const listener of state.listeners) listener(key, usage)
 }
+/** Keep last-known windows on refresh failure, but drop per-model shares so UI cannot show stale rows. */
+export function markUsageRefreshFailed(previous: ProviderUsage): ProviderUsage {
+  const { googleModelUsages: _drop, ...rest } = previous
+  return { ...rest, stale: true, refreshFailed: true }
+}
+
 export function failUsage(rpc: Rpc, key: string): void {
   const previous = readUsageCache(rpc, key)
-  if (previous) publishUsage(rpc, key, { ...previous, stale: true, refreshFailed: true })
+  if (previous) publishUsage(rpc, key, markUsageRefreshFailed(previous))
 }
 export function subscribeUsage(rpc: Rpc, listener: Listener): () => void {
   cache(rpc).listeners.add(listener)

@@ -18,16 +18,41 @@ Build, test, compatibility policy, UI regression verification, release automatio
 
 ```sh
 pnpm install        # install dependencies (CI uses: pnpm install --frozen-lockfile)
-pnpm build          # Rebuild lib/ from source
+pnpm build          # In-place tsc && tsdown rebuild of lib/ (preserves dsh-hmr watches)
+pnpm build:clean    # Remove lib/ and run a clean rebuild (use after deleting/renaming src files)
 pnpm test           # Rebuild lib-test/ and run the compiled specs
 ```
 
 Additional lifecycle scripts in `package.json`:
 
+- `pnpm clean`: removes `lib/`
 - `pnpm prepare`: runs `tsdown -c tsdown.prepare.config.ts`
-- `pnpm prepublishOnly`: runs `pnpm build && pnpm test`
+- `pnpm prepublishOnly`: runs `pnpm build:clean && pnpm test`
 
 Type checking runs inside both `pnpm build` (`tsc`) and `pnpm test` (`tsc -p tsconfig.test.json`); there is no separate `typecheck` script.
+
+## Hot reload (`dsh-hmr`)
+
+When developing against a linked local checkout in `dsh web`, both frontend and backend changes can reload without restarting `dsh web`:
+
+- **Frontend UI (`lib/client.js`)**: `@deepseek-ai/dsh-client-hmr` is enabled by default in `dsh web` with zero extra configuration. It stat-polls `lib/client.js` (every 500 ms) and swaps rebuilt browser bundles into open tabs without a full page refresh.
+- **Backend plugin (`lib/`)**: `dsh-base` mounts `@deepseek-ai/dsh-hmr` with `root: []` (profile configuration reload only). To opt into backend plugin hot reload, add an `hmr` entry to `~/.dsh/profiles/web/cordis.patch.yml`:
+
+  ```yaml
+  - id: hmr
+    disabled: false
+    config:
+      base: /absolute/path/to/dsh-plugin-subscriptions
+      root:
+        - lib
+  ```
+
+  Because `cordis.patch.yml` replaces the `hmr` row's entire `config` object, if you already have an `hmr` entry watching other linked plugins (for example with a shared `base` directory), append this plugin's `lib` path to the existing `config.root` list instead of adding a second `- id: hmr` block.
+
+- **Workflow & lifecycle notes**:
+  1. Restart `dsh web` once after adding or updating the `hmr` patch so Chokidar attaches its watches.
+  2. Afterwards, run `pnpm build` (in-place `tsc && tsdown`) to overwrite files in `lib/` and trigger hot reload automatically.
+  3. Because `dsh-hmr` listens for Chokidar `'change'` events on existing watched files, deleting `lib/` drops its watch. If you delete or rename source files and run `pnpm build:clean` (or `pnpm clean`), restart `dsh web` once afterward so Chokidar re-attaches its watch on `lib/`.
 
 ## Offline Playwright UI regression checks
 

@@ -279,7 +279,10 @@ test('chat subscription: restart restores both account catalogs and uses the dis
     fetchFn: async (_input, init) => {
       assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer secondary-token')
       bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
-      return sse({ choices: [{ delta: { content: 'ok' } }] })
+      return sse(
+        { choices: [{ delta: { content: 'ok' } }] },
+        { choices: [{ delta: {}, finish_reason: 'stop' }] },
+      )
     },
   })
   const resolved = await restarted.resolveModel('kimi', 'kimi-preview-secondary')

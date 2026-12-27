@@ -77,7 +77,7 @@ The `video_generate` tool plays generated MP4 clips inline:
 | `claude` | Claude Pro / Max | Live catalog from `api.anthropic.com/v1/models`; Claude Code credential import or browser OAuth | 5-hour, weekly & per-model weekly windows (`api.anthropic.com/api/oauth/usage`) |
 | `grok` | X Premium (xAI) | Live chat catalog from `api.x.ai/v1/models` + Grok CLI reasoning efforts & context tiers; browser OAuth | Shared weekly pool & tier (`cli-chat-proxy.grok.com/v1/billing`) |
 | `copilot` | GitHub Copilot | Live catalog from `api.githubcopilot.com/models` (`/chat/completions` & `/responses`); GitHub OAuth device flow | Not exposed by Copilot |
-| `google-ai-ultra` | Google AI Ultra | Fixed Gemini catalog via the Interactions API and browser OAuth | No usage endpoint |
+| `google-ai-ultra` | Google AI Ultra | Fixed Gemini catalog via the Interactions API and browser OAuth | Shared monthly quota, reset time and per-model breakdown |
 | `kimi` | Kimi Code | OAuth device flow; live catalog with a built-in fallback | 5-hour, legacy weekly, shared monthly pool, and Extra Usage wallet |
 | `glm` | GLM Coding Plan | ZCode browser authorization; catalog follows the account's station | 5-hour, weekly, and monthly MCP quota; available reset cards |
 | `qwen` | Qwen 千问AI平台 | Platform API key; optional console login for the account catalog | Token Plan quota or pay-as-you-go balance after console login |
@@ -242,6 +242,8 @@ Prefer DSH's host-managed proxy (`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` and 
 
 An optional per-plugin override remains available in **Settings → Subscriptions → Proxy → Configure…** for subscription-only routing (covering token exchanges, model streams, usage lookups, catalog discovery, and `web_search` / `x_search` / `image_generate` / `video_generate`). Configure the HTTP(S) proxy URL (`http://127.0.0.1:7890`), optional username/password (saved in `~/.dsh/plugins/subscriptions/proxy.json`, mode `0600`, never returned to the browser), and optional comma-separated bypass hosts, then verify with **Test**. Changes apply immediately without restarting; disabled/bypassed requests fall back to DSH's global fetch routing (use host `NO_PROXY` for guaranteed direct connections). Browser OAuth tabs follow your browser/system proxy, and SOCKS proxies are not supported.
 
+**Follow the system proxy** avoids retyping a URL that the OS already knows: enable it in the same dialog and the plugin re-reads the operating system's own setting (macOS `scutil --proxy`, the Windows WinINET `Internet Settings` key, or the `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` family on Linux) about once a minute and routes through it, merging the OS bypass list with the loopback hosts OAuth callbacks need. This is the mode that makes a VPN client which only configures the OS (Clash, Surge, Veee…) work for token exchange without restarts; a SOCKS-only system proxy is reported as absent rather than mis-configured, and the manual URL and credentials stay unused in this mode.
+
 ## Documentation
 
 - [Documentation Index](docs/README.md) — overview of all guides
@@ -261,7 +263,7 @@ pnpm build     # tsc (lib/) + tsdown (lib/client.js browser bundle)
 pnpm test      # node --test over compiled unit specs
 ```
 
-Restart `dsh web` after building to load changes. See [Development Guide](docs/development.md) for DSH compatibility policy, offline Playwright UI checks, repository layout, and the GitHub Actions release workflow.
+Restart `dsh web` after building to load changes (or configure `dsh-hmr` for hot reload — see [Development Guide — Hot reload](docs/development.md#hot-reload-dsh-hmr)). See [Development Guide](docs/development.md) for DSH compatibility policy, offline Playwright UI checks, repository layout, and the GitHub Actions release workflow.
 
 ## Related Plugins
 

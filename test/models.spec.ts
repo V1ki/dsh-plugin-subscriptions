@@ -699,6 +699,23 @@ test('codexRequestBody sends service_tier priority only on the fast tier', () =>
   assert.deepEqual(fast.reasoning, { effort: 'high', summary: 'auto' })
 })
 
+test('Codex keeps Persistent in discovery but sends disabled on initial and tool follow-up requests', async () => {
+  const model = 'gpt-6.3-astra'
+  const { fetchFn } = fakeFetch({ models: [{ slug: model, supported_reasoning_levels: [{ effort: 'persistent' }] }] })
+  const [discovered] = await fetchCodexModels(codexSession, fetchFn)
+  const reasoningEffort = discovered.reasoning?.efforts[0]?.id
+  assert.equal(reasoningEffort, 'persistent')
+  const continuation = [
+    { type: 'function_call', call_id: 'call_1', name: 'echo', arguments: '{}' },
+    { type: 'function_call_output', call_id: 'call_1', output: 'ok' },
+  ]
+  for (const input of [[], continuation]) {
+    const body = codexRequestBody({ provider: 'codex', model, messages: [], reasoningEffort }, { input }, false)
+    assert.deepEqual(body.reasoning, { effort: 'disabled', summary: 'auto' })
+    assert.deepEqual(body.input, input)
+  }
+})
+
 test('codexRequestBody lowers the client-only "ultra" effort to "max" on the wire', () => {
   // A preference saved before discovery stopped listing "ultra" must not
   // reach the Responses API verbatim (HTTP 400); Codex itself sends "max".
