@@ -59,6 +59,39 @@ interface Document {
   toolHistory: ToolRevision[]
 }
 
+export const RESTRICTED_MODEL_SETTING_FIELDS = [
+  'visibleModels',
+  'modelDisplayNames',
+  'contextWindows',
+  'subagentSpeeds',
+] as const
+
+/**
+ * Reject model-catalog fields before normalization when the plugin does not own
+ * the provider route, so empty arrays/objects cannot be silently dropped and
+ * valid sibling fields are never partially applied.
+ */
+export function assertNoRestrictedModelFields(input: unknown): void {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('settings must be an object')
+  }
+  const raw = input as Record<string, unknown>
+  for (const field of RESTRICTED_MODEL_SETTING_FIELDS) {
+    if (Object.hasOwn(raw, field) && raw[field] !== undefined) {
+      throw new Error(`ROUTE_NOT_OWNED: "${field}" requires an owned provider route`)
+    }
+  }
+  if (Object.hasOwn(raw, 'accounts') && raw.accounts && typeof raw.accounts === 'object' && !Array.isArray(raw.accounts)) {
+    for (const [key, value] of Object.entries(raw.accounts as Record<string, unknown>)) {
+      if (value && typeof value === 'object' && !Array.isArray(value)
+        && Object.hasOwn(value, 'poolModels')
+        && (value as Record<string, unknown>).poolModels !== undefined) {
+        throw new Error(`ROUTE_NOT_OWNED: "accounts.${key}.poolModels" requires an owned provider route`)
+      }
+    }
+  }
+}
+
 export function validatePreferences(provider: ProviderId, input: unknown): ProviderPreferences {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('settings must be an object')
   const raw = input as Record<string, unknown>
@@ -292,6 +325,101 @@ export class ProviderSettingsStore {
       next.providers[provider] = preferences
       if (PROVIDER_TOOLS[provider].some(tool => (before[tool] !== false) !== (preferences.tools?.[tool] !== false))) {
         next.toolHistory.push({ at: Date.now(), provider, tools: preferences.tools ?? {} })
+      }
+      await this.persist(next)
+    })
+    this.writes = run.catch(() => undefined)
+    return run
+  }
+
+  /**
+   * Deep-merge a partial preference update without owning the provider route.
+   * Rejects restricted model-catalog fields before normalization and preserves
+   * every untouched field (including existing model configs and sibling accounts)
+   * inside the serialized write queue.
+   */
+  patch(provider: ProviderId, input: unknown): Promise<void> {
+    assertNoRestrictedModelFields(input)
+    const raw = input as Record<string, unknown>
+    const clears = {
+      displayName: Object.hasOwn(raw, 'displayName') && typeof raw.displayName === 'string' && raw.displayName.trim() === '',
+      promptCacheTtl: Object.hasOwn(raw, 'promptCacheTtl') && (raw.promptCacheTtl === null || raw.promptCacheTtl === ''),
+      contextWindow: Object.hasOwn(raw, 'contextWindow') && raw.contextWindow === null,
+      defaultMaxTokens: Object.hasOwn(raw, 'defaultMaxTokens') && raw.defaultMaxTokens === null,
+    }
+    const sanitized: Record<string, unknown> = { ...raw }
+    if (clears.promptCacheTtl) delete sanitized.promptCacheTtl
+    if (clears.contextWindow) delete sanitized.contextWindow
+    if (clears.defaultMaxTokens) delete sanitized.defaultMaxTokens
+    const preferences = validatePreferences(provider, sanitized)
+    const rawAccounts = Object.hasOwn(raw, 'accounts') && raw.accounts && typeof raw.accounts === 'object' && !Array.isArray(raw.accounts)
+      ? raw.accounts as Record<string, Record<string, unknown>>
+      : undefined
+    const rawTools = Object.hasOwn(raw, 'tools') && raw.tools && typeof raw.tools === 'object' && !Array.isArray(raw.tools)
+      ? raw.tools as Record<string, unknown>
+      : undefined
+    const run = this.writes.then(async () => {
+      const next = structuredClone(this.current)
+      const existing: ProviderPreferences = next.providers[provider] ?? {}
+      const merged: ProviderPreferences = structuredClone(existing)
+      const beforeTools = existing.tools ?? {}
+      if (Object.hasOwn(raw, 'displayName')) {
+        if (clears.displayName || preferences.displayName === undefined) delete merged.displayName
+        else merged.displayName = preferences.displayName
+      }
+      if (Object.hasOwn(raw, 'promptCacheTtl')) {
+        if (clears.promptCacheTtl || preferences.promptCacheTtl === undefined) delete merged.promptCacheTtl
+        else merged.promptCacheTtl = preferences.promptCacheTtl
+      }
+      if (Object.hasOwn(raw, 'contextWindow')) {
+        if (clears.contextWindow || preferences.contextWindow === undefined) delete merged.contextWindow
+        else merged.contextWindow = preferences.contextWindow
+      }
+      if (Object.hasOwn(raw, 'defaultMaxTokens')) {
+        if (clears.defaultMaxTokens || preferences.defaultMaxTokens === undefined) delete merged.defaultMaxTokens
+        else merged.defaultMaxTokens = preferences.defaultMaxTokens
+      }
+      if (rawAccounts !== undefined && preferences.accounts !== undefined) {
+        const accounts: Record<string, AccountPreferences> = Object.assign(
+          Object.create(null) as Record<string, AccountPreferences>,
+          merged.accounts,
+        )
+        for (const [key, rawAccount] of Object.entries(rawAccounts)) {
+          const parsedAccount = preferences.accounts[key]
+          if (parsedAccount === undefined) continue
+          const target: AccountPreferences = { ...(accounts[key] ?? {}) }
+          if (Object.hasOwn(rawAccount, 'alias') && rawAccount.alias !== undefined) {
+            if (parsedAccount.alias) target.alias = parsedAccount.alias
+            else delete target.alias
+          }
+          if (Object.hasOwn(rawAccount, 'poolEnabled') && rawAccount.poolEnabled !== undefined && parsedAccount.poolEnabled !== undefined) {
+            target.poolEnabled = parsedAccount.poolEnabled
+          }
+          if (Object.hasOwn(rawAccount, 'independentEntry') && rawAccount.independentEntry !== undefined && parsedAccount.independentEntry !== undefined) {
+            target.independentEntry = parsedAccount.independentEntry
+          }
+          accounts[key] = target
+        }
+        merged.accounts = accounts
+      }
+      if (rawTools !== undefined && preferences.tools !== undefined) {
+        const tools: Partial<Record<SubscriptionTool, boolean>> = { ...merged.tools }
+        for (const [tool, value] of Object.entries(preferences.tools)) {
+          if (value !== undefined) tools[tool as SubscriptionTool] = value
+        }
+        merged.tools = tools
+      }
+      if (provider === 'google-ai-ultra') {
+        // Credentials remain writable only via setGoogleOAuth.
+        const { oauthClientId, oauthClientSecret } = existing
+        delete merged.oauthClientId
+        delete merged.oauthClientSecret
+        if (oauthClientId !== undefined) merged.oauthClientId = oauthClientId
+        if (oauthClientSecret !== undefined) merged.oauthClientSecret = oauthClientSecret
+      }
+      next.providers[provider] = merged
+      if (PROVIDER_TOOLS[provider].some(tool => (beforeTools[tool] !== false) !== (merged.tools?.[tool] !== false))) {
+        next.toolHistory.push({ at: Date.now(), provider, tools: merged.tools ?? {} })
       }
       await this.persist(next)
     })

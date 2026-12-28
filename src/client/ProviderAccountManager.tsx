@@ -1,11 +1,11 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-api-remotes/client'
-import type { AccountPreferences, PromptCacheTtlSetting, ProviderPreferences } from '../provider-settings.js'
+import type { PromptCacheTtlSetting, ProviderPreferences } from '../provider-settings.js'
 import type { SubscriptionProvider } from './SubscriptionsSection.js'
 import type { SubscriptionsKey } from './locales.js'
 import { callSubscriptionsAuth } from './subscriptions-rpc.js'
-import { accountModelRows, accountPoolSelection, mergeAccountChanges, mergeLatestAccounts } from './account-preferences.js'
-import type { AccountCatalogRow } from './account-preferences.js'
+import { accountModelRows, accountPoolSelection, applyAccountPatch, buildDeltaSettingsPayload, mergeAccountChanges, mergeLatestAccounts } from './account-preferences.js'
+import type { AccountCatalogRow, AccountPreferencePatch } from './account-preferences.js'
 import { ProviderModelEditor } from './ProviderModelEditor.js'
 import type { ProviderModelEditorHandle } from './ProviderModelEditor.js'
 import { notifyDisplayNameChange } from './display-name-events.js'
@@ -15,6 +15,7 @@ import { SettingHelp } from './SettingHelp.js'
 import { CODEX_DEFAULT_MAX_TOKENS } from '../codex-budget-defaults.js'
 
 interface Catalog {
+  catalogAvailable?: boolean
   settings: ProviderPreferences
   accounts: AccountCatalogRow[]
   /** Claude only: what "follow config" currently resolves to. */
@@ -49,7 +50,7 @@ export function ProviderAccountManager({ provider, name, accountsVersion, rpc, t
   const contextWindowId = useId()
   const outputReserveId = useId()
   const [catalog, setCatalog] = useState<Catalog>()
-  const [changes, setChanges] = useState<Record<string, AccountPreferences>>({})
+  const [changes, setChanges] = useState<Record<string, AccountPreferencePatch>>({})
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
@@ -125,8 +126,9 @@ export function ProviderAccountManager({ provider, name, accountsVersion, rpc, t
   const contextInvalid = contextWindow !== '' && parseBudget(contextWindow) === undefined
   const reserveInvalid = outputReserve !== '' && parseBudget(outputReserve) === undefined
 
-  function edit(key: string, next: AccountPreferences) {
-    setChanges(current => ({ ...current, [key]: next }))
+  const catalogAvailable = catalog?.catalogAvailable !== false
+  function editField(key: string, patch: AccountPreferencePatch) {
+    setChanges(current => ({ ...current, [key]: { ...current[key], ...patch } }))
   }
   /**
    * One submit for both drafts: the model editor's (visibility, effort,
@@ -141,13 +143,30 @@ export function ProviderAccountManager({ provider, name, accountsVersion, rpc, t
     }
     // An invalid model draft (e.g. a malformed context window) blocks the
     // whole submit; the editor shows the reason next to the field.
-    const models = editor.current === null ? { efforts: [] } : editor.current.collect()
+    const models = !catalogAvailable || editor.current === null ? { efforts: [] } : editor.current.collect()
     if (models === undefined) return
     saveLock.current = true
     setSaving(true)
     setSaveError('')
     let savedEfforts = 0
     try {
+      if (!catalogAvailable) {
+        const settings = buildDeltaSettingsPayload({
+          nameDirty,
+          displayName,
+          cacheTtlDirty,
+          cacheTtl,
+          contextDirty,
+          contextWindow: parseBudget(contextWindow),
+          reserveDirty,
+          defaultMaxTokens: parseBudget(outputReserve),
+          changes,
+        })
+        await callSubscriptionsAuth(rpc, 'setProviderSettings', { provider, settings })
+        if (nameDirty) notifyDisplayNameChange(provider, displayName.trim() || undefined)
+        if (alive.current) onClose()
+        return
+      }
       for (const { model, effort } of models.efforts) {
         await callSubscriptionsAuth(rpc, 'setModelDefault', { provider, model, ...(effort ? { effort } : {}) })
         savedEfforts++
@@ -227,12 +246,12 @@ export function ProviderAccountManager({ provider, name, accountsVersion, rpc, t
         {catalog.accounts.length > 0 && <SubscriptionTabs prefix={tabIdPrefix} label={t('accountsTabs')}
           scrollLeftLabel={t('scrollAccountsLeft')} scrollRightLabel={t('scrollAccountsRight')}
           active={activeAccount} onSelect={setSelectedAccount} tabRefs={tabRefs} tabs={catalog.accounts.map(account => {
-            const alias = (changes[account.key] ?? catalog.settings.accounts?.[account.key])?.alias?.trim()
+            const alias = applyAccountPatch(catalog.settings.accounts?.[account.key], changes[account.key] ?? {}).alias?.trim()
             return { key: account.key, id: accountId(account.key), label: alias || account.label,
               ariaLabel: alias ? alias + ' — ' + account.label : account.label }
           })} />}
         {catalog.accounts.map(account => {
-          const preferences = changes[account.key] ?? catalog.settings.accounts?.[account.key] ?? {}
+          const preferences = applyAccountPatch(catalog.settings.accounts?.[account.key], changes[account.key] ?? {})
           const selected = accountPoolSelection(preferences, account.models)
           const models = accountModelRows(account, preferences).sort((a, b) =>
             b.name.localeCompare(a.name, undefined, { sensitivity: 'base', numeric: true }) || b.id.localeCompare(a.id))
@@ -244,44 +263,36 @@ export function ProviderAccountManager({ provider, name, accountsVersion, rpc, t
             <label style={{ ...stack, gap: 6 }}>
               <span className="dsh-subscription-label">{t('accountsAlias')}</span>
               <input value={preferences.alias ?? ''} placeholder={account.label}
-                onChange={event => {
-                  const next = { ...preferences }
-                  if (event.target.value.trim()) next.alias = event.target.value
-                  else delete next.alias
-                  edit(account.key, next)
-                }} />
+                onChange={event => editField(account.key, { alias: event.target.value.trim() ? event.target.value : undefined })} />
             </label>
             <label><input type="checkbox" checked={preferences.poolEnabled !== false}
-              onChange={event => edit(account.key, { ...preferences, poolEnabled: event.target.checked })} /> {t('accountsPoolEnabled')}</label>
+              onChange={event => editField(account.key, { poolEnabled: event.target.checked })} /> {t('accountsPoolEnabled')}</label>
             <label><input type="checkbox" checked={preferences.independentEntry === true}
-              onChange={event => edit(account.key, { ...preferences, independentEntry: event.target.checked })} /> {t('accountsIndependent')}</label>
+              onChange={event => editField(account.key, { independentEntry: event.target.checked })} /> {t('accountsIndependent')}</label>
             <p className="dsh-subscription-hint">{t('accountsIndependentHint')}</p>
             <details>
               <summary style={{ cursor: 'pointer', fontSize: 13 }}>{t('accountsModels')} · {preferences.poolModels === undefined
                 ? t('accountsModelsAll') : t('accountsModelsCount', { count: selected.size })}</summary>
-              <div style={{ ...stack, marginTop: 12 }}>
+              <fieldset disabled={!catalogAvailable} style={{ ...stack, border: 0, padding: 0, margin: '12px 0 0' }}>
                 <p className="dsh-subscription-hint">{t('accountsModelsHint')}</p>
                 <label><input type="checkbox" checked={preferences.poolModels === undefined} onChange={event => {
-                  const next = { ...preferences }
-                  if (event.target.checked) delete next.poolModels
-                  else next.poolModels = account.models.map(model => model.id)
-                  edit(account.key, next)
+                  editField(account.key, { poolModels: event.target.checked ? undefined : account.models.map(model => model.id) })
                 }} /> {t('accountsModelsAutomatic')}</label>
                 <div style={actions}>
-                  <button type="button" onClick={() => edit(account.key, { ...preferences, poolModels: models.map(model => model.id) })}>{t('modelsSelectAll')}</button>
-                  <button type="button" onClick={() => edit(account.key, { ...preferences, poolModels: [] })}>{t('modelsSelectNone')}</button>
+                  <button type="button" onClick={() => editField(account.key, { poolModels: models.map(model => model.id) })}>{t('modelsSelectAll')}</button>
+                  <button type="button" onClick={() => editField(account.key, { poolModels: [] })}>{t('modelsSelectNone')}</button>
                 </div>
                 <div style={{ ...stack, gap: 8, maxHeight: 240, overflowY: 'auto' }}>
                   {models.map(model => <label key={model.id} style={{ overflowWrap: 'anywhere' }}>
                     <input type="checkbox" checked={selected.has(model.id)} onChange={event => {
                       const next = new Set(selected)
                       if (event.target.checked) next.add(model.id); else next.delete(model.id)
-                      edit(account.key, { ...preferences, poolModels: [...next] })
+                      editField(account.key, { poolModels: [...next] })
                     }} /> {model.name}{model.unavailable && ` (${t('modelsUnavailable')})`}
                   </label>)}
                   {models.length === 0 && <p className="dsh-subscription-hint">{t('accountsNoModels')}</p>}
                 </div>
-              </div>
+              </fieldset>
             </details>
           </fieldset>
           </div>
@@ -314,7 +325,9 @@ export function ProviderAccountManager({ provider, name, accountsVersion, rpc, t
           </div>
         </section>}
       </fieldset>}
-      <ProviderModelEditor ref={editor} provider={provider} rpc={rpc} t={t} disabled={saving} globalContextWindow={parseBudget(contextWindow)} onDirtyChange={setModelsDirty} />
+      {catalogAvailable
+        ? <ProviderModelEditor ref={editor} provider={provider} rpc={rpc} t={t} disabled={saving} globalContextWindow={parseBudget(contextWindow)} onDirtyChange={setModelsDirty} />
+        : <p className="dsh-subscription-hint" style={{ borderTop: border, marginTop: 12, paddingTop: 12 }}>{t('accountsCatalogUnavailable')}</p>}
       <footer style={{ ...stack, gap: 8, borderTop: border, padding: '14px 0 8px',
         position: 'sticky', bottom: 0, background: 'var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1))' }}>
         {saveError && <p role="alert">{saveError}</p>}

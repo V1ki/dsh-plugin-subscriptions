@@ -26,9 +26,12 @@ test('account manager preserves latest other settings and untouched accounts', (
   const latest = { visibleModels: [], tools: { image_generate: false }, contextWindows: { a: 1000 },
     accounts: { work: { alias: 'Work' }, personal: { alias: 'Old' } } }
   assert.deepEqual(mergeAccountChanges(latest, { personal: { poolEnabled: false, independentEntry: true, poolModels: [] } }), {
-    ...latest, accounts: { work: { alias: 'Work' }, personal: { poolEnabled: false, independentEntry: true, poolModels: [] } },
+    ...latest, accounts: { work: { alias: 'Work' }, personal: { alias: 'Old', poolEnabled: false, independentEntry: true, poolModels: [] } },
   })
   assert.equal(latest.accounts.personal.alias, 'Old')
+  assert.deepEqual(mergeAccountChanges(latest, { personal: { alias: undefined } }), {
+    ...latest, accounts: { work: { alias: 'Work' }, personal: {} },
+  })
 })
 test('account manager has bilingual copy and explicitly limits isolation claims', () => {
   for (const key of Object.keys(en).filter(key => key.startsWith('accounts')) as (keyof typeof en)[]) {
