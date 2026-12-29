@@ -1798,6 +1798,10 @@ export function apply(ctx: Context, config: Config): void {
       resolveAccount: (provider, account) => accountTokens.get(provider)?.resolveAccount(account) ?? Promise.resolve(account),
       families,
       tiers: poolConfig?.tiers ?? {},
+      usageLimits: (provider, account) => {
+        const accounts = preferences.get(provider).accounts
+        return accounts && Object.hasOwn(accounts, account) ? accounts[account].usageLimits : undefined
+      },
       onWarn,
       onRequestEnd,
     })

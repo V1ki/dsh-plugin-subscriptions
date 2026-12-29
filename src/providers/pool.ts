@@ -38,6 +38,7 @@ import type { MemberQuota, PoolUsageTracker } from './pool-usage.js'
 import { llmErrorFromFailure, withAbortSignal } from './common.js'
 import { allowanceDecision, GOOGLE_ALLOWANCE_LIMIT_CODE } from './google-ai-ultra-errors.js'
 import { streamAccountWithReplay, type RequestEndObserver } from './replay.js'
+import type { UsageLimits } from '../usage-limits.js'
 
 /** Member-selection strategy: plain priority failover or quota-aware scheduling. */
 export type PoolStrategy = 'priority' | 'quota_aware' | 'quota_normalized'
@@ -58,6 +59,8 @@ export interface PoolAdapterOptions {
   families: () => Promise<Map<string, PoolDefinition>>
   /** User-configured extra picker entries (heterogeneous fallbacks), by pool id. */
   tiers: Record<string, PoolMemberRef[]>
+  /** One account's configured usage limits, read on every selection. */
+  usageLimits?: (provider: ProviderId, account: string) => UsageLimits | undefined
   onWarn: (message: string) => void
   /** Usage tracking: told about every member attempt that reported usage, failed ones included. */
   onRequestEnd?: RequestEndObserver
@@ -380,7 +383,8 @@ export class PoolAdapter extends LlmAdapter {
    * tries near-full (95–<100%) members by urgency too. Members without
    * telemetry score zero. Stickiness cannot retain an exhausted member, or
    * a credit-funded member while included quota remains; within the preferred
-   * class it uses `switchMargin`.
+   * class it uses `switchMargin`. A member at one of its configured usage
+   * limits is skipped like an exhausted one, credits notwithstanding.
    */
   private async select(
     poolId: string,
@@ -403,8 +407,14 @@ export class PoolAdapter extends LlmAdapter {
     // Only a long account-wide hint can be released before its internal expiry.
     const allParked = parked.length > 0 && parked.length === routable.length
     const quotas = new Map<ConcretePoolMember, MemberQuota>()
+    // Limited accounts wait for an expired snapshot to refresh, so a reserve is
+    // not overrun on an old reading and a reset takes effect on this call.
+    const limited = (member: ConcretePoolMember) => {
+      const limits = this.options.usageLimits?.(member.provider, member.account)
+      return limits === undefined ? undefined : { fresh: true, limits }
+    }
     const scoreHealthy = healthy.map(async member => {
-      quotas.set(member, await usage.quotaFor(member, normalized))
+      quotas.set(member, await usage.quotaFor(member, normalized, limited(member)))
     })
     const checkParked = parked.map(async member => {
       const { provider, account, model } = member
@@ -412,6 +422,7 @@ export class PoolAdapter extends LlmAdapter {
       if (!target && !allParked) return
       const recordedAt = target?.recordedAt ?? health.latestBlockingRecordedAt(provider, account, model, now)
       const quota = await usage.quotaFor(member, normalized, {
+        ...limited(member),
         fresh: true,
         ...recordedAt === undefined ? {} : { minFetchedAt: recordedAt },
       })
@@ -436,8 +447,14 @@ export class PoolAdapter extends LlmAdapter {
       })) throw this.quotaExhaustedError(poolId)
       return []
     }
-    const eligible = usable.filter(member => !quotas.get(member)?.exhausted)
+    const eligible = usable.filter(member => !quotas.get(member)?.exhausted && !quotas.get(member)?.reserved)
     if (eligible.length === 0) {
+      const reserved = usable.flatMap(member => quotas.get(member)?.reserved ?? [])
+      if (reserved.length > 0) {
+        // A member still cooling down may serve soon: report that wait instead.
+        if (usable.length < routable.length) return []
+        throw this.usageLimitError(poolId, reserved)
+      }
       throw this.quotaExhaustedError(poolId)
     }
     const included = eligible.filter(member => quotas.get(member)?.creditFunded !== true)
@@ -486,7 +503,19 @@ export class PoolAdapter extends LlmAdapter {
     return new LlmError(message, QUOTA_EXCEEDED_CODE)
   }
 
+  /** Every usable account is at a configured limit (or out of quota): stop, never dip into a reserve. */
+  private usageLimitError(poolId: string, reserved: { until?: number }[]): LlmError {
+    const resets = reserved.flatMap(entry => entry.until ?? [])
+    const wait = resets.length === 0 ? '' : ` The first one returns in ${formatDuration(Math.max(0, Math.min(...resets) - Date.now()))}.`
+    const message = `pool "${poolId}": no account is available below its configured usage limit. Request stopped.${wait}`
+      + ' Wait for the window to reset, or raise the limit in Settings > Subscriptions > Manage.'
+      + ' 没有账号低于已设置的用量上限，已停止请求。请等待额度窗口重置，或在设置 → 订阅 → 管理中调高上限。'
+    this.options.onWarn(message)
+    return new LlmError(message, QUOTA_EXCEEDED_CODE)
+  }
+
   /** Pin the serving member to the session (with bounded memory). */
+
   private remember(poolId: string, sessionId: GenerateOptions['sessionId'], member: ConcretePoolMember): void {
     if (sessionId === undefined) return
     const key = stickyKey(poolId, sessionId)

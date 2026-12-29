@@ -12,6 +12,7 @@ import { notifyDisplayNameChange } from './display-name-events.js'
 import { dialogLayout, providerSettingsCss } from './provider-settings-styles.js'
 import { SubscriptionTabs } from './SubscriptionTabs.js'
 import { SettingHelp } from './SettingHelp.js'
+import { AccountUsageLimits } from './AccountUsageLimits.js'
 import { CODEX_DEFAULT_MAX_TOKENS } from '../codex-budget-defaults.js'
 
 interface Catalog {
@@ -253,6 +254,13 @@ export function ProviderAccountManager({ provider, name, accountsVersion, rpc, t
             </label>
             <label><input type="checkbox" checked={preferences.poolEnabled !== false}
               onChange={event => edit(account.key, { ...preferences, poolEnabled: event.target.checked })} /> {t('accountsPoolEnabled')}</label>
+            {preferences.poolEnabled !== false && <AccountUsageLimits provider={provider} account={account.key} rpc={rpc} t={t}
+              active={activeAccount === account.key} limits={preferences.usageLimits}
+              savedLimits={catalog.settings.accounts?.[account.key]?.usageLimits}
+              onChange={usageLimits => {
+                const { usageLimits: _previous, ...rest } = preferences
+                edit(account.key, usageLimits === undefined ? rest : { ...rest, usageLimits })
+              }} />}
             <label><input type="checkbox" checked={preferences.independentEntry === true}
               onChange={event => edit(account.key, { ...preferences, independentEntry: event.target.checked })} /> {t('accountsIndependent')}</label>
             <p className="dsh-subscription-hint">{t('accountsIndependentHint')}</p>

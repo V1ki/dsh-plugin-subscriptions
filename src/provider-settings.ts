@@ -4,6 +4,7 @@ import { dirname } from 'node:path'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { PROVIDER_IDS, type ProviderId } from './auth/store.js'
 import { parseJsonText } from './json-text.js'
+import { USAGE_LIMIT_KINDS, type UsageLimits } from './usage-limits.js'
 
 export const PROVIDER_TOOLS = {
   codex: ['image_generate', 'web_search'],
@@ -28,6 +29,8 @@ export interface AccountPreferences {
   independentEntry?: boolean
   /** Absent allows every model; [] allows none. */
   poolModels?: string[]
+  /** Percent of each window the pool may use; absent never holds quota back. */
+  usageLimits?: UsageLimits
 }
 export interface ProviderPreferences {
   /** Presentation only; never used as a provider or model routing key. */
@@ -59,7 +62,22 @@ interface Document {
   toolHistory: ToolRevision[]
 }
 
-export function validatePreferences(provider: ProviderId, input: unknown): ProviderPreferences {
+function parseUsageLimits(input: unknown): UsageLimits {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('usageLimits must be a window-to-percent map')
+  const limits: UsageLimits = {}
+  for (const [name, value] of Object.entries(input)) {
+    const kind = USAGE_LIMIT_KINDS.find(entry => entry === name)
+    if (kind === undefined) throw new Error(`unsupported usage limit window: ${name}`)
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 100) {
+      throw new Error('usage limits must be whole percentages from 1 to 100')
+    }
+    limits[kind] = value
+  }
+  return limits
+}
+
+export function validatePreferences(
+provider: ProviderId, input: unknown): ProviderPreferences {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('settings must be an object')
   const raw = input as Record<string, unknown>
   const result: ProviderPreferences = {}
@@ -105,6 +123,10 @@ export function validatePreferences(provider: ProviderId, input: unknown): Provi
       if (account.poolModels !== undefined) {
         if (!Array.isArray(account.poolModels) || account.poolModels.some(id => typeof id !== 'string' || !id.trim())) throw new Error('poolModels must be an array of model ids')
         parsed.poolModels = [...new Set(account.poolModels as string[])]
+      }
+      if (account.usageLimits !== undefined) {
+        const limits = parseUsageLimits(account.usageLimits)
+        if (Object.keys(limits).length) parsed.usageLimits = limits
       }
       result.accounts[key] = parsed
     }

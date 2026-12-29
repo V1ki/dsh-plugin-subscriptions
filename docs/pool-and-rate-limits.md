@@ -37,6 +37,16 @@ For Codex accounts (`src/providers/pool-usage.ts`, `codexCreditsFunded`):
   1. **Included quota** (`creditFunded !== true`): every account with remaining included subscription quota (including `95%–99%` near-full accounts).
   2. **Credit-funded fallback** (`creditFunded === true`): accounts at `>= 100%` with spendable Codex credits. These always rank **after** every account that still has included quota.
 
+### Usage limits
+
+An account can hold back part of its quota from the pool (`usageLimits` in the account preferences, edited under **Manage**). Each of `session` (5-hour), `weekly` and `monthly` takes a whole percentage from 1 to 100; an absent value sets no limit. A window reported as `other` with a monthly length counts as `monthly`; other `other` windows are not limited.
+
+- A member is skipped when a window that applies to its model has `usedPercent >= limit` and has not reached its `resetsAt`. This applies to every strategy and to Codex accounts with purchased credits.
+- When no account is left, the request stops with a `QUOTA` error that names the earliest return, if the provider disclosed it. If another account is only cooling down, its cooldown is reported instead.
+- Accounts with limits wait for an expired usage snapshot to refresh. A failed lookup keeps the last known reading until the reset time passes. With no reading at all (first lookup failed, or a provider without a usage endpoint) the account stays usable.
+- The limit is not exact: snapshots are cached for 5 minutes and requests already in flight are never interrupted.
+- Only pooled LLM routing is affected. Independent account entries, tools, image generation and `pool.enabled: false` ignore limits.
+
 ### Strategy Comparison
 
 | Strategy | Ranking Formula | Near-Full (`95%–<100%`) | Session Stickiness |

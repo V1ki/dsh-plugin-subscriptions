@@ -15,6 +15,7 @@ import { isMissingOrInvalidCredential, OAuthEndpointError } from './common.js'
 import type { ProviderUsage, UsageWindow } from './common.js'
 import type { ProviderId } from '../auth/store.js'
 import type { ConcretePoolMember } from './pool-family.js'
+import { reachedUsageLimits, usageLimitsResetAt, type UsageLimits } from '../usage-limits.js'
 
 /** Near-full members are tried only after members below this fill level. */
 export const QUOTA_FULL_PERCENT = 95
@@ -45,6 +46,8 @@ export interface MemberQuota {
    * Ranked after every account that still has included quota.
    */
   creditFunded?: true
+  /** A configured usage limit holds this account back; `until` is when it lifts, if known. */
+  reserved?: { until?: number }
   /** Burn rate in strategy-specific units; 0 when unmeasured. */
   urgency: number
   /** Epoch ms of the snapshot this was computed from; 0 when none. */
@@ -64,6 +67,8 @@ export interface QuotaLookupOptions {
   fresh?: boolean
   /** Require a snapshot fetched at or after this epoch ms (still respects failure cooldowns). */
   minFetchedAt?: number
+  /** The account's configured usage limits. */
+  limits?: UsageLimits
 }
 
 /** Options controlling cache-bypass pacing for {@link PoolUsageTracker.snapshotFor}. */
@@ -157,7 +162,7 @@ export class PoolUsageTracker {
       const withinWindow = Date.now() - entry.at < (entry.cooldownMs ?? this.ttlMs)
       if (entry.snapshot !== undefined) {
         const fresh = withinWindow && entry.at >= minFetchedAt
-        const quota = this.score(member, entry, normalized, fresh)
+        const quota = this.score(member, entry, normalized, fresh, options?.limits)
         if (fresh) return quota
         if (options?.fresh !== true && !quota.exhausted && !quota.creditFunded && entry.at !== Number.NEGATIVE_INFINITY) {
           void this.refresh(key, fetcher).catch(() => undefined)
@@ -165,7 +170,7 @@ export class PoolUsageTracker {
         }
         // A reset may have restored the subscription since the last lookup.
       } else if (withinWindow) {
-        return this.failedQuota(member, entry.error, entry.lastSnapshot)
+        return this.failedQuota(member, entry.error, entry.lastSnapshot, options?.limits)
       }
       // The cooldown expired: fall through to a fresh, blocking attempt.
     }
@@ -174,16 +179,17 @@ export class PoolUsageTracker {
       const stored = this.entries.get(key)
       const current = stored?.snapshot === snapshot ? stored : undefined
       const fresh = current !== undefined && Number.isFinite(current.at) && current.at >= minFetchedAt
-      return this.score(member, { snapshot, at: current?.fetchedAt ?? Date.now() }, normalized, fresh)
+      return this.score(member, { snapshot, at: current?.fetchedAt ?? Date.now() }, normalized, fresh, options?.limits)
     } catch (error: unknown) {
-      return this.failedQuota(member, error, entry?.snapshot ?? entry?.lastSnapshot)
+      return this.failedQuota(member, error, entry?.snapshot ?? entry?.lastSnapshot, options?.limits)
     }
   }
 
-  /** Keep a known blocked or credit-funded state through usage-endpoint failures. */
-  private failedQuota(member: ConcretePoolMember, error: unknown, snapshot?: ProviderUsage): MemberQuota {
+  /** Keep a known blocked, reserved or credit-funded state through usage-endpoint failures. */
+  private failedQuota(member: ConcretePoolMember, error: unknown, snapshot?: ProviderUsage, limits?: UsageLimits): MemberQuota {
     const degraded = degradedQuota(error)
-    const previous = snapshot === undefined ? undefined : this.score(member, { snapshot, at: 0 })
+    const previous = snapshot === undefined ? undefined : this.score(member, { snapshot, at: 0 }, false, false, limits)
+    if (previous?.reserved) return { ...degraded, available: false, urgency: 0, reserved: previous.reserved }
     if (previous?.exhausted) return { ...degraded, available: false, exhausted: true }
     if (previous?.creditFunded) return { ...degraded, available: false, urgency: 0, creditFunded: true }
     return degraded
@@ -343,7 +349,7 @@ export class PoolUsageTracker {
   }
 
   /** Score one member against a snapshot's windows. */
-  private score(member: ConcretePoolMember, entry: SnapshotEntry, normalized = false, fresh = false): MemberQuota {
+  private score(member: ConcretePoolMember, entry: SnapshotEntry, normalized = false, fresh = false, limits?: UsageLimits): MemberQuota {
     const windows = entry.snapshot.supported
       ? (entry.snapshot.windows ?? []).filter(window =>
         Number.isFinite(window.usedPercent) && windowApplies(window, member.model, member.provider))
@@ -357,6 +363,18 @@ export class PoolUsageTracker {
     const windowExhausted = windows.some(window => window.usedPercent >= QUOTA_EXHAUSTED_PERCENT)
     const creditFunded = windowExhausted && codexCreditsFunded(entry.snapshot, member.provider)
     const exhausted = windowExhausted && !creditFunded
+    // A limit outranks purchased credits: reserved quota is never spent on them.
+    const reached = limits === undefined || exhausted ? [] : reachedUsageLimits(windows, limits, Date.now())
+    if (reached.length > 0) {
+      const until = usageLimitsResetAt(reached)
+      return {
+        available: false,
+        urgency: 0,
+        fetchedAt: entry.at,
+        ...fresh ? { freshEvidence: true as const } : {},
+        reserved: until === undefined ? {} : { until },
+      }
+    }
     return {
       available: available && !creditFunded,
       urgency: creditFunded ? 0 : urgency,
