@@ -256,6 +256,7 @@ export function ProviderAccountManager({ provider, name, accountsVersion, rpc, t
               onChange={event => edit(account.key, { ...preferences, poolEnabled: event.target.checked })} /> {t('accountsPoolEnabled')}</label>
             {preferences.poolEnabled !== false && <AccountUsageLimits provider={provider} account={account.key} rpc={rpc} t={t}
               active={activeAccount === account.key} limits={preferences.usageLimits}
+              savedLimits={catalog.settings.accounts?.[account.key]?.usageLimits}
               onChange={usageLimits => {
                 const { usageLimits: _previous, ...rest } = preferences
                 edit(account.key, usageLimits === undefined ? rest : { ...rest, usageLimits })
