@@ -39,6 +39,7 @@ import {
   ModelCatalogCache,
   discoverAcrossAccounts,
   discoverOrRetryAuth,
+  isCatalogCooldown,
   isDiscoveryAborted,
   isMissingOrInvalidCredential,
   oauthEndpointError,
@@ -858,7 +859,19 @@ export class ClaudeAdapter extends LlmAdapter {
   }
 
   /** Drop cached catalogs after login/logout so the next list does not reuse a stale plan. */
-  clearAccountCatalog(account?: string): void {
+  clearAccountCatalog(account?: string, soft = false): void {
+    if (soft) {
+      if (account === undefined) {
+        this.catalog.expire()
+        for (const cache of this.accountCatalogs.values()) cache.expire()
+      } else if (account === this.catalogOwner || this.catalogOwner === undefined) {
+        this.catalog.expire()
+        this.accountCatalogs.get(account)?.expire()
+      } else {
+        this.accountCatalogs.get(account)?.expire()
+      }
+      return
+    }
     if (account === undefined) { this.accountCatalogsInvalidated = true; this.invalidatedAccounts.clear() }
     else this.invalidatedAccounts.add(account)
     if (account === undefined) {
@@ -1004,6 +1017,7 @@ export class ClaudeAdapter extends LlmAdapter {
       }))
     } catch (error: unknown) {
       if (isDiscoveryAborted(error, signal)) throw error
+      if (isCatalogCooldown(error)) return this.staticModels(provider)
       if (isMissingOrInvalidCredential(error)) return []
       this.options.onWarn?.(
         `claude model discovery failed; using the built-in catalog (${errorChain(error)})`,

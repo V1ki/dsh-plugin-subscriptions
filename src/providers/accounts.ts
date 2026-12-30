@@ -55,8 +55,13 @@ export interface AccountAwareAdapter extends LlmAdapter {
    * lets adapters with account-specific limits resolve that member conservatively.
    */
   resolveOwnModel(provider: string, model: string, account?: string): Promise<LlmResolvedModelInfo>
-  /** Drop cached catalogs: one account, or every account when omitted (login/logout). */
-  clearAccountCatalog(account?: string): void
+  /**
+   * Drop cached catalogs: one account, or every account when omitted (login/logout).
+   * @param soft - when true, keep last-known/persisted snapshots and only expire
+   *   freshness / failure cooldowns (Settings force-refresh). Hard clear (default)
+   *   wipes memory and disk after auth transitions.
+   */
+  clearAccountCatalog(account?: string, soft?: boolean): void
 }
 
 /** Options for {@link unionAccountCatalogs}. */

@@ -187,6 +187,9 @@ test('chat subscription: skipped discovery does not warn or cache the built-in f
   assert.equal(warnings.length, 1)
   assert.match(warnings[0]!, /No models reported for this account/)
 
+  // Soft-expire clears the failure cooldown (Settings force-refresh) without
+  // dropping a durable snapshot the empty catalog never wrote.
+  adapter.clearAccountCatalog(undefined, true)
   discovered = [{ id: 'live-preview', name: 'Live Preview' }]
   assert.deepEqual((await adapter.listModels('qwen')).map(model => model.id), ['live-preview'])
   assert.equal((await adapter.resolveOwnModel('qwen', 'live-preview')).name, 'Live Preview')

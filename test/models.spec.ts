@@ -22,15 +22,24 @@ import { GrokAdapter } from '../src/providers/grok.js'
 import { ClaudeAdapter, claudeRequestBody, fetchClaudeModels } from '../src/providers/claude.js'
 import { Config } from '../src/index.js'
 import { CopilotAdapter, fetchCopilotModels } from '../src/providers/copilot.js'
-import { ModelCatalogCache } from '../src/providers/common.js'
+import {
+  CATALOG_FAILURE_COOLDOWN_MAX_MS,
+  CATALOG_FAILURE_COOLDOWN_MIN_MS,
+  CatalogCooldownError,
+  discoverOrRetryAuth,
+  isCatalogCooldown,
+  ModelCatalogCache,
+  OAuthEndpointError,
+} from '../src/providers/common.js'
 import { AccountTokenManager } from '../src/providers/accounts.js'
 import { PoolAdapter } from '../src/providers/pool.js'
 import { poolKey } from '../src/providers/pool-family.js'
 import { PoolHealthRegistry } from '../src/providers/pool-health.js'
 import { PoolUsageTracker } from '../src/providers/pool-usage.js'
 import type { CatalogPersistence, CatalogSnapshot, FetchFn } from '../src/providers/common.js'
-import type { ClaudeSession, CodexSession, CopilotSession, GrokSession } from '../src/auth/store.js'
+import type { ClaudeSession, CodexSession, CopilotSession, GrokSession, ProviderId } from '../src/auth/store.js'
 import { oauthEndpointError, withTimeout } from '../src/providers/common.js'
+import { LlmError } from '@deepseek-ai/dsh-llm'
 
 const STATIC_CODEX = [{ id: 'gpt-5.1-codex', name: 'GPT-5.1 Codex' }]
 const STATIC_CLAUDE = [{ id: 'claude-opus-4-5', name: 'Claude Opus 4.5' }]
@@ -1292,6 +1301,8 @@ test('ModelCatalogCache keeps last-known metadata until a scheduled or explicit 
 test('ModelCatalogCache resolve on a cold cache without persistence awaits one fetch', async () => {
   const cache = new ModelCatalogCache()
   assert.equal(await cache.resolve(() => Promise.reject(new Error('offline'))), undefined)
+  // A failure cooldown must not block an explicit expire/forced path forever.
+  cache.expire()
   const models = await cache.resolve(() => Promise.resolve([{ id: 'a', name: 'A' }]))
   assert.deepEqual(models?.map(model => model.id), ['a'])
 })
@@ -1317,6 +1328,230 @@ test('ModelCatalogCache invalidate drops in-flight work so it cannot write back'
   assert.deepEqual((await first).map(model => model.id), ['expired'])
   assert.deepEqual((await second).map(model => model.id), ['good'])
   assert.deepEqual(cache.lastKnown()?.map(model => model.id), ['good'])
+})
+
+test('ModelCatalogCache ignores a stale failure after invalidate', async () => {
+  const cache = new ModelCatalogCache()
+  let failFirst!: (error: Error) => void
+  const first = assert.rejects(cache.get(() => new Promise((_resolve, reject) => {
+    failFirst = reject
+  })), /old transport failure/)
+  await settle()
+  cache.invalidate()
+  failFirst(new Error('old transport failure'))
+  await first
+  assert.equal(cache.failureCooldownActive(), false)
+  let reads = 0
+  const fresh = await cache.get(async () => {
+    reads += 1
+    return [{ id: 'fresh', name: 'Fresh' }]
+  }, true)
+  assert.equal(reads, 1)
+  assert.deepEqual(fresh.map(model => model.id), ['fresh'])
+})
+
+test('ModelCatalogCache soft expire prevents a stale success overwriting the new refresh', async () => {
+  const cache = new ModelCatalogCache(undefined, 0)
+  await cache.get(async () => [{ id: 'last-known', name: 'Last Known' }])
+  let finishFirst!: (models: { id: string; name: string }[]) => void
+  const first = cache.get(() => new Promise(resolve => {
+    finishFirst = resolve
+  }))
+  await settle()
+  cache.expire()
+  assert.deepEqual(cache.lastKnown()?.map(model => model.id), ['last-known'])
+  await cache.get(async () => [{ id: 'fresh', name: 'Fresh' }])
+  finishFirst([{ id: 'stale', name: 'Stale' }])
+  await first
+  assert.deepEqual(cache.lastKnown()?.map(model => model.id), ['fresh'])
+})
+
+test('ModelCatalogCache stale settlement does not detach a new in-flight refresh', async () => {
+  const cache = new ModelCatalogCache(undefined, 0)
+  let finishFirst!: (models: { id: string; name: string }[]) => void
+  let finishSecond!: (models: { id: string; name: string }[]) => void
+  const first = cache.get(() => new Promise(resolve => { finishFirst = resolve }))
+  await settle()
+  cache.expire()
+  const second = cache.get(() => new Promise(resolve => { finishSecond = resolve }))
+  await settle()
+  finishFirst([{ id: 'stale', name: 'Stale' }])
+  await first
+  let thirdReads = 0
+  const third = cache.get(async () => {
+    thirdReads += 1
+    return [{ id: 'unexpected', name: 'Unexpected' }]
+  })
+  await settle()
+  finishSecond([{ id: 'fresh', name: 'Fresh' }])
+  const [, joined] = await Promise.all([second, third])
+  assert.equal(thirdReads, 0)
+  assert.deepEqual(joined.map(model => model.id), ['fresh'])
+})
+
+test('ModelCatalogCache stale double 401 cannot clear a newer login catalog', async () => {
+  const cache = new ModelCatalogCache()
+  let failRetry!: (error: Error) => void
+  let attempts = 0
+  const first = assert.rejects(cache.get(() => discoverOrRetryAuth(
+    async () => undefined,
+    cache,
+    async () => {
+      attempts += 1
+      if (attempts === 1) throw new OAuthEndpointError('unauthorized', 401)
+      return new Promise<{ id: string; name: string }[]>((_resolve, reject) => { failRetry = reject })
+    },
+  )), /unauthorized/)
+  await settle()
+  assert.equal(attempts, 2)
+  cache.invalidate()
+  await cache.get(async () => [{ id: 'new-login', name: 'New Login' }])
+  failRetry(new OAuthEndpointError('unauthorized', 401))
+  await first
+  assert.deepEqual(cache.lastKnown()?.map(model => model.id), ['new-login'])
+  assert.equal(cache.failureCooldownActive(), false)
+})
+
+test('ModelCatalogCache preferCached and resolve cool down after a cold failure', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_700_000_000_000 })
+  const cache = new ModelCatalogCache()
+  let reads = 0
+  const failing = async () => {
+    reads += 1
+    throw new Error('offline')
+  }
+  await assert.rejects(() => cache.get(failing), /offline/)
+  assert.equal(reads, 1)
+  await assert.rejects(() => cache.get(failing, true), error => {
+    assert.ok(isCatalogCooldown(error))
+    assert.equal((error as CatalogCooldownError).cause instanceof Error, true)
+    return true
+  })
+  assert.equal(await cache.resolve(failing), undefined)
+  assert.equal(reads, 1, 'preferCached and resolve must not retry during the cooldown')
+  // Forced refresh (hourly / Settings) bypasses the negative cache.
+  await assert.rejects(() => cache.get(failing, false), /offline/)
+  assert.equal(reads, 2)
+  assert.ok(cache.failureCooldownActive())
+  t.mock.timers.tick(CATALOG_FAILURE_COOLDOWN_MIN_MS)
+  await assert.rejects(() => cache.get(failing, true), /offline/)
+  assert.equal(reads, 3, 'after the window elapses preferCached may retry once')
+})
+
+test('ModelCatalogCache failure backoff doubles up to the cap and honors retryAfterMs', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_700_000_000_000 })
+  const cache = new ModelCatalogCache()
+  let reads = 0
+  const failing = async () => {
+    reads += 1
+    throw new Error('offline')
+  }
+  await assert.rejects(() => cache.get(failing))
+  t.mock.timers.tick(CATALOG_FAILURE_COOLDOWN_MIN_MS - 1)
+  await assert.rejects(() => cache.get(failing, true), isCatalogCooldown)
+  assert.equal(reads, 1)
+  t.mock.timers.tick(1)
+  await assert.rejects(() => cache.get(failing))
+  assert.equal(reads, 2)
+  // Second miss: 60s cooldown.
+  t.mock.timers.tick(CATALOG_FAILURE_COOLDOWN_MIN_MS * 2 - 1)
+  await assert.rejects(() => cache.get(failing, true), isCatalogCooldown)
+  assert.equal(reads, 2)
+  t.mock.timers.tick(1)
+  await assert.rejects(() => cache.get(failing))
+  assert.equal(reads, 3)
+  const retry = new ModelCatalogCache()
+  await assert.rejects(() => retry.get(() => Promise.reject(
+    new OAuthEndpointError('rate limited', 429, undefined, 90_000),
+  )))
+  t.mock.timers.tick(89_999)
+  await assert.rejects(() => retry.get(() => Promise.reject(new Error('unused')), true), isCatalogCooldown)
+  t.mock.timers.tick(1)
+  let retried = 0
+  await assert.rejects(() => retry.get(async () => {
+    retried += 1
+    throw new Error('still down')
+  }, true))
+  assert.equal(retried, 1)
+  assert.ok(CATALOG_FAILURE_COOLDOWN_MAX_MS >= 90_000)
+})
+
+test('ModelCatalogCache invalidate clears failure cooldown; 401 double-failure still cools down', async () => {
+  const cache = new ModelCatalogCache()
+  let reads = 0
+  await assert.rejects(() => cache.get(async () => {
+    reads += 1
+    throw new Error('offline')
+  }))
+  cache.invalidate()
+  assert.equal(cache.failureCooldownActive(), false)
+  await assert.rejects(() => cache.get(async () => {
+    reads += 1
+    throw new Error('offline again')
+  }, true))
+  assert.equal(reads, 2, 'plain invalidate must allow an immediate retry after re-login')
+
+  const auth = new ModelCatalogCache()
+  let attempts = 0
+  await assert.rejects(() => auth.get(() => discoverOrRetryAuth(
+    async () => undefined,
+    auth,
+    async () => {
+      attempts += 1
+      throw new OAuthEndpointError('unauthorized', 401)
+    },
+  )))
+  assert.equal(attempts, 2)
+  assert.equal(auth.failureCooldownActive(), true)
+  let cooled = 0
+  await assert.rejects(() => auth.get(async () => {
+    cooled += 1
+    throw new Error('should not run')
+  }, true), isCatalogCooldown)
+  assert.equal(cooled, 0, '401 invalidate must seed the negative cache in the same turn')
+})
+
+test('ModelCatalogCache does not cool down caller aborts or missing credentials', async () => {
+  const cache = new ModelCatalogCache()
+  const abort = new Error('aborted')
+  abort.name = 'AbortError'
+  await assert.rejects(() => cache.get(() => Promise.reject(abort)))
+  assert.equal(cache.failureCooldownActive(), false)
+  let reads = 0
+  await assert.rejects(() => cache.get(async () => {
+    reads += 1
+    throw abort
+  }, true))
+  assert.equal(reads, 1)
+
+  const creds = new ModelCatalogCache()
+  await assert.rejects(() => creds.get(() => Promise.reject(
+    new LlmError('gone', 'MISSING_CREDENTIAL'),
+  )))
+  assert.equal(creds.failureCooldownActive(), false)
+
+  const timed = new ModelCatalogCache()
+  const timeout = new Error('timed out')
+  timeout.name = 'TimeoutError'
+  await assert.rejects(() => timed.get(() => Promise.reject(timeout)))
+  assert.equal(timed.failureCooldownActive(), true, 'discovery timeouts enter the negative cache')
+})
+
+test('ModelCatalogCache expire keeps last-known while clearing failure cooldown', async () => {
+  const cache = new ModelCatalogCache(undefined, 0)
+  await cache.get(() => Promise.resolve([{ id: 'a', name: 'A' }]))
+  await assert.rejects(() => cache.get(() => Promise.reject(new Error('offline'))))
+  cache.expire()
+  assert.deepEqual(cache.lastKnown()?.map(model => model.id), ['a'])
+  assert.equal(cache.failureCooldownActive(), false)
+  assert.equal(cache.cached(), undefined)
+  let reads = 0
+  await assert.rejects(() => cache.get(async () => {
+    reads += 1
+    throw new Error('still offline')
+  }))
+  assert.equal(reads, 1)
+  assert.deepEqual(cache.lastKnown()?.map(model => model.id), ['a'])
 })
 
 test('grok resolveModel on a cold cache fetches the catalog itself', async () => {
@@ -1735,6 +1970,72 @@ test('copilot listModels treats an empty discovered catalog as a failure', async
   assert.deepEqual(models.map(model => model.id), ['gpt-4o'])
   assert.equal(warnings.length, 1)
   assert.match(warnings[0], /empty catalog/)
+})
+
+test('failing Copilot discovery does not re-hit or re-warn during preferCached cooldown (issue #287)', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_700_000_000_000 })
+  let modelCalls = 0
+  const fetchFn: FetchFn = (async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url.includes('update.code.visualstudio.com')) {
+      return new Response(JSON.stringify(['1.2.3']), { status: 200 })
+    }
+    modelCalls += 1
+    await new Promise(resolve => setTimeout(resolve, 20))
+    return new Response(JSON.stringify({
+      data: [{ id: 'm', model_picker_enabled: false }],
+    }), { status: 200 })
+  }) as FetchFn
+  const warnings: string[] = []
+  const copilot = copilotAdapter({ session: copilotSession, fetchFn, warnings })
+  const claude = new ClaudeAdapter({
+    models: STATIC_CLAUDE,
+    streamIdleTimeoutMs: 1000,
+    tokens: memoryTokens<ClaudeSession>(undefined),
+    discovery: false,
+  })
+  // Mirror production families: only the requested provider is discovered.
+  const families = async (provider?: ProviderId) => {
+    if (provider === 'copilot') {
+      const models = await copilot.listOwnModels('copilot', 'acct', undefined, true)
+      return new Map([[poolKey('copilot', models[0]?.id ?? 'fallback'), {
+        members: [{ provider: 'copilot' as const, account: 'acct', model: models[0]?.id ?? 'fallback' }],
+      }]])
+    }
+    if (provider === 'claude') {
+      return new Map([[poolKey('claude', 'c'), {
+        members: [{ provider: 'claude' as const, account: 'a', model: 'c' }],
+      }]])
+    }
+    return new Map()
+  }
+  const pool = new PoolAdapter({
+    adapters: { copilot, claude },
+    health: new PoolHealthRegistry(),
+    usage: new PoolUsageTracker(() => undefined),
+    strategy: 'priority',
+    switchMargin: 2,
+    defaultAccount: async () => 'acct',
+    families,
+    tiers: {},
+    onWarn: () => {},
+  })
+  const wall0 = performance.now()
+  assert.equal(await pool.owns('claude', 'c'), true)
+  assert.ok(performance.now() - wall0 < 100, 'claude owns must not await Copilot discovery')
+  assert.equal(modelCalls, 0)
+  // Warm Copilot's failure cache once, then ensure preferCached rebuilds stay quiet.
+  await copilot.listOwnModels('copilot', 'acct', undefined, true)
+  assert.equal(modelCalls, 1)
+  assert.equal(warnings.length, 1)
+  for (let i = 0; i < 5; i++) {
+    // Stay under the 30s failure cooldown while exceeding the 5s pools TTL.
+    t.mock.timers.tick(5_000)
+    assert.equal(await pool.owns('claude', 'c'), true)
+    await copilot.listOwnModels('copilot', 'acct', undefined, true)
+  }
+  assert.equal(modelCalls, 1, 'Copilot must not be re-fetched during the failure cooldown')
+  assert.equal(warnings.length, 1, 'cooldown fallbacks must not re-warn')
 })
 
 test('copilot listModels without discovery serves the static catalog', async () => {

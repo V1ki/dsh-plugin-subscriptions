@@ -1830,27 +1830,32 @@ export function apply(ctx: Context, config: Config): void {
   const autoAccounts = poolConfig?.autoAccounts ?? poolConfig?.autoFamilies ?? true
   if (poolConfig?.enabled !== false && adapters.size >= 1) {
     poolHealth = new PoolHealthRegistry({ enabled: poolCooldownEnabled() })
-    const families = async (): Promise<Map<string, PoolDefinition>> => {
+    const families = async (provider?: ProviderId): Promise<Map<string, PoolDefinition>> => {
       const pools = new Map<string, PoolDefinition>()
       if (autoAccounts) {
         // Discover each account's catalog separately: a model only pools the
         // accounts that actually list it (Plus is not asked to serve Pro-only
-        // models). A hang or discovery failure sits that account out.
+        // models). A hang or discovery failure sits that account out. Scope by
+        // provider when the pool asks for one route so a slow sibling cannot
+        // delay unrelated owns/prepareCall/stream hot paths.
         const sources: Parameters<typeof buildAccountPools>[0] = {}
-        await Promise.all([...adapters].map(async ([provider, adapter]) => {
+        const entries = provider === undefined
+          ? [...adapters]
+          : adapters.has(provider) ? [[provider, adapters.get(provider)!] as const] : []
+        await Promise.all(entries.map(async ([route, adapter]) => {
           try {
-            const accounts = (await accountTokens.get(provider)?.list() ?? []).map(entry => entry.key)
+            const accounts = (await accountTokens.get(route)?.list() ?? []).map(entry => entry.key)
             if (accounts.length === 0) return
             const catalogs = (await Promise.all(accounts.map(async account => {
               const models = await withTimeout(
-                signal => adapter.listOwnModels(provider, account, signal, true),
+                signal => adapter.listOwnModels(route, account, signal, true),
                 POOL_USAGE_TIMEOUT_MS,
               )
-              const settings = preferences.get(provider).accounts
+              const settings = preferences.get(route).accounts
               const policy = settings && Object.hasOwn(settings, account) ? settings[account] : undefined
               return models === undefined ? undefined : { account, models: models.filter(model => accountAllowsPool(policy, model.id)) }
             }))).filter(entry => entry !== undefined)
-            if (catalogs.length > 0) sources[provider] = { catalogs }
+            if (catalogs.length > 0) sources[route] = { catalogs }
           } catch {
             // Discovery failures are already reported by the owning adapter.
           }
@@ -1860,6 +1865,7 @@ export function apply(ctx: Context, config: Config): void {
       for (const [id, members] of Object.entries(poolConfig?.families ?? {})) {
         if (members.length === 0) continue
         const owner = members[0].provider
+        if (provider !== undefined && owner !== provider) continue
         const kept = members.filter(member => member.provider === owner)
         if (kept.length < members.length) {
           onWarn(`pool "${id}": cross-provider members are ignored; only ${owner} accounts are pooled`)
@@ -1944,9 +1950,9 @@ export function apply(ctx: Context, config: Config): void {
       if (force) {
         codexVersion.invalidate()
         claudeVersion.invalidate()
-        // This is not an auth transition: retain health, usage and Copilot
-        // reasoning replay, but bypass every account's discovery cache.
-        for (const adapter of adapters.values()) adapter.clearAccountCatalog()
+        // Soft expire keeps last-known/persisted snapshots so a failed
+        // offline refresh cannot push healthy providers into a cold slow path.
+        for (const adapter of adapters.values()) adapter.clearAccountCatalog(undefined, true)
         poolAdapter?.invalidate()
         for (const [route, handle] of handles) handle.replace([route])
       }
@@ -2069,7 +2075,8 @@ export function apply(ctx: Context, config: Config): void {
       if (force) {
         if (provider === 'codex') codexVersion.invalidate()
         if (provider === 'claude') claudeVersion.invalidate()
-        adapter.clearAccountCatalog()
+        // Soft expire: keep last-known until a new fetch succeeds.
+        adapter.clearAccountCatalog(undefined, true)
         poolAdapter?.invalidate()
       }
       const models = await fullCatalogs.get(provider)!(provider)

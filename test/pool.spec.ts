@@ -204,7 +204,7 @@ function makePool(
     families?: Map<string, PoolDefinition>
     tiers?: Record<string, PoolMemberRef[]>
     defaultAccount?: string
-    familiesFn?: () => Promise<Map<string, PoolDefinition>>
+    familiesFn?: (provider?: ProviderId) => Promise<Map<string, PoolDefinition>>
     cooldown?: boolean
   } = {},
 ): PoolHarness {
@@ -413,6 +413,47 @@ test('invalidate drops the pools snapshot so the next read reassembles', async (
   pool.invalidate()
   await pool.owns('codex', 'm')
   assert.equal(reads, 2)
+})
+
+test('owns and modelsForProvider only assemble the target provider (issue #287)', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_700_000_000_000 })
+  const discovered: string[] = []
+  let copilotReads = 0
+  const familiesFn = async (provider?: ProviderId): Promise<Map<string, PoolDefinition>> => {
+    if (provider === 'copilot') {
+      discovered.push('copilot')
+      copilotReads += 1
+      // A hung Copilot catalog must not be reached from Claude owns().
+      await new Promise(() => undefined)
+      return new Map()
+    }
+    if (provider === 'claude') {
+      discovered.push('claude')
+      return new Map([[poolKey('claude', 'c'), {
+        members: [{ provider: 'claude', account: 'a', model: 'c' }],
+      }]])
+    }
+    discovered.push('all')
+    return new Map()
+  }
+  const { pool } = makePool(
+    {
+      claude: new FakeAdapter(() => serveOk()),
+      copilot: new FakeAdapter(() => serveOk()),
+    },
+    { familiesFn },
+  )
+  assert.equal(await pool.owns('claude', 'c'), true)
+  assert.deepEqual(discovered, ['claude'])
+  assert.equal(copilotReads, 0)
+  // Expire the per-provider snapshot and confirm repeated owns still skip copilot.
+  for (let i = 0; i < 5; i++) {
+    t.mock.timers.tick(6_000)
+    assert.equal(await pool.owns('claude', 'c'), true)
+  }
+  assert.deepEqual(discovered, ['claude', 'claude', 'claude', 'claude', 'claude', 'claude'])
+  assert.equal(await pool.modelsForProvider('claude').then(models => models.length), 0)
+  assert.equal(copilotReads, 0)
 })
 
 test('priority: the first healthy account serves', async () => {
