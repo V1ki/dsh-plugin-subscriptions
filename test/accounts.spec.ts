@@ -207,3 +207,55 @@ test('a permanent refresh failure still removes the account when nothing replace
   assert.deepEqual(notified, ['a1'])
   assert.equal(stored.has('a1'), false)
 })
+
+test('onAccountKeyChanged fires when save migrates an account to a canonical key', async () => {
+  const stored = new Map<string, TestSession>([['legacy', session('old', 1000)]])
+  const aliases = new Map<string, string>()
+  const keyChanges: Array<[string, string]> = []
+  let refreshes = 0
+  const tokens = new AccountTokenManager<TestSession>({
+    provider: 'codex',
+    displayName: 'Test',
+    makeOptions: () => ({
+      preemptMs: 60_000,
+      refresh: async current => {
+        refreshes += 1
+        return { ...current, accessToken: 'migrated', expiresAt: Date.now() + 3_600_000 }
+      },
+      isPermanent: () => false,
+    }),
+    onAccountKeyChanged: (previous, account) => {
+      keyChanges.push([previous, account])
+    },
+    io: {
+      list: () => Promise.resolve([...stored.entries()].map(([key, s]) => ({ key, session: s }))),
+      get: key => {
+        if (key === undefined) return Promise.resolve(stored.values().next().value)
+        const resolved = aliases.get(key) ?? key
+        return Promise.resolve(stored.get(resolved))
+      },
+      save: (key, value) => {
+        const target = key === 'legacy' ? 'canonical' : key
+        stored.delete('legacy')
+        stored.set(target, value)
+        aliases.set('legacy', 'canonical')
+        return Promise.resolve()
+      },
+      remove: key => {
+        stored.delete(aliases.get(key) ?? key)
+        return Promise.resolve()
+      },
+      resolve: key => Promise.resolve(aliases.get(key) ?? key),
+    },
+  })
+
+  const first = await tokens.session('legacy')
+  assert.equal(first.accessToken, 'migrated')
+  assert.deepEqual(keyChanges, [['legacy', 'canonical']])
+  assert.equal(refreshes, 1)
+
+  const second = await tokens.session('canonical')
+  assert.equal(second.accessToken, 'migrated')
+  assert.deepEqual(keyChanges, [['legacy', 'canonical']])
+  assert.equal(refreshes, 1)
+})
