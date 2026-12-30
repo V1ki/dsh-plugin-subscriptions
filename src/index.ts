@@ -1803,9 +1803,7 @@ export function apply(ctx: Context, config: Config): void {
   }, onWarn, Date.now, (provider, account, error, at, generation) => {
     try {
       if (isMissingOrInvalidCredential(error)) {
-        if (generation === undefined || quotaSnapshots.generationOf(provider, account) === generation) {
-          quotaSnapshots.remove(provider, account)
-        }
+        quotaSnapshots.remove(provider, account, generation)
       } else {
         quotaSnapshots.recordFailure(provider, account, at, undefined, generation)
       }
