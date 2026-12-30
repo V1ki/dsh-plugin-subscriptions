@@ -332,6 +332,62 @@ test('remove forgets only the named account and ignores settlements captured bef
   assert.equal(tracker.getProviderSnapshot(PROVIDER, { now: NOW + 5 }).entries.length, 2)
 })
 
+test('generation tombstones are released so account churn keeps the map bounded', () => {
+  const tracker = new QuotaSnapshotTracker()
+  for (let index = 0; index < 2_000; index++) {
+    const account = `churn-${index}`
+    tracker.observe(PROVIDER, account, usage(), NOW)
+    const generation = tracker.generationOf(PROVIDER, account)
+    tracker.remove(PROVIDER, account)
+    tracker.observe(PROVIDER, account, usage(), NOW + index, generation)
+    assert.equal(tracker.trackedGenerationCount, 0)
+  }
+  assert.deepEqual(tracker.getSnapshot({ now: NOW }).entries, [])
+})
+
+test('a removed account settlement stays rejected after unrelated generations compact the map', () => {
+  const tracker = new QuotaSnapshotTracker()
+  const account = 'removed'
+  tracker.observe(PROVIDER, account, usage(), NOW)
+  const removedGeneration = tracker.generationOf(PROVIDER, account)
+  tracker.remove(PROVIDER, account)
+
+  for (let index = 0; index < 1_000; index++) {
+    const other = `transient-${index}`
+    const generation = tracker.generationOf(PROVIDER, other)
+    tracker.remove(PROVIDER, other)
+    tracker.observe(PROVIDER, other, usage(), NOW, generation)
+  }
+  assert.equal(tracker.trackedGenerationCount, 1)
+
+  tracker.observe(PROVIDER, account, usage(), NOW + 1, removedGeneration)
+  tracker.recordFailure(PROVIDER, account, NOW + 2, undefined, removedGeneration)
+  assert.deepEqual(tracker.getProviderSnapshot(PROVIDER, { now: NOW + 3 }).entries, [])
+  assert.equal(tracker.trackedGenerationCount, 0)
+
+  const fresh = tracker.generationOf(PROVIDER, account)
+  assert.notEqual(fresh, removedGeneration)
+  tracker.observe(PROVIDER, account, usage(), NOW + 4, fresh)
+  assert.equal(tracker.getProviderSnapshot(PROVIDER, { now: NOW + 4 }).entries.length, 1)
+})
+
+test('guarded remove only acts on a currently captured generation', () => {
+  const tracker = new QuotaSnapshotTracker()
+  const account = 'guarded'
+  tracker.observe(PROVIDER, account, usage(), NOW)
+
+  const current = tracker.generationOf(PROVIDER, account)
+  tracker.remove(PROVIDER, account, current)
+  assert.equal(tracker.getProviderSnapshot(PROVIDER, { now: NOW }).entries.length, 0)
+
+  tracker.observe(PROVIDER, account, usage(), NOW + 1)
+  const stale = tracker.generationOf(PROVIDER, account)
+  tracker.remove(PROVIDER, account)
+  tracker.observe(PROVIDER, account, usage(), NOW + 2)
+  tracker.remove(PROVIDER, account, stale)
+  assert.equal(tracker.getProviderSnapshot(PROVIDER, { now: NOW + 3 }).entries.length, 1)
+})
+
 test('a fetch that settles after remove cannot revive the account through the observing hook', async () => {
   const tracker = new QuotaSnapshotTracker()
   const pending: Array<{ resolve: (value: ProviderUsage) => void; reject: (error: unknown) => void }> = []

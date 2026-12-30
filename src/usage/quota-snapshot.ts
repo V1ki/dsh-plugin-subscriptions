@@ -79,6 +79,13 @@ interface EntryRecord {
   retryAt?: number
 }
 
+interface GenerationRecord {
+  /** Current revocation generation. Globally unique and never reused. */
+  generation: number
+  /** Outstanding captures per generation; one entry per live ticket. */
+  tickets: Map<number, number>
+}
+
 const WINDOW_KINDS = new Set<UsageWindow['kind']>(['session', 'weekly', 'monthly', 'other'])
 
 function finiteNumber(value: unknown): number | undefined {
@@ -171,11 +178,14 @@ function statusOf(windows: QuotaSnapshotWindow[]): QuotaSnapshotStatus {
 export class QuotaSnapshotTracker {
   private readonly entries = new Map<string, EntryRecord>()
   /**
-   * Monotonic per-account generation, bumped whenever the account is removed.
-   * Kept after deletion so a settlement captured before the removal can never
-   * recreate the record; it only holds a number per account ever observed.
+   * Outstanding generation captures per account. A record exists only while
+   * at least one fetch still holds its captured generation; the last ticket
+   * to settle removes it. Memory is therefore bounded by in-flight usage
+   * fetches rather than by every account ever removed.
    */
-  private readonly generations = new Map<string, number>()
+  private readonly generations = new Map<string, GenerationRecord>()
+  /** Global generation source; numbers are never reused after compaction. */
+  private nextGeneration = 0
   private readonly ttlMs: number
   private readonly defaultNow: () => number
 
@@ -190,13 +200,42 @@ export class QuotaSnapshotTracker {
     return { key: `${provider}\u0000${accountKey}`, accountKey }
   }
 
+  /** Register one generation capture; concurrent captures share the current generation. */
+  private captureGeneration(key: string): number {
+    let record = this.generations.get(key)
+    if (record === undefined) {
+      record = { generation: ++this.nextGeneration, tickets: new Map() }
+      this.generations.set(key, record)
+    }
+    const generation = record.generation
+    record.tickets.set(generation, (record.tickets.get(generation) ?? 0) + 1)
+    return generation
+  }
+
+  /** Release one capture and drop the record once no ticket can still settle. */
+  private releaseGeneration(key: string, generation: number): void {
+    const record = this.generations.get(key)
+    if (record === undefined) return
+    const count = record.tickets.get(generation)
+    if (count === undefined) return
+    if (count <= 1) record.tickets.delete(generation)
+    else record.tickets.set(generation, count - 1)
+    if (record.tickets.size === 0) this.generations.delete(key)
+  }
+
   /**
-   * Current revocation generation of one account. Capture it before starting
-   * a usage fetch and pass it back to `observe` / `recordFailure` at
-   * settlement: a settlement from before a `remove` call is then ignored.
+   * Capture the current revocation generation of one account. Each call
+   * registers one outstanding ticket that must be released by `observe`,
+   * `recordFailure` or `remove` with the same generation: a settlement from
+   * before a `remove` call is then ignored.
    */
   generationOf(provider: ProviderId, account: string): number {
-    return this.generations.get(this.keyPair(provider, account).key) ?? 0
+    return this.captureGeneration(this.keyPair(provider, account).key)
+  }
+
+  /** @internal Test-only visibility into the bounded generation ticket map. */
+  get trackedGenerationCount(): number {
+    return this.generations.size
   }
 
   /**
@@ -205,17 +244,30 @@ export class QuotaSnapshotTracker {
    * or failure can no longer revive the record. The generation is bumped
    * rather than blacklisting the account: a fetch started after this call
    * captures the new generation and records normally after a fresh login.
+   * When `generation` is supplied the removal only happens if that capture is
+   * still current; a stale call releases its ticket and leaves the snapshot.
    */
-  remove(provider: ProviderId, account: string): void {
+  remove(provider: ProviderId, account: string, generation?: number): void {
     const { key } = this.keyPair(provider, account)
+    if (generation !== undefined) {
+      const current = this.generations.get(key)?.generation
+      this.releaseGeneration(key, generation)
+      if (current === undefined || current !== generation) return
+    }
     this.entries.delete(key)
-    this.generations.set(key, (this.generations.get(key) ?? 0) + 1)
+    const remaining = this.generations.get(key)
+    if (remaining !== undefined) remaining.generation = ++this.nextGeneration
   }
 
   /** Record one successful usage fetch. `completedAt` is the observation time. */
   observe(provider: ProviderId, account: string, snapshot: ProviderUsage, completedAt: number, generation?: number): void {
     const { key, accountKey } = this.keyPair(provider, account)
-    if (generation !== undefined && (this.generations.get(key) ?? 0) !== generation) return
+    if (generation !== undefined) {
+      const record = this.generations.get(key)
+      const accepted = record !== undefined && record.generation === generation
+      this.releaseGeneration(key, generation)
+      if (!accepted) return
+    }
     const raw = (typeof snapshot === 'object' && snapshot !== null ? snapshot : {}) as ProviderUsage & Record<string, unknown>
     const supplied = raw.fetchedAt !== undefined ? finiteNumber(raw.fetchedAt) : undefined
     const fetchedAt = raw.fetchedAt !== undefined ? supplied : finiteNumber(completedAt)
@@ -236,7 +288,12 @@ export class QuotaSnapshotTracker {
   /** Record one failed refresh without disturbing the last successful snapshot. */
   recordFailure(provider: ProviderId, account: string, failedAt: number, retryAt?: number, generation?: number): void {
     const { key, accountKey } = this.keyPair(provider, account)
-    if (generation !== undefined && (this.generations.get(key) ?? 0) !== generation) return
+    if (generation !== undefined) {
+      const record = this.generations.get(key)
+      const accepted = record !== undefined && record.generation === generation
+      this.releaseGeneration(key, generation)
+      if (!accepted) return
+    }
     let record = this.entries.get(key)
     if (record === undefined) {
       record = { provider, accountKey, windows: [], refreshFailed: false }
