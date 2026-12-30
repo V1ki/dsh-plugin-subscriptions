@@ -36,6 +36,7 @@ import {
   ModelCatalogCache,
   discoverAcrossAccounts,
   discoverOrRetryAuth,
+  isCatalogCooldown,
   isDiscoveryAborted,
   isDiscoveryAuthFailure,
   isMissingOrInvalidCredential,
@@ -844,7 +845,19 @@ export class CodexAdapter extends LlmAdapter {
   }
 
   /** Drop cached catalogs after login/logout so the next list does not reuse a stale plan. */
-  clearAccountCatalog(account?: string): void {
+  clearAccountCatalog(account?: string, soft = false): void {
+    if (soft) {
+      if (account === undefined) {
+        this.catalog.expire()
+        for (const cache of this.accountCatalogs.values()) cache.expire()
+      } else if (account === this.catalogOwner || this.catalogOwner === undefined) {
+        this.catalog.expire()
+        this.accountCatalogs.get(account)?.expire()
+      } else {
+        this.accountCatalogs.get(account)?.expire()
+      }
+      return
+    }
     if (account === undefined) { this.accountCatalogsInvalidated = true; this.invalidatedAccounts.clear() }
     else this.invalidatedAccounts.add(account)
     // invalidate() also drops the persisted snapshot, so a logged-out account
@@ -984,6 +997,9 @@ export class CodexAdapter extends LlmAdapter {
       // working account to the built-in catalog, which lags the backend by
       // generations: the last successful discovery is the truthful answer.
       const known = catalog.lastKnown()
+      if (isCatalogCooldown(error)) {
+        return known !== undefined ? this.listed(provider, known) : this.staticModels(provider)
+      }
       if (known !== undefined) {
         this.options.onWarn?.(
           `codex model discovery failed; using the last discovered catalog (${errorChain(error)})`,

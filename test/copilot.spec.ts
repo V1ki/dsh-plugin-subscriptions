@@ -80,6 +80,23 @@ test('latestVsCodeVersion serves the stale cache when a forced refresh fails', a
   assert.equal(await latestVsCodeVersion(offline, true), '3.1.4')
 })
 
+test('latestVsCodeVersion cools down feed failures so catalog retries skip the update host', async t => {
+  // Jump past any success TTL left by earlier tests in this file.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 25 * 3_600_000 })
+  let calls = 0
+  const failing: FetchFn = () => {
+    calls += 1
+    return Promise.reject(new Error('offline'))
+  }
+  assert.equal(await latestVsCodeVersion(failing, true), '3.1.4')
+  assert.equal(calls, 1)
+  assert.equal(await latestVsCodeVersion(failing), '3.1.4')
+  assert.equal(calls, 1, 'failure cooldown must suppress unforced retries')
+  t.mock.timers.tick(5 * 60_000)
+  assert.equal(await latestVsCodeVersion(failing), '3.1.4')
+  assert.equal(calls, 2)
+})
+
 test('exchangeCopilotToken maps the wire response and presents the editor identity', async () => {
   const { fetchFn, headers } = fakeFetch({
     [VSCODE_RELEASES_URL]: { payload: ['1.2.3'] },

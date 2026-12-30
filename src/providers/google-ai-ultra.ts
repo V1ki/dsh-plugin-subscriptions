@@ -66,7 +66,7 @@ export class GoogleAiUltraAdapter extends LlmAdapter implements AccountAwareAdap
     return this.options.models.map(({ id, name }) => ({ provider, id, name: name ?? id }))
   }
 
-  clearAccountCatalog(): void {
+  clearAccountCatalog(_account?: string, _soft?: boolean): void {
     // The catalog is fixed. Sign-in transitions clear quota cooldowns independently.
   }
 

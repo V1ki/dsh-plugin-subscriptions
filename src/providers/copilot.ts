@@ -54,6 +54,7 @@ import {
   ModelCatalogCache,
   discoverAcrossAccounts,
   discoverOrRetryAuth,
+  isCatalogCooldown,
   isDiscoveryAborted,
   isMissingOrInvalidCredential,
   oauthEndpointError,
@@ -107,6 +108,9 @@ const VSCODE_VERSION_TTL_MS = 24 * 3_600_000
 
 let vscodeVersionCache: { version: string; at: number } | undefined
 let vscodeVersionInflight: Promise<string> | undefined
+/** Short negative cache so a dead update feed is not re-hit on every catalog retry. */
+let vscodeVersionFailureAt: number | undefined
+const VSCODE_VERSION_FAILURE_TTL_MS = 5 * 60_000
 
 /**
  * Resolve the VS Code version presented as Editor-Version: the latest stable
@@ -114,16 +118,29 @@ let vscodeVersionInflight: Promise<string> | undefined
  * when the feed fails. Concurrent resolves coalesce behind one fetch.
  * @param fetchFn - fetch implementation (injectable for tests).
  * @param forceRefresh - bypass the cache (a 401 `IDE token expired` retry).
+ * @param signal - optional cancellation; aborts skip the failure cooldown.
  * @returns a `major.minor.patch` version string.
  */
-export async function latestVsCodeVersion(fetchFn: FetchFn = proxiedFetch, forceRefresh = false): Promise<string> {
+export async function latestVsCodeVersion(
+  fetchFn: FetchFn = proxiedFetch,
+  forceRefresh = false,
+  signal?: AbortSignal,
+): Promise<string> {
   if (!forceRefresh && vscodeVersionCache !== undefined
     && Date.now() - vscodeVersionCache.at < VSCODE_VERSION_TTL_MS) {
     return vscodeVersionCache.version
   }
+  if (!forceRefresh && vscodeVersionFailureAt !== undefined
+    && Date.now() - vscodeVersionFailureAt < VSCODE_VERSION_FAILURE_TTL_MS) {
+    return vscodeVersionCache?.version ?? FALLBACK_VSCODE_VERSION
+  }
   vscodeVersionInflight ??= (async () => {
     try {
-      const response = await fetchFn(VSCODE_RELEASES_URL, { headers: { accept: 'application/json' } })
+      signal?.throwIfAborted()
+      const response = await fetchFn(VSCODE_RELEASES_URL, {
+        headers: { accept: 'application/json' },
+        ...signal === undefined ? {} : { signal },
+      })
       if (!response.ok) throw new Error(`HTTP ${String(response.status)}`)
       const releases: unknown = await response.json()
       const version = Array.isArray(releases)
@@ -131,8 +148,17 @@ export async function latestVsCodeVersion(fetchFn: FetchFn = proxiedFetch, force
         : undefined
       if (version === undefined) throw new Error('no version string in the feed')
       vscodeVersionCache = { version: version as string, at: Date.now() }
+      vscodeVersionFailureAt = undefined
       return version as string
-    } catch {
+    } catch (error: unknown) {
+      // Caller cancellation stays immediately retryable; timeouts and other
+      // feed failures cool down so catalog retries do not wait on the host.
+      const timedOut = error instanceof Error && error.name === 'TimeoutError'
+      const callerAbort = !timedOut && (
+        signal?.aborted === true
+        || (error instanceof Error && error.name === 'AbortError')
+      )
+      if (!callerAbort) vscodeVersionFailureAt = Date.now()
       // A feed failure must never break provider traffic: serve the stale
       // cache, else the pinned fallback.
       return vscodeVersionCache?.version ?? FALLBACK_VSCODE_VERSION
@@ -1032,7 +1058,19 @@ export class CopilotAdapter extends LlmAdapter {
   }
 
   /** Drop cached catalogs after login/logout so the next list does not reuse a stale plan. */
-  clearAccountCatalog(account?: string): void {
+  clearAccountCatalog(account?: string, soft = false): void {
+    if (soft) {
+      if (account === undefined) {
+        this.catalog.expire()
+        for (const cache of this.accountCatalogs.values()) cache.expire()
+      } else if (account === this.catalogOwner || this.catalogOwner === undefined) {
+        this.catalog.expire()
+        this.accountCatalogs.get(account)?.expire()
+      } else {
+        this.accountCatalogs.get(account)?.expire()
+      }
+      return
+    }
     if (account === undefined) { this.accountCatalogsInvalidated = true; this.invalidatedAccounts.clear() }
     else this.invalidatedAccounts.add(account)
     if (account === undefined) {
@@ -1134,6 +1172,7 @@ export class CopilotAdapter extends LlmAdapter {
       }))
     } catch (error: unknown) {
       if (isDiscoveryAborted(error, signal)) throw error
+      if (isCatalogCooldown(error)) return this.staticModels(provider)
       // A permanent refresh failure deletes the stored session: the provider
       // is logged out, so hide it instead of showing a stale static catalog.
       if (isMissingOrInvalidCredential(error)) return []

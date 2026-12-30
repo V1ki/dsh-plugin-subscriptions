@@ -26,7 +26,7 @@ import { resolveImages } from '../translate/resolved.js'
 import type { TranslatableMessage } from '../translate/resolved.js'
 import { AccountTokenManager, DISCOVERY_TIMEOUT_MS, unionAccountCatalogs } from './accounts.js'
 import type { AccountAwareAdapter } from './accounts.js'
-import { discoverAcrossAccounts, idleWatchdog, httpLlmError, mapFetchFailure, mergeReasoning, ModelCatalogCache } from './common.js'
+import { discoverAcrossAccounts, idleWatchdog, httpLlmError, isCatalogCooldown, mapFetchFailure, mergeReasoning, ModelCatalogCache } from './common.js'
 import type { CatalogPersistence, DiscoveredModel, ModelEntry } from './common.js'
 import type { ProviderId } from '../auth/store.js'
 import {
@@ -274,6 +274,7 @@ export class ChatSubscriptionAdapter extends LlmAdapter implements AccountAwareA
       signal?.throwIfAborted()
       const known = catalog.lastKnown()
       if (known !== undefined) return known.map(entry => toModelInfo(provider, entry))
+      if (isCatalogCooldown(error)) return this.staticModels(provider)
       this.options.onWarn?.(`${this.options.definition.name} model discovery failed; using the built-in catalog (${String(error)})`)
       return this.staticModels(provider)
     }
@@ -311,8 +312,20 @@ export class ChatSubscriptionAdapter extends LlmAdapter implements AccountAwareA
     return (await catalog?.restoreLastKnown())?.map(entry => toModelInfo(provider, entry))
   }
 
-  clearAccountCatalog(account?: string): void {
+  clearAccountCatalog(account?: string, soft = false): void {
     if (this.discover === undefined) return
+    if (soft) {
+      if (account === undefined) {
+        this.catalog.expire()
+        for (const cache of this.accountCatalogs.values()) cache.expire()
+      } else if (account === this.catalogOwner || this.catalogOwner === undefined) {
+        this.catalog.expire()
+        this.accountCatalogs.get(account)?.expire()
+      } else {
+        this.accountCatalogs.get(account)?.expire()
+      }
+      return
+    }
     if (account === undefined) {
       this.accountCatalogsInvalidated = true
       this.invalidatedAccounts.clear()
