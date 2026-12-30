@@ -1330,6 +1330,88 @@ test('ModelCatalogCache invalidate drops in-flight work so it cannot write back'
   assert.deepEqual(cache.lastKnown()?.map(model => model.id), ['good'])
 })
 
+test('ModelCatalogCache ignores a stale failure after invalidate', async () => {
+  const cache = new ModelCatalogCache()
+  let failFirst!: (error: Error) => void
+  const first = assert.rejects(cache.get(() => new Promise((_resolve, reject) => {
+    failFirst = reject
+  })), /old transport failure/)
+  await settle()
+  cache.invalidate()
+  failFirst(new Error('old transport failure'))
+  await first
+  assert.equal(cache.failureCooldownActive(), false)
+  let reads = 0
+  const fresh = await cache.get(async () => {
+    reads += 1
+    return [{ id: 'fresh', name: 'Fresh' }]
+  }, true)
+  assert.equal(reads, 1)
+  assert.deepEqual(fresh.map(model => model.id), ['fresh'])
+})
+
+test('ModelCatalogCache soft expire prevents a stale success overwriting the new refresh', async () => {
+  const cache = new ModelCatalogCache(undefined, 0)
+  await cache.get(async () => [{ id: 'last-known', name: 'Last Known' }])
+  let finishFirst!: (models: { id: string; name: string }[]) => void
+  const first = cache.get(() => new Promise(resolve => {
+    finishFirst = resolve
+  }))
+  await settle()
+  cache.expire()
+  assert.deepEqual(cache.lastKnown()?.map(model => model.id), ['last-known'])
+  await cache.get(async () => [{ id: 'fresh', name: 'Fresh' }])
+  finishFirst([{ id: 'stale', name: 'Stale' }])
+  await first
+  assert.deepEqual(cache.lastKnown()?.map(model => model.id), ['fresh'])
+})
+
+test('ModelCatalogCache stale settlement does not detach a new in-flight refresh', async () => {
+  const cache = new ModelCatalogCache(undefined, 0)
+  let finishFirst!: (models: { id: string; name: string }[]) => void
+  let finishSecond!: (models: { id: string; name: string }[]) => void
+  const first = cache.get(() => new Promise(resolve => { finishFirst = resolve }))
+  await settle()
+  cache.expire()
+  const second = cache.get(() => new Promise(resolve => { finishSecond = resolve }))
+  await settle()
+  finishFirst([{ id: 'stale', name: 'Stale' }])
+  await first
+  let thirdReads = 0
+  const third = cache.get(async () => {
+    thirdReads += 1
+    return [{ id: 'unexpected', name: 'Unexpected' }]
+  })
+  await settle()
+  finishSecond([{ id: 'fresh', name: 'Fresh' }])
+  const [, joined] = await Promise.all([second, third])
+  assert.equal(thirdReads, 0)
+  assert.deepEqual(joined.map(model => model.id), ['fresh'])
+})
+
+test('ModelCatalogCache stale double 401 cannot clear a newer login catalog', async () => {
+  const cache = new ModelCatalogCache()
+  let failRetry!: (error: Error) => void
+  let attempts = 0
+  const first = assert.rejects(cache.get(() => discoverOrRetryAuth(
+    async () => undefined,
+    cache,
+    async () => {
+      attempts += 1
+      if (attempts === 1) throw new OAuthEndpointError('unauthorized', 401)
+      return new Promise<{ id: string; name: string }[]>((_resolve, reject) => { failRetry = reject })
+    },
+  )), /unauthorized/)
+  await settle()
+  assert.equal(attempts, 2)
+  cache.invalidate()
+  await cache.get(async () => [{ id: 'new-login', name: 'New Login' }])
+  failRetry(new OAuthEndpointError('unauthorized', 401))
+  await first
+  assert.deepEqual(cache.lastKnown()?.map(model => model.id), ['new-login'])
+  assert.equal(cache.failureCooldownActive(), false)
+})
+
 test('ModelCatalogCache preferCached and resolve cool down after a cold failure', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_700_000_000_000 })
   const cache = new ModelCatalogCache()

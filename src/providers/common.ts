@@ -829,7 +829,7 @@ export class ModelCatalogCache {
   private seeded: Promise<void> | undefined
   /** Set by {@link invalidate} so an in-flight disk read cannot resurrect dropped state. */
   private seedDisabled = false
-  /** Bumped by {@link invalidate} so a loser in-flight fetch cannot write back. */
+  /** Bumped by {@link invalidate} and {@link expire} to retire in-flight fetches. */
   private generation = 0
   /** Cold-cache discovery miss; cleared on success, expire, or plain invalidate. */
   private failure: CatalogFailure | undefined
@@ -862,6 +862,11 @@ export class ModelCatalogCache {
   async restoreLastKnown(): Promise<readonly DiscoveredModel[] | undefined> {
     await this.ensureSeeded()
     return this.lastKnown()
+  }
+
+  /** Capture the catalog generation before an asynchronous discovery/auth retry. */
+  get currentGeneration(): number {
+    return this.generation
   }
 
   /** Whether a discovery failure cooldown is still active. */
@@ -914,11 +919,11 @@ export class ModelCatalogCache {
       .catch((error: unknown) => {
         // 401 double-failure notes the miss synchronously inside invalidate;
         // skip a second streak bump when that cooldown is already live.
-        if (!this.failureCooldownActive()) this.noteFailure(error)
+        if (this.generation === gen && !this.failureCooldownActive()) this.noteFailure(error)
         throw error
       })
       .finally(() => {
-        if (this.generation === gen) this.inflight = undefined
+        if (this.inflight === pending) this.inflight = undefined
       })
     this.inflight = pending
     return pending
@@ -978,6 +983,7 @@ export class ModelCatalogCache {
    * provider into a cold, repeatedly slow path.
    */
   expire(): void {
+    this.generation += 1
     this.failure = undefined
     this.inflight = undefined
     if (this.entry !== undefined) this.entry = { at: 0, models: this.entry.models }
@@ -987,8 +993,10 @@ export class ModelCatalogCache {
    * Drop the cached catalog (e.g. after a 401 proved the credential changed).
    * @param options.failure - when set (401 double-failure), seed the negative
    *   cache in the same turn so generation bumps cannot skip the cooldown.
+   * @param options.expectedGeneration - ignore invalidation from an obsolete fetch.
    */
-  invalidate(options?: { failure?: unknown }): void {
+  invalidate(options?: { failure?: unknown; expectedGeneration?: number }): void {
+    if (options?.expectedGeneration !== undefined && options.expectedGeneration !== this.generation) return
     this.generation += 1
     this.entry = undefined
     this.inflight = undefined
@@ -1037,6 +1045,7 @@ export async function discoverOrRetryAuth<T>(
   catalog: ModelCatalogCache,
   run: () => Promise<T>,
 ): Promise<T> {
+  const generation = catalog.currentGeneration
   try {
     return await run()
   } catch (error: unknown) {
@@ -1048,7 +1057,7 @@ export async function discoverOrRetryAuth<T>(
       if (!isMissingOrInvalidCredential(retryError) && isDiscoveryAuthFailure(retryError)) {
         // Seed the failure cooldown in the same turn as the generation bump so
         // pool rebuilds cannot skip the negative cache and retry every 5 s.
-        catalog.invalidate({ failure: retryError })
+        catalog.invalidate({ failure: retryError, expectedGeneration: generation })
       }
       throw retryError
     }
